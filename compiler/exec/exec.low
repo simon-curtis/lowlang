@@ -1,0 +1,178 @@
+import std/cancel
+import std/file
+import std/io
+import std/os/signal
+import std/perf
+import std/process
+import std/text
+import std/time
+
+const sample_interval_ms = 1
+
+pub enum Ending {
+    Exited
+    TimedOut
+    Cancelled
+}
+
+pub struct Request {
+    pub command: process.Command
+    pub limit_ms: i64? = none
+    pub stop: *cancel.Token? = none
+    pub sample_memory: bool = false
+}
+
+pub struct Outcome {
+    pub exit: process.Exit
+    pub stdout: str
+    pub stderr: str
+    pub ending: Ending
+    pub elapsed_ns: i64
+    pub cpu_ns: i64
+    pub peak_kb: i64
+}
+
+struct Collected {
+    data: []u8
+    done: chan[bool]
+}
+
+struct Sampler {
+    peak_kb: i64
+    stop: chan[bool]
+    done: chan[bool]
+}
+
+pub fn run(r: Request) -> Outcome ! io.Error {
+    var command = r.command
+    command.stdout = process.Stdio.Piped
+    command.stderr = process.Stdio.Piped
+    let began = time.monotonic()
+    using child = process.start(command)?
+    let out = collecting(child.handle.stdout)
+    let err = collecting(child.handle.stderr)
+    let sampler = start_sampler(child.handle.pid, r.sample_memory)
+    let ending = wait_for_exit(r, child.handle)
+    let peak_kb = finish_sampler(sampler)
+    let cpu_ns = cpu_time(child.handle.pid)
+    <-out.done
+    <-err.done
+    let exit = process.wait(child)?
+    Outcome {
+        exit
+        stdout: str(out.data)
+        stderr: str(err.data)
+        ending
+        elapsed_ns: time.monotonic() - began
+        cpu_ns
+        peak_kb
+    }
+}
+
+fn collecting(stream: io.Stream?) -> *Collected {
+    let into = new(Collected { data: [], done: chan[bool](1) })
+    match stream {
+        some(s) => {
+            spawn collect(s, into)
+        }
+        none => {
+            into.done <- true
+        }
+    }
+    into
+}
+
+fn collect(stream: io.Stream, into: *Collected) {
+    let buffer = io.buffer(65536)
+    for {
+        let n = stream.read(buffer) or break
+        if n == 0 {
+            break
+        }
+        io.append(mut into.data, buffer[..n])
+    }
+    stream.close()
+    into.done <- true
+}
+
+fn wait_for_exit(r: Request, handle: *process.ChildHandle) -> Ending {
+    let exited = chan[bool](1)
+    spawn await_exit(handle, exited)
+    let stopped = cancel.done(r.stop ?? cancel.token())
+    let limit_ms = r.limit_ms ?? {
+        return select {
+            <-exited => Ending.Exited
+            <-stopped => stop_child(handle, exited, Ending.Cancelled)
+        }
+    }
+    select {
+        <-exited => Ending.Exited
+        after(limit_ms) => stop_child(handle, exited, Ending.TimedOut)
+        <-stopped => stop_child(handle, exited, Ending.Cancelled)
+    }
+}
+
+fn stop_child(handle: *process.ChildHandle, exited: chan[bool], ending: Ending) -> Ending {
+    process.kill_on(handle, signal.Signal.Kill) or {}
+    <-exited
+    ending
+}
+
+fn await_exit(handle: *process.ChildHandle, exited: chan[bool]) {
+    process.wait_exit_on(handle) or {}
+    exited <- true
+}
+
+fn cpu_time(pid: i64) -> i64 {
+    let used = perf.usage(pid) ?? return 0
+    used.user + used.kernel
+}
+
+fn start_sampler(pid: i64, enabled: bool) -> *Sampler? {
+    if !enabled {
+        return none
+    }
+    let sampler = new(Sampler { peak_kb: 0, stop: chan[bool](), done: chan[bool](1) })
+    spawn sample(pid, sampler)
+    sampler
+}
+
+fn finish_sampler(sampler: *Sampler?) -> i64 {
+    let s = sampler ?? return 0
+    close(s.stop)
+    <-s.done
+    s.peak_kb
+}
+
+fn sample(pid: i64, sampler: *Sampler) {
+    for {
+        let kb = high_water_kb(pid)
+        if kb > sampler.peak_kb {
+            sampler.peak_kb = kb
+        }
+        let stopped = select {
+            <-sampler.stop => true
+            after(sample_interval_ms) => false
+        }
+        if stopped {
+            break
+        }
+    }
+    sampler.done <- true
+}
+
+fn high_water_kb(pid: i64) -> i64 {
+    let status = file.read_text("/proc/{pid}/status") or return 0
+    for line in text.lines(status) {
+        match text.strip_prefix(line, "VmHWM:") {
+            some(rest) => return parse_kb(rest)
+            none => {}
+        }
+    }
+    0
+}
+
+fn parse_kb(field: str) -> i64 {
+    let digits = text.trim(text.trim_suffix(text.trim(field), "kB"))
+    text.parse_int(digits) or 0
+}
