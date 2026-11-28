@@ -3474,7 +3474,9 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/crypto/aead` | `Aead` values for AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 and XChaCha20-Poly1305 (`xchacha20_poly1305`, 24-byte nonce). |
 | `std/crypto/md5` | MD5 as a `hash.Algorithm`, so HMAC, HKDF and PBKDF2 work over it, and `sum`. |
 | `std/crypto/cipher` | AES in CBC, raw (`cbc_encrypt`, `cbc_decrypt`) or with PKCS#7 padding (`cbc_seal`, `cbc_open`, `pkcs7_pad`, `pkcs7_unpad`); in CTR with a 128-bit big-endian counter (`ctr`); and in XTS with ciphertext stealing (`xts`, `xts_encrypt`, `xts_decrypt`). |
-| `std/crypto/x25519`, `std/crypto/ed25519` | X25519 key agreement (RFC 7748) and Ed25519 signatures (RFC 8032), over `std/crypto/curve25519`, which also owns the scalar `clamp`, and `std/crypto/edwards25519`. |
+| `std/crypto/curve25519` | Arithmetic in the field of integers modulo 2^255 - 19 that X25519 and the Edwards curve share, and the scalar `clamp`. |
+| `std/crypto/x25519` | X25519 key agreement (RFC 7748), over `std/crypto/curve25519`. |
+| `std/crypto/ed25519` | Ed25519 signatures (RFC 8032), over `std/crypto/edwards25519`. |
 | `std/crypto/edwards25519` | The Edwards curve behind Ed25519 and ristretto255. |
 | `std/crypto/ristretto255` | The prime-order group of RFC 9496. |
 | `std/crypto/ecdsa` | ECDH and ECDSA on P-256 and P-384, over `std/crypto/nistec`, with RFC 6979 nonces and SEC1 private keys. |
@@ -3550,7 +3552,8 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/builder` | A `Builder` over a growing byte buffer, appended in place through `mut`. |
 | `std/regex` | Linear-time regular expressions in the RE2 style. |
 | `std/unicode` | Normalization (Unicode 16.0.0): `nfd`, `nfkd`, `nfc` and `nfkc`; `combining_class`; full case folding with `casefold`; `search_key`, which case-folds, applies NFKD and drops combining marks in one pass. |
-| `std/unicode/utf16`, `std/unicode/utf32` | Encoding and decoding of code points, `u16[]` and `u32[]`, and byte forms in either order with BOM handling, strict or lossy, with surrogate validation. `join` combines a surrogate pair, `units` reads a byte form into code units, and `decode_escape` in `utf16` decodes a `\uXXXX` escape with its trailing pair. Their byte forms take `unicode.Order`. |
+| `std/unicode/utf16` | Encoding and decoding of code points, `u16[]` and byte forms in either order with BOM handling, strict or lossy, with surrogate validation. `join` combines a surrogate pair, `units` reads a byte form into code units, and `decode_escape` decodes a `\uXXXX` escape with its trailing pair. Its byte forms take `unicode.Order`. |
+| `std/unicode/utf32` | Encoding and decoding of code points, `u32[]` and byte forms in either order with BOM handling, strict or lossy, with surrogate validation. Its byte forms take `unicode.Order`. |
 | `std/charset` | `decode`, `decode_lossy`, `encode`, `encode_replace`, `canonical` (WHATWG labels) and `detect_bom` for UTF-8, UTF-16, UTF-32, ISO-8859-1, -2 and -15, windows-874, windows-1250 to -1258, KOI8-R, IBM437, IBM850, Shift_JIS, EUC-KR, Big5, GBK and gb18030, and `windows_1252` for the code point of one windows-1252 byte. |
 | `std/html` | An HTML parser following the WHATWG standard. |
 | `std/markdown` | GitHub Flavored Markdown. |
