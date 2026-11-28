@@ -269,10 +269,10 @@ Decisions:
 | `background`, `dirty`, `closed`, `revealed`, `rendered_generation` | `text` (fonts, atlas, images) |
 | `width`, `height`, `scale`, `rem`, `viewport` | `keymap` |
 | `hitboxes`, `hits`, `virtuals`, `inside`, `wheel`, `rects`, `last_rects`, `deferred`, `anchor_shifts`, `anchors_painted`, `painted`, `concealing`, `root_hitbox` | `generation`, which signals advance |
-| `layers`, `layer_draws`, `tip` | `posts`, `wake` |
+| `roots`, `layers`, `tip` | `posts`, `wake` |
 | `pointer`, `pointer_inside`, `hovered`, `pressed`, `held`, `buttons`, `modifiers`, `stopped` | `clock`, `manual_ms` |
 | `focus`, `pending_focus`, `scroll`, `window_focused` | `copy`, `paste`, `memory` |
-| `fields`, `areas`, `drag`, `area_drag`, `dragged`, `drag_view`, `press_point` | `quit` |
+| `fields`, `areas`, `dragged`, `press_point` | `quit` |
 | `caret`, `applied_caret`, `applied_cursor` | `windows`: the list of per-window states, for marking all due and firing all timers |
 | `maximized`, `minimize`, `zoom` | `open`: the closure `ui.open` installs to make a platform window and presenter. `headless` installs one that makes a headless context. |
 | `pending_keys`, `pending_timer`, `timers`, `next_timer` | `rendering`: `true` while a frame is being built, so `open_window` and `close_window` refuse to run inside `render` |
