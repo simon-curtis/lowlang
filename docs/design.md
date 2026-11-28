@@ -109,8 +109,10 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 | --- | --- |
 | `-o`, `--output` | Names the output. |
 | `--target` | Picks `linux/amd64`, `windows/amd64` or `browser/wasm32`. Defaults to the host. |
-| `-c debug`, `--config debug` | Builds without optimisation. |
-| `-c release` | Optimises. This is the default. |
+| `-c debug`, `--config debug` | Builds without optimisation and sets `buildinfo.debug`. This is the default. |
+| `-c release` | Optimises. |
+| `-c fuzz` | Optimises, makes every block of the program record that it ran, which `std/fuzz` reads, and guards freed region memory as `-c debug` does. |
+| `-c race` | Optimises and makes the program panic when two green threads use one address at the same time and at least one of them writes. A native target only. See [Race configuration](#race-configuration). |
 | `--subsystem console\|gui` | Picks the PE subsystem of a Windows executable. |
 | `--trace file.json` | Writes a Chrome trace of the compilation. |
 | `--map file` | Writes the address of every symbol. |
@@ -131,7 +133,7 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 
 Builds each named program and places its executable in `LOW_BIN` or `~/.low/bin`. The executable is named as `low build` names it. It prints `installed <path>` on standard output for each.
 
-- `--target` names the host and `-c` picks the configuration, as for `low build`. `--subsystem` is a usage error.
+- `--target` names the host. `-c` picks the configuration as for `low build`, and defaults to `release`. `--subsystem` is a usage error.
 - With no program named, it builds `.` when that directory holds `.low` files. Otherwise it builds every program the project declares (see [Projects](#projects)), each named after its directory.
 - An executable that cannot be replaced is first renamed to `<name>.old`, and the next install removes that file. A running executable on Windows, for example, cannot be replaced.
 
@@ -161,11 +163,11 @@ Marks a version in the package index as yanked, or with `--undo` as available ag
 
 ### low dev
 
-Runs the program and patches changed functions into it on save. Changing `main`, a type's layout or a function's signature restarts it. [Hot reload](#hot-reload) describes how.
+Runs the program and patches changed functions into it on save. Changing `main`, a type's layout or a function's signature restarts it. The program is a `debug` build. [Hot reload](#hot-reload) describes how.
 
 ### low ir and low asm
 
-`low ir` prints the optimised SSA form, then the kernel build of each kernel the program reaches, each headed `kernel fn`. `low asm` prints the generated assembly. Both take `--json` and `--max-errors` as [`low build`](#low-build) does.
+`low ir` prints the optimised SSA form, then the kernel build of each kernel the program reaches, each headed `kernel fn`. `low asm` prints the generated assembly. Both take `-c`, which defaults to `release`, and `--json` and `--max-errors` as [`low build`](#low-build) does.
 
 ### low lint
 
@@ -1270,9 +1272,45 @@ A panic ends the process without freeing regions.
 
 A pointer, slice or string that points into the region and is stored outside it dangles once the block ends. Storing it outside means keeping it in a variable, a heap object or a channel.
 
+The checker rejects the stores it can see with `region-escape`. Each region has a depth: code outside every region is at depth 0 and each nested `region` adds one. The checker gives every variable the depth of the memory it can point into.
+
+| Variable | Depth of its memory |
+| --- | --- |
+| Declared from a value the code builds, such as `new`, a call or an interpolated string | The depth of the declaration. |
+| Declared from a place, such as `let alias = h`, `let first = h.items[0]`, a `for` binding over a place or a `match` binding of a place | The depth of the variable that place starts from. |
+| Declared from `a ?? b` | The shallowest and the deepest of both sides. A side that leaves, such as `continue`, counts for nothing. |
+| Assigned again | The shallowest and the deepest of everything assigned to it. Storing through it uses the shallowest and storing it elsewhere uses the deepest. |
+
+A store names a place. The place has the depth of its variable's declaration when the store changes the variable itself, and the depth of the variable's memory when the store goes through a pointer, a slice, a map or a channel. A place is outside the region when its depth is less than the region's, and a store is rejected when the value's depth is greater than the place's.
+
+| Inside the region | Checked as |
+| --- | --- |
+| Assigning to an outside place whose type holds no pointer, string, slice, map, channel or function | Allowed. |
+| Assigning an outside place, `none`, a string literal or `[]` to an outside place | Allowed, since none of them is made in the region. |
+| Assigning any other value to an outside place | Rejected. |
+| `+=` on an outside string, a store into an outside map, and passing an outside place that holds memory as `mut`, which includes `push`, `pop`, `truncate` and `delete` | Rejected, since the callee may store or grow it. |
+| Sending a value that holds memory on an outside channel, unless the value is one of the allowed ones above | Rejected. |
+
+A closure written in the region is checked as the region is. A nested region treats the variables of the region around it as outside, and a value made in that outer region cannot be stored in a place outside both.
+
+```low
+var total = 0
+var longest = ""
+let words = ["low", "region"]
+let n = region {
+    let padded = "{words[1]}!"
+    total += padded.len
+    longest = words[1]
+    padded.len
+}
+print("{n} {total} {longest}")
+```
+
+The checker does not follow calls, and it reads the depth of a value only from a place. A function called in the region that stores its argument through a pointer it was given, an outside pointer that reaches the region as a call's result or through a field of a variable declared in the region, a `var` that a loop points at outside memory after a store through it, a `spawn` in the region and C code can still keep region memory, and reading it behaves as follows.
+
 | Build | Reading the dangling value |
 | --- | --- |
-| `-c debug` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
+| `-c debug`, `-c fuzz` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
 | Release | Gives the freed region's data or the later region's data, because a release build keeps the first chunks of a freed region committed for the next region on the thread. It panics only once the chunk has gone back to the operating system. |
 
 #### Regions, threads and the collector
@@ -1916,6 +1954,7 @@ If a `dir`, `dir/...` or `path/name_test.low:LINE` names nothing below the curre
 | `--update` | Passes `-update` to the child, which rewrites golden files. |
 | `--nocache` | Builds every program and runs every test instead of reusing cached programs and replaying cached passes, and stores nothing. |
 | `--max-errors n` | Stops checking a module's build after `n` errors, 50 by default. |
+| `-c name`, `--config name` | Builds the test programs in the `release`, `debug`, `fuzz` or `race` configuration. `release` is the default. |
 
 #### How a test run builds and runs
 
@@ -2025,7 +2064,7 @@ A failure, a crash, a timeout and a skip are never stored. An entry is written t
 
 #### The test program cache
 
-A module's test program is reused when nothing it was built from has changed. The program cache is off under `--nocache` and when `compiler.Disk.cache` is empty.
+A module's test program is reused when nothing it was built from has changed. Each configuration keeps its own program. The program cache is off under `--nocache` and when `compiler.Disk.cache` is empty.
 
 A program's entry is `<cache>/test/programs/<key[0..2]>/<key>`. The key is the SHA-256 of a format line, the target, the module's directory (its name for a standard library module) and the current directory.
 
@@ -2667,7 +2706,7 @@ wait_readable(fd)
 - The function value and the arguments are evaluated before it starts.
 - `mut` arguments are not allowed.
 - A function that can fail must have its error handled inside the spawned call.
-- A spawned closure, or a closure written inside one or passed to `spawn`, cannot change a local it captures (`spawn-write`). Assigning it, passing it as `mut`, calling `push`, `pop`, `truncate` or `delete` on it, storing into a map it holds and setting one of its fields are all changes. Writes through a pointer and stores into a slice element are not checked. Send values back over a channel.
+- A spawned closure, or a closure written inside one or passed to `spawn`, cannot change a local it captures (`spawn-write`). Assigning it, passing it as `mut`, calling `push`, `pop`, `truncate` or `delete` on it, storing into a map it holds and setting one of its fields are all changes. Writes through a pointer and stores into a slice element are not checked. Two green threads that write one such value without a lock race, and a `-c race` build reports them. Send values back over a channel.
 
 A program ends when `main` returns, whatever other green threads are doing.
 
@@ -2720,7 +2759,7 @@ print(sizes("base", "local") catch { Missing(path) => -1 })
 | Branches | Expressions separated by commas or newlines. |
 | Scope | The names are bound when the fork ends. A branch reads the locals around the `let`, never a name of the same `let` (`fork-sibling`). |
 | Threads | A fork of n branches starts n-1 green threads and runs the last branch on the forking one, which then waits. |
-| Writes | A branch cannot change a local it captures (`fork-write`), under the same rule as a spawned closure. Writes through a pointer and stores into a slice element are not checked. |
+| Writes | A branch cannot change a local it captures (`fork-write`), under the same rule as a spawned closure. Writes through a pointer and stores into a slice element are not checked, and a `-c race` build reports two branches that race on one. |
 | Errors | `?` or `fail` in a branch ends that branch with an error. Every branch still runs to its end. The statement then fails with the error of the first failing branch in source order, so the result does not depend on timing. The enclosing function needs that error type. |
 | Exits | `return`, `break`, `continue` and a `catch` mapping cannot leave a branch (`fork-exit`). A closure inside a branch returns for itself, and a loop inside a branch takes its own `break` and `continue`. |
 | Values | A branch cannot produce a value with `drop`. |
@@ -2769,6 +2808,27 @@ Channel and value expressions are evaluated first, in order. Ready arms are take
 `sleep(ms)` pauses the green thread.
 
 `wait_readable(fd)` and `wait_writable(fd)` wait until a file descriptor is ready, using epoll on Linux. On Windows `fd` is a waitable handle and both wait until it is signalled. One green thread may wait on a descriptor at a time.
+#### Race configuration
+
+`low build -c race`, `low run -c race` and `low test -c race` build a program that reports a data race. A data race is two green threads using the same bytes at the same time, with no lock or channel ordering them, where at least one writes.
+
+```
+panic: race: write in bump (counter.low:5) and read in total (counter.low:12)
+```
+
+The line names both accesses by their function and the file and line where that function starts. A function inlined into another is named as the function that holds it, and an access inside the map code is named `__map_get`, `__map_set` or another `__map_` function. The process exits with status 2, as for any panic.
+
+| Part | Rule |
+| --- | --- |
+| What is checked | A read or write of 1, 2, 4 or 8 bytes through a pointer, of a slice element or of a field behind a pointer, and the same inside the map code. Accesses are compared by their bytes, so two threads writing neighbouring elements of a `u8[]` do not race. |
+| What is not checked | A local, the stores that fill a value `new` has just made, a read of a closure's captures, the cell of a hoisted literal, vector code, a `str` compared with a literal, a copy the runtime makes with its own routines, `std/sys`, and the channel, `select`, `fork` and scheduler code. |
+| When it reports | Only when the two accesses overlap during the run. A run without a report does not prove the program has no race. |
+| Before the first `spawn` | Nothing is checked, and the cost is a call for each access: a loop over a slice ran 5 times slower. A test program has spawned before its test starts. |
+| One CPU | Green threads then never run at the same time, and nothing is reported. |
+| Cost | Once the program has spawned, a loop over a slice ran 14 times slower and a `std/crypto/fhe/tfhe` test 7.5 times slower, so a test near its time limit needs a higher `--timeout`. Code that depends on timing can behave differently. |
+
+A race on a value of more than one word is a memory safety hole in a release build. A reader can see the tag of one enum variant with the payload of another, or the pointer of one slice with the length of another.
+
 ### Kernels
 
 `kernel fn` declares a kernel: a function held to the part of Low that a GPU can run. A kernel is called like any other function, once for each index of the range it works over.
@@ -3068,6 +3128,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
 | `redeclared` | error | A name is declared twice in one scope: a type, function, constant, field, variant, parameter or drop. | `fn f() {}` then `fn f() {}` |
 | `regex` | error | A generated regex call is not given one valid pattern literal. | `import std/regex` then `let re = regex.generated("(a")` |
+| `region-escape` | error | Code in a region stores a value made there in memory from outside it, or grows such memory. | `var kept: i64[] = []` then `region { kept.push(1) }` |
 | `region-exit` | error | `return`, `break`, `continue` or `?` leaves a region. | `region { return 1 }` |
 | `region-result` | error | A region returns a value that holds region memory it cannot copy out. | `let f = region { fn() -> i64 { 1 } }` |
 | `reserved-name` | error | A name starts with `__`. | `fn __f() {}` |
@@ -3523,6 +3584,7 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/csv` | RFC 4180 records with quoted fields, doubled quotes, embedded newlines and CRLF or LF line ends. |
 | `std/dotenv` | `.env` files. |
 | `std/flag` | Command-line flags from `Spec`s with help text, booleans and defaults: `--name value`, `--name=value`, single-dash forms and `--`. |
+| `std/fuzz` | Coverage-guided fuzzing of a function that reads bytes: `run` mutates a corpus and keeps what reaches new code, `interrupted` and `keep_crash` recover the input of a run that panicked. |
 | `std/log` | Leveled line logging (`debug`, `info`, `warn`, `error`) to a descriptor (stderr by default) as `level prefix: message`. |
 | `std/log/syslog` | RFC 5424 syslog. |
 | `std/log/journald` | The native protocol of systemd's journal. |
@@ -3758,7 +3820,7 @@ HTTP/2 covers:
 
 A reader green thread feeds frames to the connection, each request's handler runs on its own green thread, and the connection selects over frames and finished responses, so every write happens on one green thread.
 
-The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request.
+The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request. The `h2spec` workflow runs the h2spec release named in `.github/h2spec/h2spec.txt` against `.github/h2spec/server.low` every night, and `.github/h2spec/run.sh` fails on any result other than 145 of 146 tests passing with that one failure.
 
 #### Response trailers
 
@@ -9038,6 +9100,10 @@ The contracts between the stages have one owner each:
 
 ### Scheduler
 
+- In a `-c race` build, `amd64.watch` writes a call to `rt_race` before each load and store whose address is not in the frame. The call passes the address and a record of the access size, whether it writes, and the text that names it. `rt_race` returns at once until a green thread has called `spawn`.
+  - `rt_race_watch` holds 256 watched accesses, indexed by the address's word. An access that finds a watch on bytes it overlaps, where either side writes, reports both and exits.
+  - An access becomes a watch and stalls its OS thread when the count of runs at its return address reaches a power of two up to 65,536, for 300,000 timestamp-counter ticks, and when a per-thread counter of 20,000 to 36,383 accesses runs out, for 30,000 ticks. The watch is cleared after the stall.
+  - Loads are not folded into the instruction that uses them, so each one is a separate instruction the call can precede.
 - Green threads run on OS threads, one per CPU in the process's affinity mask. Threads start as work appears, with `clone` in a static program and `pthread_create` in a dynamic one. A thread whose green thread is in a C call does not count against the limit, so another starts while C blocks.
 - Run queues:
   - Each OS thread keeps a 256-entry run queue. A full queue spills to a global queue. `spawn` queues on the global queue when its own thread already holds 16.
@@ -9092,7 +9158,7 @@ The in-process assembler and linker reproduce GNU `as` and `ld` and `clang` and 
 - `compiler/asm` encodes the vector instructions in VEX form and in EVEX form (AVX-512 with the `F`, `BW`, `DQ` and `VL` extensions). EVEX takes `xmm`, `ymm` and `zmm` registers 0 to 31 and the opmask registers `k0` to `k7`. An operand carries `{k1}` merge masking (the first operand only, never `k0`). It carries `{z}` zeroing (a register with a mask). On the memory operand of a form that allows it, it carries `{1toN}` element broadcast, where `N` times the element size fills the vector. An 8-bit displacement counts units of the form's tuple size. That size is the vector length, the element size under a broadcast, or the element or 128-bit size of a broadcast source or a shift count. These are encoded in EVEX: the opmask moves, logic and tests (`kmov`, `kand`, `kandn`, `kor`, `kxnor`, `kxor`, `knot`, `kortest` and `ktest`, each in `b`, `w`, `d` and `q`), the lane arithmetic, minimum and maximum, logic and `vpternlog`, shifts by an `xmm` count, compares into a mask register (`vpcmp*`, `vcmpps`, `vcmppd`), `vpblendm`, the `vmovdqa32` to `vmovdqu64` moves, the `vpmov*2m` and `vpmovm2*` conversions and the `vpbroadcast` forms. A mnemonic that has both encodings assembles as VEX unless an operand is a `zmm` register, an `xmm` or `ymm` register from 16 up, masked or broadcast. A register from 16 up, a mask or a broadcast on a form without EVEX is an error. The vector code generator emits EVEX instructions only in its AVX-512 version (see Vectors).
 - `asm.Options.independent_chunks` makes a 32-byte alignment the origin of the relaxation heuristic's stretch, so a function lays out the same wherever it lands. `native.build` sets it for every unit, so the text path and the chunk path give identical images. `native.assembler`, which the oracle tests use, leaves it off and keeps `as`'s section-wide stretch.
 - `link.pe` writes a Windows image that the loader may relocate, with `DYNAMIC_BASE` and a `.reloc` section. `link.pe_fixed` writes the image of a dev build. It keeps the preferred base, strips relocations, clears `DYNAMIC_BASE` and returns the address of every symbol with the image.
-  - The image is based at `0x400000`, below the hot-reload region. It has the layout of `ld -static` with separate code: a read-only header segment, then read-execute `.text`, read-only `.rodata`, and read-write `.data` and `.bss`. Each is page-aligned in memory and congruent with its file offset. `.tbss` has a `PT_TLS` segment. The stack is non-executable.
+  - `link.static` writes a position-independent image, `ET_DYN` based at 0, when no section of the object holds an absolute relocation, and the kernel loads it at a random address. Generated code and data hold none: every reference is relative to `rip` or to the place that holds it. An object that holds an `Abs64`, `Abs32` or `Abs32S` relocation links as `ET_EXEC` based at `0x400000`. `link.static_fixed` writes that fixed image for a dev build, which sits below the hot-reload region. Both have the layout of `ld -static` with separate code: a read-only header segment, then read-execute `.text`, read-only `.rodata`, and read-write `.data` and `.bss`. Each is page-aligned in memory and congruent with its file offset. `.tbss` has a `PT_TLS` segment. The stack is non-executable.
   - Symbols resolve across the sections of the one object. `PC32` and `PLT32` resolve alike. `Abs32` and `Abs32S` fail when the value does not fit. An undefined symbol fails the link and names the symbol.
   - The file carries section headers and a symbol table of the object's non-`.L` symbols plus `__bss_start`, `_edata` and `_end`, so `debug/elf`, `readelf` and `gdb` read it, and `low dev` reads it to link patches against it. `_start` initialises the heap and the scheduler, starts `main` on the first green thread and enters the scheduler on the process stack.
 - A program that declares C libraries is assembled and linked in process too, by `link.Dynamic`, as a non-PIE executable that asks `/lib64/ld-linux-x86-64.so.2` to load its libraries. No C start files are linked.
@@ -9140,6 +9206,7 @@ Standard library:
 
 Standard library intrinsics:
 
+- `__coverage()` is the address, as a `ptr`, of the 65,536-byte coverage map `rt_coverage`, through `rt_coverage_map`. The map starts zeroed and the collector does not scan it. In a `-c fuzz` build each block of generated code starts with one store of 1 to a slot of the map. The slot is a hash of the block's label, so two builds of one program use the same slots and two blocks may share one. No other build writes the map. On `browser/wasm32` the address is 0. Only `std/fuzz` calls it.
 - `__argc()`, `__argv(i)` and `__envv(i)` read the argument count, argument `i` and environment entry `i` (`null` past the end) as NUL-terminated `ptr[u8]`s. The start code saves them from the initial stack in a static program and from `main`'s arguments in a dynamic one.
 - `__syscall(n, args...)` makes Linux syscall `n` with up to six integer, `bool` or `ptr` arguments. It returns `rax` as `i64`, a negative errno on failure. It is available only on `linux/amd64`, and the checker rejects a call on any other target.
   - It lowers to a `syscall` instruction. The code generator emits it inline for a constant number on the non-blocking list, and otherwise as a call to `rt_sysblock` (see the Scheduler section).
@@ -9196,7 +9263,7 @@ The garbage collector is a non-moving mark-sweep collector in the runtime:
   - Every live region's scan chunks, from the first object to the bump pointer, are conservative roots of a collection. Noscan chunks are never read. A candidate word that points into region memory is not followed; it sets a bit for its 64 KiB unit in a hit bitmap that each collection clears.
   - A quarantined range returns to the per-size pool of chunks after a collection in which no candidate word pointed into it, and a chunk is taken from the pool of its size before the range's bump pointer moves. When the range is exhausted, a chunk request collects once and retries, then panics with `region: address space exhausted`.
   - The 64 GiB range holds 65536 chunks of 1 MiB. A program that needs 3.3 GB of live region memory at once uses about 5% of it, and freed ranges are reused after one collection.
-  - A fault on a quarantined chunk, or on a kept chunk in a `-c debug` build, panics with `region: use of freed memory`. The panic comes from the signal handler on Linux and a vectored exception handler on Windows.
+  - A fault on a quarantined chunk, or on a kept chunk in a `-c debug` or `-c fuzz` build, panics with `region: use of freed memory`. The panic comes from the signal handler on Linux and a vectored exception handler on Windows.
   - `spawn` inside a region copies the call's environment from region memory to the heap before the green thread starts, and the new green thread has no current region.
   - Regions hold no state the hot-reload patches touch: a patch changes function code through `fn_table`, so an open region stays open.
 - `LOW_GCTRACE=1` prints one line per collection to stderr: `gc N pause_us= mark_us= sweep_us= live_kb= heap_kb= slow_allocs= refills= workers= return_us=`. The line comes from timestamps around the stop, mark, sweep, restart and the return of free pages after it, from per-thread counters of buffer refills and from the number of threads that marked, the collecting thread included.
@@ -9211,7 +9278,7 @@ The garbage collector is a non-moving mark-sweep collector in the runtime:
   - Goroutine stacks and regions are claimed by atomic index. Pins and `rt_cells` are scanned by the collecting thread.
   - Sweeping splits the heap bitmap into ranges of 8192 bitmap words (4 MB of heap), claimed by atomic index. Each range builds its own bins and small lists with their tails. It records its first start if that object is dead, its first marked object and the start of a free run left open at its end. The collector then walks the ranges in address order. It completes the runs that cross a range boundary and prepends each range's lists. So the free lists are the ones a sequential sweep builds, whatever the thread timing.
 - Roots come from stack maps.
-  - At every call the code generator records the frame words that may hold a heap pointer at that point: the saved callee-saved registers, spill slots of values that may be pointers and are live across the call, and every frame slot. The frame slots are contiguous, so a map lists them as one range of frame words that the collector scans with `rt_scan_range`. The maps form a table sorted by return address, and call sites whose maps are identical share one copy.
+  - At every call the code generator records the frame words that may hold a heap pointer at that point: the saved callee-saved registers, spill slots of values that may be pointers and are live across the call, and every frame slot. The frame slots are contiguous, so a map lists them as one range of frame words that the collector scans with `rt_scan_range`. The maps form a table sorted by return address, and call sites whose maps are identical share one copy. An entry is 8 bytes: the return address as a signed 32-bit offset from the entry itself, and the map as a 32-bit offset from the start of the table. The table therefore holds no absolute address.
   - A value passed to a C call that may be a pointer is live until the call returns, so a collection during the call keeps memory whose last use is that argument.
   - The words of `rt_cells`, one per hoisted literal, are scanned as roots in every collection.
 - Green-thread stacks:
@@ -10012,7 +10079,7 @@ Text areas:
 
 ## Tests
 
-The tests are Low programs. `compiler/lowtest` is the fixture harness. Build it with `low build compiler/lowtest -o lowtest`. Then run `lowtest <low binary> [run|examples|fail|lint|test|windows|browser]... [-filter text]` from the repository root. It checks any `low` binary against the sidecar files using only its command line. Each `compiler/tests/<name>` is a `std/testing` program for `compiler/<name>`, run with `low run compiler/tests/<name>`. `low` tests `compiler/low`, `editors` tests the editor grammars and `ui` tests the `std/ui` modules. A test that needs a tool outside `low` skips when the tool is missing. The `run` and `examples` suites skip on a Windows host. The `windows` suite skips on a Linux host. So the workflow runs the `windows` and `test` suites, `low test std/...` and the Win32 tests on a Windows runner. That runner uses a `low.exe` and `lowtest.exe` built for Windows. The `windows` suite prints the processor and the enabled XState feature mask of its host. It runs a program whose expected stderr comes back empty once more, and the report holds the exit status of both runs. So a lost panic message on a runner can be told from a host that always loses it. The `compiler/tests/asm` and `compiler/tests/link` oracle tests need the pinned binutils and LLVM below. The workflow does not install them, so these tests run by hand.
+The tests are Low programs. `compiler/lowtest` is the fixture harness. Build it with `low build -c release compiler/lowtest -o lowtest`. Then run `lowtest <low binary> [run|examples|fail|lint|test|windows|browser]... [-filter text]` from the repository root. It checks any `low` binary against the sidecar files using only its command line. Each `compiler/tests/<name>` is a `std/testing` program for `compiler/<name>`, run with `low run compiler/tests/<name>`. `low` tests `compiler/low`, `editors` tests the editor grammars and `ui` tests the `std/ui` modules. A test that needs a tool outside `low` skips when the tool is missing. The `run` and `examples` suites skip on a Windows host. The `windows` suite skips on a Linux host. So the workflow runs the `windows` and `test` suites, `low test std/...` and the Win32 tests on a Windows runner. That runner uses a `low.exe` and `lowtest.exe` built for Windows. The `windows` suite prints the processor and the enabled XState feature mask of its host. It runs a program whose expected stderr comes back empty once more, and the report holds the exit status of both runs. So a lost panic message on a runner can be told from a host that always loses it. The `compiler/tests/asm` and `compiler/tests/link` oracle tests need the pinned binutils and LLVM below. The workflow does not install them, so these tests run by hand.
 
 ### Fixtures
 
@@ -10024,7 +10091,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - `.maxrss` is a limit on peak memory in KB.
   - `.maxtime` is a limit on the wall-clock time of one run, as a duration such as `1s`. Only programs whose point is speed have one. A program with a `.maxtime` or `.maxrss` runs on its own, not alongside the others.
   - `.needed` lists the shared libraries the binary must link, one per line in sorted order. Without it the binary must be static with no interpreter. A program with one has no Windows build.
-  - `.tags` declares what the runner cannot learn from the program. `simd` marks a program that compiles to vector code and runs a second time with `LOW_SIMD=sse2`, and a third time with `LOW_SIMD=avx512` on a host whose `/proc/cpuinfo` lists `avx512f`, `avx512vl`, `avx512bw` and `avx512dq` (the `run` suite prints whether it does). `linux-only` marks a program that uses operating system services the Windows standard library lacks, such as signals, pseudo-terminals, inotify, Unix sockets, file modes or `/proc`. It marks a program that relies on a Linux kernel guarantee, such as appends from concurrent threads landing whole. Such a program has no Windows build. `debug` builds the program with `-c debug`. The runner builds each program with `--map` and fails when `simd` and the build it runs disagree: a program has vector code when the map lists a function's `.avx512`, `.avx2` and `.sse2` versions beside its stub.
+  - `.tags` declares what the runner cannot learn from the program. `simd` marks a program that compiles to vector code and runs a second time with `LOW_SIMD=sse2`, and a third time with `LOW_SIMD=avx512` on a host whose `/proc/cpuinfo` lists `avx512f`, `avx512vl`, `avx512bw` and `avx512dq` (the `run` suite prints whether it does). `linux-only` marks a program that uses operating system services the Windows standard library lacks, such as signals, pseudo-terminals, inotify, Unix sockets, file modes or `/proc`. It marks a program that relies on a Linux kernel guarantee, such as appends from concurrent threads landing whole. Such a program has no Windows build. `debug` builds the program with `-c debug`. `race` builds it with `-c race`, and the `browser` suite leaves it out. Every other program builds with `-c release`. `race_write` needs a host with two CPUs, since it passes only when the race is reported. The runner builds each program with `--map` and fails when `simd` and the build it runs disagree: a program has vector code when the map lists a function's `.avx512`, `.avx2` and `.sse2` versions beside its stub.
 - `testdata/windows` holds programs that only run on Windows, with `.out`, `.err` and `.maxtime`.
 - `std/<module>/examples` holds the module's examples, with `.out`. An example with no Windows build has a `.tags` of `linux-only`. The runner does not check `simd` for them.
 - `testdata/fail` holds programs that must fail to compile with the errors in `.err`, one per line, each ending with its diagnostic code in brackets. `two_independent_errors` reports two errors from one file, and `root_error_no_cascade` one error for a root mistake its later statements use, with no unused error for the local and the import that only the failed statement reads. File paths in the message are shown relative to the fixture. `.target` names the target to build for, such as `browser/wasm32`. `fixture.read_target` reads it. Without it the program builds for `linux/amd64`.
@@ -10059,7 +10126,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - `std/crypto/fhe/bfv`: batching against SHA-256 digests of the plaintexts SEAL 4.1's `BatchEncoder` makes for three parameter sets. Slot-wise `add`, `sub`, `negate`, `add_plain`, `multiply_plain`, `multiply`, `multiply_relinearize`, row rotations both ways and the row swap on random values. At the default parameters, the fresh budget is at least the bound `log2(Q) - log2(t * (N + 4) / 2) - 1`, each product costs at most `log2(t) + log2(N) + 2` bits, each budget is within 2 bits of SEAL's and exactly five squarings decrypt. Switching down to every level keeps the plaintext. A wrong secret key, a tampered ciphertext and a product relinearized with another key's relinearization key leave no budget. A missing Galois key fails. Ciphertexts at different levels refuse to add. Parameters above the standard's bound, of an unlisted degree, with a special prime smaller than a ciphertext prime or a plaintext modulus too large are rejected, and encoding is refused without batching.
   - `std/crypto/fhe/ckks`: the encoder against the plaintext SEAL 4.1's `CKKSEncoder` makes at degree 16 and against the SHA-256 digest of its plaintext at degree 8192, and the primes against SEAL's. At the default parameters, the precision of a fresh ciphertext, a rescaled square and a fourth power is each above a bound of 12 times the error derived from the parameters and within 1 bit of SEAL's. At the default parameters, the precision of rotations both ways and conjugation is above the bound with the key-switching error and 3 bits above SEAL's. SEAL's figures are means over repeated runs. `add`, `sub`, `negate`, `add_plain`, rotation and a rescaled `multiply_plain` at every level after `drop_to`. Three-part products that decrypt, add and relinearize. A wrong secret key and another key's relinearization key leave less than 1 bit. Each error variant from the operation or parameters that cause it.
   - `std/crypto/fhe/tfhe`: the default parameters against the reference library's set and each `Error` variant from the parameters that cause it. Torus products against the schoolbook product at degrees 2 to 1024 with extreme coefficients. Gadget digits are balanced and sum to the input rounded to the nearest multiple of the last digit. The measured deviation of the noise sampler at `2^-15` and `2^-25`. The noise of fresh ciphertexts, of the external product by a key bit of 0 and of 1, of the key switch and of a blind rotation is each within 10 to 25 percent of the variance the formulas predict. Decryption under a wrong secret key is right for about half the bits. Every gate on every input, on fresh ciphertexts and on ciphertexts of an earlier gate, with the phase before bootstrapping and the output phase at least 1/16 of a turn from the decision boundary, and `mux` for both selectors. Gates under another key's cloud key give both right and wrong bits. A 4-bit adder built from the gates sums 15 and 1 and 11 and 7.
-- The `browser` suite builds every `testdata/run` program and std example for `browser/wasm32`. It runs each one with `low run --target browser/wasm32` and compares stdout, stderr and the exit status with the same sidecars. It ignores compiler warnings on stderr. It does not apply `.maxtime`, `.needed` and `.tags`. `.maxrss` becomes `LOW_WASM_MAX_PAGES`, the limit divided by 64 KB. This does not hold for the programs `fixture.browser_page_environment` names (`heap_lazy_zero`, `region_reuse`, `rt_heap_release` and `ssa_fill_memory`). Their native peak stays below the size of their data because pages never touched are never committed, while the browser runtime zeroes every page it hands out. The suite skips entirely when `node` is not on `PATH`. With `LOW_GC=stress` in its environment, the suite runs the programs under the stress option of `### WebAssembly`: it builds each module with `LOW_GC` removed, because the compiler's own collector would also stress, and runs it with `node` and the `host.mjs` embedded in the harness. Its summary line counts three groups apart from the passes and failures:
+- The `browser` suite builds every `testdata/run` program and std example for `browser/wasm32`. It builds and runs each one with `-c release`, through `low run --target browser/wasm32`, and compares stdout, stderr and the exit status with the same sidecars. It ignores compiler warnings on stderr. It does not apply `.maxtime`, `.needed` and `.tags`. `.maxrss` becomes `LOW_WASM_MAX_PAGES`, the limit divided by 64 KB. This does not hold for the programs `fixture.browser_page_environment` names (`heap_lazy_zero`, `region_reuse`, `rt_heap_release` and `ssa_fill_memory`). Their native peak stays below the size of their data because pages never touched are never committed, while the browser runtime zeroes every page it hands out. The suite skips entirely when `node` is not on `PATH`. With `LOW_GC=stress` in its environment, the suite runs the programs under the stress option of `### WebAssembly`: it builds each module with `LOW_GC` removed, because the compiler's own collector would also stress, and runs it with `node` and the `host.mjs` embedded in the harness. Its summary line counts three groups apart from the passes and failures:
   - Skipped: programs the loader rejects with a `browser/wasm32 has no` message because they reach `std/sys` or a C library, and `region_freed`, whose use after a region faults only where a region unmaps its memory.
   - Unsupported by the back end: programs whose build fails with a `browser/wasm32:` message, such as `wait_readable` and `wait_writable`.
   - Any other build failure is a failure.
@@ -10084,6 +10151,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - instances of an edited generic function patched;
   - a kernel edit reloading the functions that launch it;
   - restarts on layout, signature and capture changes.
+- `compiler/stdfuzz` feeds mutated bytes to the parsers of the standard library through `std/fuzz`. It is built with `-c fuzz`. It has one target per parser: `json`, `yaml`, `toml`, `xml`, `msgpack`, `cbor`, `regex`, `url`, `http1`, `deflate`, `zstd`, `brotli`, `bzip2`, `lz4`, `snappy`, `xz`, `x509`, `x509_crl`, `x509_ocsp`, `x509_request`, `x509_key`, `der`, `protobuf`, `proto`, `qpack`, `huffman`, `sse`, `stun`, `sdp`, `mail`, `quic_frames`, `quic_header`, `quic_parameters`, `ssh_blob`, `ssh_certificate`, `ssh_line`, `ssh_known_hosts` and `ssh_authorized`. The `huffman`, `sse`, `quic_frames` and `quic_parameters` targets also panic when their output disagrees with itself: text that does not survive encoding and decoding, a stream that gives other events when fed in two pieces, and frames or parameters that do not parse after being written. Each target runs in a child process, so a panic ends the child and leaves its input in `running`. The parent keeps that input under `crashes/`, starts the next child and exits with status 1 when any target had a finding. A child that outlives its time by 30 seconds is killed and its input kept the same way. `-seeds` fails when a target rejects one of its own seeds. The `stdfuzz` workflow runs it each night.
 - `compiler/lowfuzz` generates well-typed, terminating programs from a choice stream (`compiler/fuzz/gen`). It predicts their output with a reference interpreter (`compiler/fuzz/model`). It builds each program for the host with the release profile and with the dev profile. The profiles give the same optimisation and hot-reload code generation as `low build` and `low dev`. It runs both builds and reports any of these (`compiler/fuzz/oracle`):
   - compiler panic;
   - rejected program;
