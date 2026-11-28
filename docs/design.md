@@ -111,7 +111,7 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 | `--target` | Picks `linux/amd64`, `windows/amd64` or `browser/wasm32`. Defaults to the host. |
 | `-c debug`, `--config debug` | Builds without optimisation. |
 | `-c release` | Optimises. This is the default. |
-| `-c fuzz` | Optimises, and makes every block of the program record that it ran, which `std/fuzz` reads. |
+| `-c fuzz` | Optimises, makes every block of the program record that it ran, which `std/fuzz` reads, and guards freed region memory as `-c debug` does. |
 | `--subsystem console\|gui` | Picks the PE subsystem of a Windows executable. |
 | `--trace file.json` | Writes a Chrome trace of the compilation. |
 | `--map file` | Writes the address of every symbol. |
@@ -1309,7 +1309,7 @@ The checker does not follow calls, and it reads the depth of a value only from a
 
 | Build | Reading the dangling value |
 | --- | --- |
-| `-c debug` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
+| `-c debug`, `-c fuzz` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
 | Release | Gives the freed region's data or the later region's data, because a release build keeps the first chunks of a freed region committed for the next region on the thread. It panics only once the chunk has gone back to the operating system. |
 
 #### Regions, threads and the collector
@@ -9236,7 +9236,7 @@ The garbage collector is a non-moving mark-sweep collector in the runtime:
   - Every live region's scan chunks, from the first object to the bump pointer, are conservative roots of a collection. Noscan chunks are never read. A candidate word that points into region memory is not followed; it sets a bit for its 64 KiB unit in a hit bitmap that each collection clears.
   - A quarantined range returns to the per-size pool of chunks after a collection in which no candidate word pointed into it, and a chunk is taken from the pool of its size before the range's bump pointer moves. When the range is exhausted, a chunk request collects once and retries, then panics with `region: address space exhausted`.
   - The 64 GiB range holds 65536 chunks of 1 MiB. A program that needs 3.3 GB of live region memory at once uses about 5% of it, and freed ranges are reused after one collection.
-  - A fault on a quarantined chunk, or on a kept chunk in a `-c debug` build, panics with `region: use of freed memory`. The panic comes from the signal handler on Linux and a vectored exception handler on Windows.
+  - A fault on a quarantined chunk, or on a kept chunk in a `-c debug` or `-c fuzz` build, panics with `region: use of freed memory`. The panic comes from the signal handler on Linux and a vectored exception handler on Windows.
   - `spawn` inside a region copies the call's environment from region memory to the heap before the green thread starts, and the new green thread has no current region.
   - Regions hold no state the hot-reload patches touch: a patch changes function code through `fn_table`, so an open region stays open.
 - `LOW_GCTRACE=1` prints one line per collection to stderr: `gc N pause_us= mark_us= sweep_us= live_kb= heap_kb= slow_allocs= refills= workers= return_us=`. The line comes from timestamps around the stop, mark, sweep, restart and the return of free pages after it, from per-thread counters of buffer refills and from the number of threads that marked, the collecting thread included.
