@@ -1270,6 +1270,42 @@ A panic ends the process without freeing regions.
 
 A pointer, slice or string that points into the region and is stored outside it dangles once the block ends. Storing it outside means keeping it in a variable, a heap object or a channel.
 
+The checker rejects the stores it can see with `region-escape`. Each region has a depth: code outside every region is at depth 0 and each nested `region` adds one. The checker gives every variable the depth of the memory it can point into.
+
+| Variable | Depth of its memory |
+| --- | --- |
+| Declared from a value the code builds, such as `new`, a call or an interpolated string | The depth of the declaration. |
+| Declared from a place, such as `let alias = h`, `let first = h.items[0]`, a `for` binding over a place or a `match` binding of a place | The depth of the variable that place starts from. |
+| Declared from `a ?? b` | The shallowest and the deepest of both sides. A side that leaves, such as `continue`, counts for nothing. |
+| Assigned again | The shallowest and the deepest of everything assigned to it. Storing through it uses the shallowest and storing it elsewhere uses the deepest. |
+
+A store names a place. The place has the depth of its variable's declaration when the store changes the variable itself, and the depth of the variable's memory when the store goes through a pointer, a slice, a map or a channel. A place is outside the region when its depth is less than the region's, and a store is rejected when the value's depth is greater than the place's.
+
+| Inside the region | Checked as |
+| --- | --- |
+| Assigning to an outside place whose type holds no pointer, string, slice, map, channel or function | Allowed. |
+| Assigning an outside place, `none`, a string literal or `[]` to an outside place | Allowed, since none of them is made in the region. |
+| Assigning any other value to an outside place | Rejected. |
+| `+=` on an outside string, a store into an outside map, and passing an outside place that holds memory as `mut`, which includes `push`, `pop`, `truncate` and `delete` | Rejected, since the callee may store or grow it. |
+| Sending a value that holds memory on an outside channel, unless the value is one of the allowed ones above | Rejected. |
+
+A closure written in the region is checked as the region is. A nested region treats the variables of the region around it as outside, and a value made in that outer region cannot be stored in a place outside both.
+
+```low
+var total = 0
+var longest = ""
+let words = ["low", "region"]
+let n = region {
+    let padded = "{words[1]}!"
+    total += padded.len
+    longest = words[1]
+    padded.len
+}
+print("{n} {total} {longest}")
+```
+
+The checker does not follow calls, and it reads the depth of a value only from a place. A function called in the region that stores its argument through a pointer it was given, an outside pointer that reaches the region as a call's result or through a field of a variable declared in the region, a `var` that a loop points at outside memory after a store through it, a `spawn` in the region and C code can still keep region memory, and reading it behaves as follows.
+
 | Build | Reading the dangling value |
 | --- | --- |
 | `-c debug` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
@@ -3068,6 +3104,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
 | `redeclared` | error | A name is declared twice in one scope: a type, function, constant, field, variant, parameter or drop. | `fn f() {}` then `fn f() {}` |
 | `regex` | error | A generated regex call is not given one valid pattern literal. | `import std/regex` then `let re = regex.generated("(a")` |
+| `region-escape` | error | Code in a region stores a value made there in memory from outside it, or grows such memory. | `var kept: i64[] = []` then `region { kept.push(1) }` |
 | `region-exit` | error | `return`, `break`, `continue` or `?` leaves a region. | `region { return 1 }` |
 | `region-result` | error | A region returns a value that holds region memory it cannot copy out. | `let f = region { fn() -> i64 { 1 } }` |
 | `reserved-name` | error | A name starts with `__`. | `fn __f() {}` |
