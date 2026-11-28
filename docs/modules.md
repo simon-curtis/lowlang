@@ -2279,8 +2279,9 @@ The compiler reads them from the source. When run as a program, each prints its 
 | --- | --- |
 | `revision` | The commit that `git rev-parse HEAD` prints in the program's project directory, and is empty when that fails. |
 | `time` | The build time in seconds since the Unix epoch. It is read from `SOURCE_DATE_EPOCH` when that holds an integer and from the clock otherwise. |
+| `debug` | `true` in a build of the `debug` configuration, which `low build`, `low run` and `low dev` make by default, and `false` in a `release` build, the default of `low install` and `low test`. |
 
-The compiler writes both constants when the program imports the module. So a program that does not import it runs no `git` and does not depend on the time it was built. `low lsp` and `low doc std` see the empty placeholders.
+The compiler writes the constants when the program imports the module. So a program that does not import it runs no `git` and does not depend on the time it was built. `low lsp` and `low doc std` see the empty placeholders.
 
 ## std/cdp
 

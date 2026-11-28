@@ -73,7 +73,7 @@ fn main() {
 ./low run compiler/bench -runs 10 -only fib,nbody
 ```
 
-Each `bench/<name>/` holds one program as `main.low` and, for most, `main.ts`. The runner builds them with `low build` and `bun build --compile`, and fails a language whose output differs. It reports build time, binary size, median and minimum wall time, CPU time and peak RSS, with wall time relative to the first language. `-low` names the compiler to build with; the `low` on `PATH` is the default.
+Each `bench/<name>/` holds one program as `main.low` and, for most, `main.ts`. The runner builds them with `low build -c release` and `bun build --compile`, and fails a language whose output differs. It reports build time, binary size, median and minimum wall time, CPU time and peak RSS, with wall time relative to the first language. `-low` names the compiler to build with; the `low` on `PATH` is the default.
 
 | Benchmark | Exercises |
 |---|---|
@@ -124,7 +124,7 @@ The call chain comes from the frame pointers, so a runtime routine that keeps no
 A Windows program is sampled by cycles and needs the map of `low build --map`:
 
 ```sh
-./low build compiler/low -o low-mapped.exe --map low.map
+./low build -c release compiler/low -o low-mapped.exe --map low.map
 ./low prof --map low.map --folded stacks.txt -- ./low-mapped.exe build ../app
 ```
 
@@ -175,7 +175,7 @@ npm run render --prefix ../assets/brand/video
 | `site/public/playground.wasm` | `compiler/playground` built for `browser/wasm32`, ignored by git. |
 | `site/dist/` | The bundled site, ignored by git. |
 
-`npm run build` runs the `site` task in `site/vite.config.ts`: `low run site/gen` and `low build compiler/playground --target browser/wasm32 -o site/public/playground.wasm`, then `node check/highlight.mjs`, then `vp build`. The check colours every generated snippet outside a signature with `site/src/highlight.js` and fails when a class differs from the generator's, `m` aside, since the generator takes modules from the checker. Both `low` commands run the `low` on `PATH`, which is built from this tree (`low build compiler/low`) because the bootstrap release has no WebAssembly back end. `npm run dev` generates once, builds the playground module and serves the pages, reloading styles and scripts as they change. `vp build` bundles every generated page and gives each stylesheet, script, font and the search index a content-hashed name under `assets/`; `site/public/_headers` lets browsers cache `assets/` without revalidating.
+`npm run build` runs the `site` task in `site/vite.config.ts`: `low run -c release site/gen` and `low build -c release compiler/playground --target browser/wasm32 -o site/public/playground.wasm`, then `node check/highlight.mjs`, then `vp build`. The check colours every generated snippet outside a signature with `site/src/highlight.js` and fails when a class differs from the generator's, `m` aside, since the generator takes modules from the checker. Both `low` commands run the `low` on `PATH`, which is built from this tree (`low build compiler/low`) because the bootstrap release has no WebAssembly back end. `npm run dev` generates once, builds the playground module and serves the pages, reloading styles and scripts as they change. `vp build` bundles every generated page and gives each stylesheet, script, font and the search index a content-hashed name under `assets/`; `site/public/_headers` lets browsers cache `assets/` without revalidating.
 
 The generator:
 
