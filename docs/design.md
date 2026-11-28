@@ -1954,7 +1954,7 @@ If a `dir`, `dir/...` or `path/name_test.low:LINE` names nothing below the curre
 | `--update` | Passes `-update` to the child, which rewrites golden files. |
 | `--nocache` | Builds every program and runs every test instead of reusing cached programs and replaying cached passes, and stores nothing. |
 | `--max-errors n` | Stops checking a module's build after `n` errors, 50 by default. |
-| `-c name`, `--config name` | Builds the test programs in the `release`, `debug` or `race` configuration. `release` is the default. |
+| `-c name`, `--config name` | Builds the test programs in the `release`, `debug`, `fuzz` or `race` configuration. `release` is the default. |
 
 #### How a test run builds and runs
 
