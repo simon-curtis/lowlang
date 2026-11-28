@@ -102,6 +102,8 @@ rt_hex_digits:
 
 	.bss
 	.p2align 3
+rt_coverage:
+	.zero RT_COVERAGE_SLOTS
 rt_heap_lock:
 	.zero 8
 rt_heap_start:
@@ -1164,6 +1166,11 @@ rt_next_word:
 	ret
 7:
 	mov rax, -1
+	ret
+
+	.globl rt_coverage_map
+rt_coverage_map:
+	lea rax, [rip+rt_coverage]
 	ret
 
 	.globl rt_argc
