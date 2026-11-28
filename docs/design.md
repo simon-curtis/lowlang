@@ -2669,7 +2669,7 @@ wait_readable(fd)
 - The function value and the arguments are evaluated before it starts.
 - `mut` arguments are not allowed.
 - A function that can fail must have its error handled inside the spawned call.
-- A spawned closure, or a closure written inside one or passed to `spawn`, cannot change a local it captures (`spawn-write`). Assigning it, passing it as `mut`, calling `push`, `pop`, `truncate` or `delete` on it, storing into a map it holds and setting one of its fields are all changes. Writes through a pointer and stores into a slice element are not checked. Send values back over a channel.
+- A spawned closure, or a closure written inside one or passed to `spawn`, cannot change a local it captures (`spawn-write`). Assigning it, passing it as `mut`, calling `push`, `pop`, `truncate` or `delete` on it, storing into a map it holds and setting one of its fields are all changes. Writes through a pointer and stores into a slice element are not checked. Two green threads that write one such value without a lock race, and a `-c race` build reports them. Send values back over a channel.
 
 A program ends when `main` returns, whatever other green threads are doing.
 
@@ -2722,7 +2722,7 @@ print(sizes("base", "local") catch { Missing(path) => -1 })
 | Branches | Expressions separated by commas or newlines. |
 | Scope | The names are bound when the fork ends. A branch reads the locals around the `let`, never a name of the same `let` (`fork-sibling`). |
 | Threads | A fork of n branches starts n-1 green threads and runs the last branch on the forking one, which then waits. |
-| Writes | A branch cannot change a local it captures (`fork-write`), under the same rule as a spawned closure. Writes through a pointer and stores into a slice element are not checked. |
+| Writes | A branch cannot change a local it captures (`fork-write`), under the same rule as a spawned closure. Writes through a pointer and stores into a slice element are not checked, and a `-c race` build reports two branches that race on one. |
 | Errors | `?` or `fail` in a branch ends that branch with an error. Every branch still runs to its end. The statement then fails with the error of the first failing branch in source order, so the result does not depend on timing. The enclosing function needs that error type. |
 | Exits | `return`, `break`, `continue` and a `catch` mapping cannot leave a branch (`fork-exit`). A closure inside a branch returns for itself, and a loop inside a branch takes its own `break` and `continue`. |
 | Values | A branch cannot produce a value with `drop`. |
