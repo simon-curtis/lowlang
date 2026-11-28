@@ -78,9 +78,9 @@ work=$(mktemp -d) || fail "cannot create a temporary directory"
 trap 'rm -rf "$work"' EXIT INT TERM
 
 cd "$root"
-"$seed" build compiler/low -o "$work/stage1" || fail "the seed could not build stage 1"
-"$work/stage1" build compiler/low -o "$work/stage2" || fail "stage 1 could not build stage 2"
-"$work/stage2" build compiler/low -o "$work/stage3" || fail "stage 2 could not build stage 3"
+"$seed" build -c release compiler/low -o "$work/stage1" || fail "the seed could not build stage 1"
+"$work/stage1" build -c release compiler/low -o "$work/stage2" || fail "stage 1 could not build stage 2"
+"$work/stage2" build -c release compiler/low -o "$work/stage3" || fail "stage 2 could not build stage 3"
 
 if ! cmp -s "$work/stage2" "$work/stage3"; then
     fail "stage 2 and stage 3 differ"

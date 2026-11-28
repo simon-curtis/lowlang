@@ -5,7 +5,7 @@
 Run as root, it checks passwords against `/etc/shadow` (yescrypt, SHA-512-crypt, SHA-256-crypt and bcrypt hashes) and public keys against each user's `authorized_keys`, starts every session as the user in a new session on a pseudo-terminal when the client asks for one, records logins in utmp and wtmp, and serves `Subsystem sftp internal-sftp` by running itself as `sshd sftp-server` under the user's account.
 
 ```
-low build docs/examples/sshd/sshd.low -o /usr/local/sbin/low-sshd
+low build -c release docs/examples/sshd/sshd.low -o /usr/local/sbin/low-sshd
 /usr/local/sbin/low-sshd -t -f /etc/ssh/sshd_config
 ```
 
