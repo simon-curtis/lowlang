@@ -17,16 +17,37 @@ pub struct Built {
     pub table: *amd64.FuncTable?
 }
 
+enum Route {
+    Module
+    Image
+    Patchable
+}
+
+fn route(profile: compiler.Profile) -> Route {
+    if !target.native(profile.platform) {
+        return Route.Module
+    }
+    if profile.hot {
+        return Route.Patchable
+    }
+    Route.Image
+}
+
 struct Toolchain {
     assembler: asm.Options
     linker: fn(asm.Object, []str, compiler.Profile) -> link.Image ! Error
 }
 
-fn toolchain(p: amd64.Platform) -> Toolchain {
+fn toolchain(p: amd64.Platform, r: Route) -> Toolchain {
+    let patchable = r == Route.Patchable
     match p {
-        Sysv => Toolchain { assembler: asm.Options { align_branches: true }, linker: link_elf }
-        Win64 => Toolchain { assembler: asm.Options { clang_layout: true }, linker: link_pe }
+        Sysv => Toolchain { assembler: asm.Options { align_branches: true }, linker: if patchable { link_elf_fixed } else { link_elf } }
+        Win64 => Toolchain { assembler: asm.Options { clang_layout: true }, linker: if patchable { link_pe_fixed } else { link_pe } }
     }
+}
+
+fn toolchain_of(u: *compiler.Unit) -> Toolchain {
+    toolchain(platform_of(u), route(u.profile))
 }
 
 fn platform_of(u: *compiler.Unit) -> amd64.Platform {
@@ -34,7 +55,7 @@ fn platform_of(u: *compiler.Unit) -> amd64.Platform {
 }
 
 pub fn assembler(platform: target.OS) -> asm.Options {
-    toolchain(amd64.new_platform(platform)).assembler
+    toolchain(amd64.new_platform(platform), Route.Image).assembler
 }
 
 fn length_prefixed(module: []u8) -> []u8 {
@@ -55,13 +76,12 @@ fn kernel_module(program: *ir.Program, k: *ir.Func) -> []u8 ! Error {
     length_prefixed(module)
 }
 
-fn embedded(u: *compiler.Unit) -> [str: []u8] ! Error {
+fn embedded(u: *compiler.Unit) -> [str: []u8] {
     let program = u.program ?? panic("unit without a program")
     let held: [str: []u8] = [:]
     for path, data in compiler.held_embeds(u) {
         held[path] = data
     }
-    hold_modules(u)?
     for path, image in program.modules {
         held[path] = image
     }
@@ -81,9 +101,10 @@ fn hold_modules(u: *compiler.Unit) ! Error {
 }
 
 fn unit_assembler(u: *compiler.Unit) -> asm.Options ! Error {
-    var options = toolchain(platform_of(u)).assembler
+    hold_modules(u)?
+    var options = toolchain_of(u).assembler
     options.independent_chunks = true
-    options.embeds = embedded(u)?
+    options.embeds = embedded(u)
     options.digests = compiler.embed_digests(u)
     options.sizes = compiler.embed_sizes(u)
     let embedded = compiler.embedded_bytes(u)
@@ -91,28 +112,20 @@ fn unit_assembler(u: *compiler.Unit) -> asm.Options ! Error {
     options
 }
 
-fn native_unit(unit: *compiler.Unit) ! Error {
-    let os = unit.profile.platform
-    if !target.native(os) {
-        fail failed("no assembly for the {target.string(os)} target")
-    }
-}
-
-fn new_table(u: *compiler.Unit) -> *amd64.FuncTable? {
-    if !u.profile.hot {
-        return none
-    }
+fn new_table(u: *compiler.Unit) -> *amd64.FuncTable {
     let program = u.program ?? panic("unit without a program")
     amd64.new_func_table(program)
 }
 
 pub fn generate(unit: *compiler.Unit) -> amd64.Output ! Error {
-    let table = new_table(unit)
-    generate_with(unit, table)?
+    match route(unit.profile) {
+        Module => fail failed("no assembly for the {target.string(unit.profile.platform)} target")
+        Image => generate_with(unit, none)?
+        Patchable => generate_with(unit, new_table(unit))?
+    }
 }
 
 pub fn generate_with(unit: *compiler.Unit, table: *amd64.FuncTable?) -> amd64.Output ! Error {
-    native_unit(unit)?
     hold_modules(unit)?
     let program = unit.program ?? panic("unit without a program")
     let platform = platform_of(unit)
@@ -133,7 +146,6 @@ fn assemble_text(unit: *compiler.Unit, table: *amd64.FuncTable?) -> Assembly ! E
 }
 
 fn assemble_chunks(unit: *compiler.Unit) -> Assembly ! Error {
-    native_unit(unit)?
     let options = unit_assembler(unit)?
     let program = unit.program ?? panic("unit without a program")
     let platform = platform_of(unit)
@@ -148,10 +160,9 @@ fn assemble_chunks(unit: *compiler.Unit) -> Assembly ! Error {
 
 fn link_assembly(unit: *compiler.Unit, assembly: Assembly) -> link.Image ! Error {
     let program = unit.program ?? panic("unit without a program")
-    let chain = toolchain(platform_of(unit))
     let libraries = ir.libraries(program)
     ir.mark(unit.jobs, "link")
-    let linker = chain.linker
+    let linker = toolchain_of(unit).linker
     linker(assembly.object, libraries, unit.profile)?
 }
 
@@ -166,16 +177,21 @@ pub fn link_chunk_image(unit: *compiler.Unit) -> link.Image ! Error {
 }
 
 pub fn build(unit: *compiler.Unit, output: str) -> Built ! Error {
-    if !target.native(unit.profile.platform) {
-        return build_wasm(unit, output)?
+    match route(unit.profile) {
+        Module => build_module(unit, output)?
+        Image => {
+            let assembly = assemble_chunks(unit)?
+            write_linked(unit, assembly, none, output)?
+        }
+        Patchable => {
+            let table = new_table(unit)
+            let assembly = assemble_text(unit, table)?
+            write_linked(unit, assembly, table, output)?
+        }
     }
-    let table = new_table(unit)
-    var assembly = Assembly { object: asm.Object {}, funcs: [:] }
-    if table == none {
-        assembly = assemble_chunks(unit)?
-    } else {
-        assembly = assemble_text(unit, table)?
-    }
+}
+
+fn write_linked(unit: *compiler.Unit, assembly: Assembly, table: *amd64.FuncTable?, output: str) -> Built ! Error {
     let image = link_assembly(unit, assembly)?
     ir.mark(unit.jobs, "write")
     write_image(output, image)?
@@ -188,27 +204,31 @@ pub fn module(unit: *compiler.Unit) -> []u8 ! Error {
     wasm.generate(program, files) catch Wasm
 }
 
-fn build_wasm(unit: *compiler.Unit, output: str) -> Built ! Error {
+fn build_module(unit: *compiler.Unit, output: str) -> Built ! Error {
     ir.mark(unit.jobs, "wasm")
     let image = module(unit)?
     ir.mark(unit.jobs, "write")
-    write_executable(output, image)?
+    write_image(output, link.whole(image))?
     Built { funcs: [:], symbols: [:], table: none }
 }
 
 pub fn patch(b: Built, unit: *compiler.Unit, table: *amd64.FuncTable, changed: []str, suffix: str, base: i64) -> link.PatchImage ! Error {
     let program = unit.program ?? panic("unit without a program")
     let platform = platform_of(unit)
-    let source = amd64.generate_patch(program, platform, changed, table, suffix)
     let options = unit_assembler(unit)?
+    let source = amd64.generate_patch(program, platform, changed, table, suffix)
     let object = asm.assemble(source, options) catch Assemble
     link.patch(object, base, b.symbols) catch Link
 }
 
-fn link_elf(object: asm.Object, libraries: []str, profile: compiler.Profile) -> link.Image ! Error {
-    if libraries.len == 0 && profile.hot {
+fn link_elf_fixed(object: asm.Object, libraries: []str, profile: compiler.Profile) -> link.Image ! Error {
+    if libraries.len == 0 {
         return link.static_fixed(object) catch Link
     }
+    link_elf(object, libraries, profile)?
+}
+
+fn link_elf(object: asm.Object, libraries: []str, profile: compiler.Profile) -> link.Image ! Error {
     if libraries.len == 0 {
         return link.static(object) catch Link
     }
@@ -217,10 +237,11 @@ fn link_elf(object: asm.Object, libraries: []str, profile: compiler.Profile) -> 
     link.dynamic(object, resolved) catch Link
 }
 
+fn link_pe_fixed(object: asm.Object, libraries: []str, profile: compiler.Profile) -> link.Image ! Error {
+    link.pe_fixed(object) catch Link
+}
+
 fn link_pe(object: asm.Object, libraries: []str, profile: compiler.Profile) -> link.Image ! Error {
-    if profile.hot {
-        return link.pe_fixed(object) catch Link
-    }
     if profile.symbols {
         return link.pe_symbols(object, pe_options(profile)) catch Link
     }
@@ -244,15 +265,6 @@ pub fn link_resources(r: compiler.Resources) -> link.Resources {
 fn file_data(f: compiler.File?) -> []u8 {
     let held = f ?? return []
     held.data
-}
-
-fn write_executable(output: str, image: []u8) ! Error {
-    remove_existing(output) catch {
-        e => fail failed("replace {output}: remove {output}: {compiler.reason(e)}")
-    }
-    file.write_file_mode(output, image, 0o755) catch {
-        e => fail failed("write {output}: open {output}: {compiler.reason(e)}")
-    }
 }
 
 fn write_image(output: str, image: link.Image) ! Error {
