@@ -2206,78 +2206,83 @@ fn ordering(c: *Checker, e: *ast.Binary, first: *types.Type?, settled: *types.Ty
     e.type = c.universe.bool
 }
 
+enum Callee {
+    BuiltinCallee(b: *Builtin)
+    ValueCallee(t: *types.Type)
+    ConversionCallee(t: *types.Type)
+    VariantCallee(found: Inferred)
+    FuncCallee(f: *ast.Func)
+    TypeCallee(t: *types.Type, sel: *ast.Selector)
+    GenericCallee(g: *Generic, sel: *ast.Selector)
+    RegexCallee
+    MethodCallee(sel: *ast.Selector)
+    InstanceCallee(inst: *ast.Instance)
+}
+
 fn call(c: *Checker, e: *ast.Call, want: *types.Type?) ! diag.Error {
-    if e.prepended && first_mut(c, e.callee)? {
-        prepend_mut(e)
-    }
+    invoke(c, e, callee(c, e, want)?, want)?
+}
+
+fn callee(c: *Checker, e: *ast.Call, want: *types.Type?) -> Callee ! diag.Error {
     match e.callee {
-        Ident(fn_ident) => {
-            match builtin_named(c, fn_ident.name, e.prepended) {
-                some(b) => {
-                    if b.has_handler {
-                        call_builtin(c, b, e, want)?
-                        return
-                    }
-                }
-                none => {}
-            }
-            if captures(c, fn_ident.name, e.prepended) {
-                indirect(c, e)?
-                return
-            }
-            match c.ctx.bound[fn_ident.name] {
-                some(t) => {
-                    if t.is_number() {
-                        convert(c, e, t)?
-                        return
-                    }
-                }
-                none => {}
-            }
-            match infer_variant(c, want, fn_ident.name) {
-                some(found) => {
-                    construct(c, e, found.type, found.variant, [])?
-                    return
-                }
-                none => {}
-            }
-            let target = local_func(c, fn_ident.name) ?? fail At(e.pos, "unknown-name", "undefined function: {fn_ident.name}")
-            outside_top_level(c, target, e.pos)?
-            call_func(c, e, target, want)?
-        }
-        Selector(sel) => selector_call(c, e, sel, want)?
-        Instance(inst) => instance_call(c, e, inst, want)?
-        _ => indirect(c, e)?
+        Ident(id) => return named_callee(c, e, id, want)?
+        Selector(sel) => return selector_callee(c, e, sel)?
+        Instance(inst) => return InstanceCallee(inst)
+        _ => return value_callee(c, e)?
     }
 }
 
-fn selector_call(c: *Checker, e: *ast.Call, sel: *ast.Selector, want: *types.Type?) ! diag.Error {
+fn value_callee(c: *Checker, e: *ast.Call) -> Callee ! diag.Error {
+    ValueCallee(plain(c, e.callee, none)?)
+}
+
+fn named_callee(c: *Checker, e: *ast.Call, id: *ast.Ident, want: *types.Type?) -> Callee ! diag.Error {
+    match builtin_named(c, id.name, e.prepended) {
+        some(b) => {
+            if b.has_handler {
+                return BuiltinCallee(b)
+            }
+        }
+        none => {}
+    }
+    if captures(c, id.name, e.prepended) {
+        return value_callee(c, e)?
+    }
+    match c.ctx.bound[id.name] {
+        some(t) => {
+            if t.is_number() {
+                return ConversionCallee(t)
+            }
+        }
+        none => {}
+    }
+    match infer_variant(c, want, id.name) {
+        some(found) => return VariantCallee(found)
+        none => {}
+    }
+    let target = local_func(c, id.name) ?? fail At(e.pos, "unknown-name", "undefined function: {id.name}")
+    outside_top_level(c, target, e.pos)?
+    FuncCallee(target)
+}
+
+fn selector_callee(c: *Checker, e: *ast.Call, sel: *ast.Selector) -> Callee ! diag.Error {
     let base = name_of(c, sel.x)
     let t = type_named(c, base)?
     let g = generic_named(c, base)?
     match t {
-        some(found) => {
-            variant_call(c, e, sel, found)?
-            return
-        }
+        some(found) => return TypeCallee(found, sel)
         none => {}
     }
     match g {
-        some(generic) => {
-            let found = generic_enum(c, generic, sel.name, e.args, want, sel.pos)?
-            construct(c, e, found.type, found.variant, found.args)?
-            return
-        }
+        some(generic) => return GenericCallee(generic, sel)
         none => {}
     }
     match member_of(c, sel) {
         some(m) => {
             if generates_regex(c, m.alias.name, sel.name) {
-                generated_regex(c, e)?
-                return
+                return RegexCallee
             }
-            call_func(c, e, imported_func(m)?, want)?
-            return
+            return FuncCallee(imported_func(m)?)
         }
         none => {}
     }
@@ -2286,10 +2291,45 @@ fn selector_call(c: *Checker, e: *ast.Call, sel: *ast.Selector, want: *types.Typ
         _ => {}
     }
     if e.prepended {
-        indirect(c, e)?
-        return
+        return value_callee(c, e)?
     }
-    method(c, e, sel, want)?
+    MethodCallee(sel)
+}
+
+fn takes_mut(e: *ast.Call, target: Callee) -> bool {
+    match target {
+        BuiltinCallee(b) => is_mut(b, 0)
+        FuncCallee(f) => f.params.len > 0 && f.params[0].mutable
+        ValueCallee(t) => t.kind == FuncKind && e.args.len == t.params.len && t.muts[0]
+        _ => false
+    }
+}
+
+fn invoke(c: *Checker, e: *ast.Call, target: Callee, want: *types.Type?) ! diag.Error {
+    if e.prepended && takes_mut(e, target) {
+        match e.args[0] {
+            Ref(r) => {}
+            _ => {
+                let first = e.args[0]
+                e.args[0] = ast.Expr.Ref(new(ast.Ref { x: first, pos: ast.position(first) }))
+            }
+        }
+    }
+    match target {
+        BuiltinCallee(b) => call_builtin(c, b, e, want)?
+        ValueCallee(t) => indirect(c, e, t)?
+        ConversionCallee(t) => convert(c, e, t)?
+        VariantCallee(found) => construct(c, e, found.type, found.variant, [])?
+        FuncCallee(f) => call_func(c, e, f, want)?
+        TypeCallee(t, sel) => variant_call(c, e, sel, t)?
+        GenericCallee(g, sel) => {
+            let found = generic_enum(c, g, sel.name, e.args, want, sel.pos)?
+            construct(c, e, found.type, found.variant, found.args)?
+        }
+        RegexCallee => generated_regex(c, e)?
+        MethodCallee(sel) => method(c, e, sel, want)?
+        InstanceCallee(inst) => instance_call(c, e, inst, want)?
+    }
 }
 
 fn method(c: *Checker, e: *ast.Call, sel: *ast.Selector, want: *types.Type?) ! diag.Error {
@@ -2299,7 +2339,7 @@ fn method(c: *Checker, e: *ast.Call, sel: *ast.Selector, want: *types.Type?) ! d
         some(f) => {
             if f.type.kind == FuncKind {
                 sel.x = ast.Expr.Receiver(receiver)
-                indirect(c, e)?
+                invoke(c, e, value_callee(c, e)?, want)?
                 return
             }
         }
@@ -2314,10 +2354,7 @@ fn method(c: *Checker, e: *ast.Call, sel: *ast.Selector, want: *types.Type?) ! d
     }
     match target {
         some(f) => {
-            if f.params.len > 0 && f.params[0].mutable {
-                prepend_mut(e)
-            }
-            call_func(c, e, f, want)?
+            invoke(c, e, FuncCallee(f), want)?
             return
         }
         none => {}
@@ -2392,26 +2429,12 @@ fn imported_receiver_func(c: *Checker, t: *types.Type, name: str, pos: diag.Pos)
     found[0]
 }
 
-fn prepend_mut(e: *ast.Call) {
-    match e.args[0] {
-        Ref(r) => {}
-        _ => {
-            let first = e.args[0]
-            e.args[0] = ast.Expr.Ref(new(ast.Ref { x: first, pos: ast.position(first) }))
-        }
-    }
-}
-
-fn indirect(c: *Checker, e: *ast.Call) ! diag.Error {
-    let t = plain(c, e.callee, none)?
+fn indirect(c: *Checker, e: *ast.Call, t: *types.Type) ! diag.Error {
     if t.kind != FuncKind {
         fail At(e.pos, "not-callable", "cannot call a value of type {t.text()}")
     }
     if e.args.len != t.params.len {
         fail At(e.pos, "arity", "{t.text()} takes {t.params.len} arguments, found {e.args.len}")
-    }
-    if e.prepended && t.muts[0] {
-        prepend_mut(e)
     }
     for i, arg in e.args {
         match mut_argument(c, arg, t.muts[i], "{i + 1} of {t.text()}")? {
