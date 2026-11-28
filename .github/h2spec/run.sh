@@ -7,7 +7,7 @@ port=${3:-18473}
 work=$(mktemp -d)
 trap 'kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
 
-"$low" build "$(dirname "$0")/server.low" -o "$work/server"
+"$low" build -c release "$(dirname "$0")/server.low" -o "$work/server"
 "$work/server" "$port" &
 server=$!
 
