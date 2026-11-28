@@ -1,0 +1,266 @@
+import std/file
+import std/io
+import std/sys
+import std/time
+
+/// A function that reads untrusted bytes, with the inputs to start from.
+pub struct Target {
+    /// The name the target is chosen by.
+    pub name: str
+    /// Reads one input. A panic inside it is a finding.
+    pub run: fn(u8[])
+    /// Inputs the function accepts. Mutation starts from these.
+    pub seeds: u8[][] = []
+    /// Byte strings that mean something to the function, such as keywords and delimiters.
+    pub tokens: str[] = []
+}
+
+/// Where a session keeps its files and when it stops.
+pub struct Options {
+    /// The directory that holds `corpus/`, `crashes/` and `running`.
+    pub dir: str
+    /// The number of inputs to run. 0 sets no limit.
+    pub runs: i64 = 0
+    /// The time to run for, in milliseconds. 0 sets no limit.
+    pub millis: i64 = 0
+    /// The seed of the mutation sequence. 0 is read as 1.
+    pub seed: u64 = 1
+    /// The longest input, in bytes.
+    pub max_len: i64 = 4096
+}
+
+/// What a session did.
+pub struct Report {
+    /// Inputs run.
+    pub runs: i64
+    /// Coverage slots reached by any input.
+    pub slots: i64
+    /// Inputs kept because they reached a new slot, with the seeds.
+    pub corpus: i64
+}
+
+struct Session {
+    target: Target
+    options: Options
+    words: u64[]
+    seen: u64[]
+    corpus: u8[][]
+    running: file.FileHandle
+    state: u64
+    slots: i64 = 0
+}
+
+const coverage_words = 8192
+const corpus_dir = "corpus"
+const crashes_dir = "crashes"
+const running_file = "running"
+
+fn coverage() -> u64[] {
+    let words: ptr[u64] = __coverage()
+    view(words, coverage_words)
+}
+
+/// Reports whether the program was built with `-c fuzz`, so its code records the blocks it runs.
+pub fn instrumented() -> bool {
+    let words = coverage()
+    for w in words {
+        if w != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs `t.run` on mutated inputs until a limit in `o` is reached, and keeps each input that reaches new code under `corpus/`. It writes every input to `running` before the call, so the input of a run that panics stays on disk.
+pub fn run(t: Target, o: Options) -> Report ! io.Error {
+    let kept = file.child_path(o.dir, corpus_dir)
+    file.mkdir_all(kept)?
+    using running = file.create(file.child_path(o.dir, running_file))?
+    let s = open_session(t, o, running.handle)?
+    for seed in s.corpus {
+        let _ = s.attempt(seed)?
+    }
+    let stop = if o.millis > 0 { time.monotonic() + o.millis * 1000000 } else { 0 }
+    var runs = 0
+    for o.runs == 0 || runs < o.runs {
+        if stop > 0 && runs % 1024 == 0 && time.monotonic() >= stop {
+            break
+        }
+        let input = s.mutated()
+        if s.attempt(input)? {
+            s.corpus.push(input)
+            file.write_file(file.child_path(kept, digest(input)), input)?
+        }
+        runs += 1
+    }
+    file.truncate(running, 0)?
+    Report { runs, slots: s.slots, corpus: s.corpus.len }
+}
+
+/// Gives the input that was running when the last session in `dir` ended, or `none` when that session ended by itself.
+pub fn interrupted(dir: str) -> u8[]? ! io.Error {
+    let path = file.child_path(dir, running_file)
+    if !file.exists(path) {
+        return none
+    }
+    let held = file.read_file(path)?
+    if held.len < 8 {
+        return none
+    }
+    let len = io.le64(held, 0)
+    if len < 0 || 8 + len > held.len {
+        return none
+    }
+    some(held[8..8 + len])
+}
+
+/// Stores `input` under `crashes/` in `dir`, named by its digest, and returns the path.
+pub fn keep_crash(dir: str, input: u8[]) -> str ! io.Error {
+    let crashes = file.child_path(dir, crashes_dir)
+    file.mkdir_all(crashes)?
+    let path = file.child_path(crashes, digest(input))
+    file.write_file(path, input)?
+    path
+}
+
+fn open_session(t: Target, o: Options, running: file.FileHandle) -> *Session ! io.Error {
+    let kept = file.child_path(o.dir, corpus_dir)
+    var corpus: u8[][] = []
+    for seed in t.seeds {
+        corpus.push(seed)
+    }
+    for name in file.list(kept)? {
+        corpus.push(file.read_file(file.child_path(kept, name))?)
+    }
+    if corpus.len == 0 {
+        corpus.push([])
+    }
+    var seen: u64[] = []
+    for _ in 0..coverage_words {
+        seen.push(0)
+    }
+    let state = if o.seed == 0 { 1 } else { o.seed }
+    new(Session { target: t, options: o, words: coverage(), seen, corpus, running, state })
+}
+
+fn attempt(s: *Session, input: u8[]) -> bool ! io.Error {
+    var header: u8[] = [0, 0, 0, 0, 0, 0, 0, 0]
+    io.set_le64(header, 0, input.len)
+    let _ = sys.seek(s.running.fd, 0, sys.Seek.FromStart)?
+    file.write_all_on(s.running, header)?
+    file.write_all_on(s.running, input)?
+    for i in 0..s.words.len {
+        s.words[i] = 0
+    }
+    let run = s.target.run
+    run(input)
+    s.fresh() > 0
+}
+
+fn fresh(s: *Session) -> i64 {
+    var found = 0
+    for i, w in s.words {
+        let reached = w & ~s.seen[i]
+        if reached == 0 {
+            continue
+        }
+        s.seen[i] |= reached
+        var rest = reached
+        for rest != 0 {
+            found += 1
+            rest &= rest - 1
+        }
+    }
+    s.slots += found
+    found
+}
+
+fn next(s: *Session) -> i64 {
+    s.state ^= s.state << 13
+    s.state ^= s.state >> 7
+    s.state ^= s.state << 17
+    i64(s.state >> 1)
+}
+
+fn mutated(s: *Session) -> u8[] {
+    let from = s.corpus[s.next() % s.corpus.len]
+    var out: u8[] = []
+    for b in from {
+        out.push(b)
+    }
+    var rounds = 1 + s.next() % 4
+    for rounds > 0 {
+        rounds -= 1
+        s.change(mut out)
+    }
+    if out.len > s.options.max_len {
+        out.truncate(s.options.max_len)
+    }
+    out
+}
+
+fn change(s: *Session, mut out: u8[]) {
+    if out.len == 0 {
+        out.push(u8(s.next() % 256))
+        return
+    }
+    let at = s.next() % out.len
+    match s.next() % 7 {
+        0 => { out[at] ^= u8(1) << u8(s.next() % 8) }
+        1 => { out[at] = u8(s.next() % 256) }
+        2 => { out.truncate(at) }
+        3 => { out[at] = edge_byte(s.next() % 4) }
+        4 => s.splice(mut out, s.corpus[s.next() % s.corpus.len], at)
+        5 => {
+            if s.target.tokens.len > 0 {
+                s.splice(mut out, bytes(s.target.tokens[s.next() % s.target.tokens.len]), at)
+            }
+        }
+        _ => {
+            let piece = out[at..]
+            var n = 1 + s.next() % 16
+            for n > 0 {
+                n -= 1
+                out.push(piece[n % piece.len])
+            }
+        }
+    }
+}
+
+fn edge_byte(which: i64) -> u8 {
+    match which {
+        0 => 0
+        1 => 255
+        2 => 127
+        _ => 128
+    }
+}
+
+fn splice(s: *Session, mut out: u8[], piece: u8[], at: i64) {
+    if piece.len == 0 {
+        return
+    }
+    let from = s.next() % piece.len
+    let n = 1 + s.next() % (piece.len - from)
+    var tail: u8[] = []
+    for b in out[at..] {
+        tail.push(b)
+    }
+    out.truncate(at)
+    for b in piece[from..from + n] {
+        out.push(b)
+    }
+    if s.next() % 2 == 0 {
+        for b in tail {
+            out.push(b)
+        }
+    }
+}
+
+fn digest(input: u8[]) -> str {
+    var h: u64 = 14695981039346656037
+    for b in input {
+        h = (h ^ u64(b)) * 1099511628211
+    }
+    "{h:x}"
+}

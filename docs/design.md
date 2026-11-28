@@ -111,6 +111,7 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 | `--target` | Picks `linux/amd64`, `windows/amd64` or `browser/wasm32`. Defaults to the host. |
 | `-c debug`, `--config debug` | Builds without optimisation. |
 | `-c release` | Optimises. This is the default. |
+| `-c fuzz` | Optimises, and makes every block of the program record that it ran, which `std/fuzz` reads. |
 | `--subsystem console\|gui` | Picks the PE subsystem of a Windows executable. |
 | `--trace file.json` | Writes a Chrome trace of the compilation. |
 | `--map file` | Writes the address of every symbol. |
@@ -3560,6 +3561,7 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/csv` | RFC 4180 records with quoted fields, doubled quotes, embedded newlines and CRLF or LF line ends. |
 | `std/dotenv` | `.env` files. |
 | `std/flag` | Command-line flags from `Spec`s with help text, booleans and defaults: `--name value`, `--name=value`, single-dash forms and `--`. |
+| `std/fuzz` | Coverage-guided fuzzing of a function that reads bytes: `run` mutates a corpus and keeps what reaches new code, `interrupted` and `keep_crash` recover the input of a run that panicked. |
 | `std/log` | Leveled line logging (`debug`, `info`, `warn`, `error`) to a descriptor (stderr by default) as `level prefix: message`. |
 | `std/log/syslog` | RFC 5424 syslog. |
 | `std/log/journald` | The native protocol of systemd's journal. |
@@ -9177,6 +9179,7 @@ Standard library:
 
 Standard library intrinsics:
 
+- `__coverage()` is the address, as a `ptr`, of the 65,536-byte coverage map `rt_coverage`, through `rt_coverage_map`. The map starts zeroed and the collector does not scan it. In a `-c fuzz` build each block of generated code starts with one store of 1 to a slot of the map. The slot is a hash of the block's label, so two builds of one program use the same slots and two blocks may share one. No other build writes the map. On `browser/wasm32` the address is 0. Only `std/fuzz` calls it.
 - `__argc()`, `__argv(i)` and `__envv(i)` read the argument count, argument `i` and environment entry `i` (`null` past the end) as NUL-terminated `ptr[u8]`s. The start code saves them from the initial stack in a static program and from `main`'s arguments in a dynamic one.
 - `__syscall(n, args...)` makes Linux syscall `n` with up to six integer, `bool` or `ptr` arguments. It returns `rax` as `i64`, a negative errno on failure. It is available only on `linux/amd64`, and the checker rejects a call on any other target.
   - It lowers to a `syscall` instruction. The code generator emits it inline for a constant number on the non-blocking list, and otherwise as a call to `rt_sysblock` (see the Scheduler section).
@@ -10120,6 +10123,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - instances of an edited generic function patched;
   - a kernel edit reloading the functions that launch it;
   - restarts on layout, signature and capture changes.
+- `compiler/stdfuzz` feeds mutated bytes to the parsers of the standard library through `std/fuzz`. It is built with `-c fuzz`. It has one target per parser: `json`, `yaml`, `toml`, `xml`, `msgpack`, `cbor`, `regex`, `url`, `http1`, `deflate`, `zstd`, `brotli`, `bzip2`, `lz4`, `snappy` and `xz`. Each target runs in a child process, so a panic ends the child and leaves its input in `running`. The parent keeps that input under `crashes/`, starts the next child and exits with status 1 when any target had a finding. A child that outlives its time by 30 seconds is killed and its input kept the same way. `-seeds` fails when a target rejects one of its own seeds. The `stdfuzz` workflow runs it each night.
 - `compiler/lowfuzz` generates well-typed, terminating programs from a choice stream (`compiler/fuzz/gen`). It predicts their output with a reference interpreter (`compiler/fuzz/model`). It builds each program for the host with the release profile and with the dev profile. The profiles give the same optimisation and hot-reload code generation as `low build` and `low dev`. It runs both builds and reports any of these (`compiler/fuzz/oracle`):
   - compiler panic;
   - rejected program;
