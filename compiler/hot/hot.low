@@ -1,4 +1,3 @@
-import amd64
 import compiler
 import ir
 import native
@@ -91,16 +90,12 @@ pub struct Session {
     dir: str
     child: *Child? = none
     idle: chan[Ended] = chan[Ended]()
-    built: native.Built? = none
-    table: *amd64.FuncTable = new(amd64.FuncTable {})
-    funcs: [str: str] = [:]
+    pub patcher: *native.Patcher? = none
     signatures: [str: str] = [:]
     layout: str = ""
     libraries: []str = []
-    base: i64 = 0
     c_symbols: []str = []
     static_blocks: []str = []
-    pub next: i64 = 0
     builds: i64 = 0
 }
 
@@ -269,34 +264,38 @@ pub fn reload(s: *Session, token: *cancel.Token) ! Error {
         restart(s, unit, shape, reason)?
         return
     }
-    let program = unit.program ?? panic("unit without a program")
-    let table = amd64.func_table_extend(s.table, program)
-    if amd64.func_table_full(table) {
-        restart(s, unit, shape, "function table full")?
-        return
+    let p = patcher_of(s)
+    let planned = native.plan(p, unit) catch Compile
+    match planned {
+        Restart(why) => restart(s, unit, shape, why)?
+        Unchanged => log_line(s, "no code changes")
+        Changed(change) => patch(s, token, unit, shape, change)?
     }
-    let out = native.generate_with(unit, table) catch Compile
-    if out.funcs["main"] != s.funcs["main"] {
-        restart(s, unit, shape, "main changed")?
-        return
-    }
-    let changed = changed_funcs(s.funcs, out.funcs)
-    if changed.len == 0 {
-        log_line(s, "no code changes")
-        return
-    }
+}
+
+fn patcher_of(s: *Session) -> *native.Patcher {
+    s.patcher ?? panic("session without a build")
+}
+
+fn patch(s: *Session, token: *cancel.Token, unit: *compiler.Unit, shape: str, change: native.Change) ! Error {
     let began = time.monotonic()
-    patch(s, token, unit, table, changed) catch {
+    send(s, token, unit, change) catch {
         e => {
             restart(s, unit, shape, "reload failed: {message(e)}")?
             return
         }
     }
-    s.table = table
-    s.funcs = out.funcs
+    let program = unit.program ?? panic("unit without a program")
     s.signatures = signatures(program)
     let elapsed = elapsed_text(time.monotonic() - began)
-    log_line(s, "reloaded {text.join(changed, ", ")} in {elapsed}")
+    log_line(s, "reloaded {text.join(change.names, ", ")} in {elapsed}")
+}
+
+fn send(s: *Session, token: *cancel.Token, unit: *compiler.Unit, change: native.Change) ! Error {
+    let p = patcher_of(s)
+    let sent = native.mail(p, unit, change) catch Compile
+    apply(s, token, sent, change.names.len)?
+    native.delivered(p, change, sent)
 }
 
 fn elapsed_text(nanos: i64) -> str {
@@ -362,17 +361,6 @@ fn restart_reason(s: *Session, unit: *compiler.Unit, shape: str) -> str {
     ""
 }
 
-fn changed_funcs(old: [str: str], current: [str: str]) -> []str {
-    var changed: []str = []
-    for name in current {
-        if old[name] != current[name] {
-            changed.push(name)
-        }
-    }
-    slices.sort(mut changed)
-    changed
-}
-
 fn start(s: *Session, unit: *compiler.Unit, shape: str, reason: str) ! Error {
     s.builds += 1
     let name = "app{s.builds}{binary_suffix}"
@@ -382,16 +370,12 @@ fn start(s: *Session, unit: *compiler.Unit, shape: str, reason: str) ! Error {
     let child = start_child(s, binary)?
     let program = unit.program ?? panic("unit without a program")
     s.child = some(child)
-    s.built = some(built)
-    s.table = built.table ?? panic("build without a function table")
-    s.funcs = built.funcs
+    s.patcher = some(native.patcher(unit, built, s.builds))
     s.signatures = signatures(program)
     s.layout = shape
     s.libraries = ir.libraries(program)
     s.c_symbols = program.c_symbols
     s.static_blocks = program.static_blocks
-    s.base = amd64.hot_base(amd64.new_platform(unit.profile.platform))
-    s.next = 0
     log_line(s, reason)
 }
 
@@ -450,64 +434,22 @@ fn stop(s: *Session) {
     s.child = none
 }
 
-fn patch(s: *Session, token: *cancel.Token, unit: *compiler.Unit, table: *amd64.FuncTable, changed: []str) ! Error {
-    let suffix = "_r{s.builds}_{s.next}"
-    let built = s.built ?? panic("session without a build")
-    let base = s.base + s.next
-    let image = native.patch(built, unit, table, changed, suffix, base) catch Compile
-    let end = image.address + image.code.len - s.base
-    if end > amd64.hot_size {
-        fail Failed("hot code space exhausted")
-    }
-    let symbols = unsigned_symbols(image.symbols)
-    let entries = amd64.func_table_patch_entries(table, changed, suffix, symbols)
-    apply(s, token, image.code, image.address, entries, changed.len)?
-    s.next = (end + 15) & -16
-}
-
-fn unsigned_symbols(symbols: [str: i64]) -> [str: u64] {
-    let out: [str: u64] = [:]
-    for name in symbols {
-        out[name] = u64(symbols[name] ?? 0)
-    }
-    out
-}
-
-struct Mailbox {
-    list: i64
-    count: i64
-}
-
-fn mailbox(s: *Session) -> Mailbox ! Error {
-    let built = s.built ?? panic("session without a build")
-    let list = built.symbols[amd64.patch_list_symbol] ?? -1
-    if list < 0 {
-        fail Failed("program has no {amd64.patch_list_symbol}")
-    }
-    let count = built.symbols[amd64.patch_count_symbol] ?? -1
-    if count < 0 {
-        fail Failed("program has no {amd64.patch_count_symbol}")
-    }
-    Mailbox { list, count }
-}
-
-fn apply(s: *Session, token: *cancel.Token, code: []u8, address: i64, entries: []u8, count: i64) ! Error {
-    let box = mailbox(s)?
+fn apply(s: *Session, token: *cancel.Token, sent: native.Mail, count: i64) ! Error {
     let child = s.child ?? panic("session without a program")
     let memory = open_memory(s, child, token)?
     defer close_memory(memory)
-    write_memory(memory, code, address) catch {
-        e => fail Failed("writing code at 0x{text.hex(address)}: {e}")
+    write_memory(memory, sent.code, sent.address) catch {
+        e => fail Failed("writing code at 0x{text.hex(sent.address)}: {e}")
     }
-    write_memory(memory, entries, box.list) catch {
+    write_memory(memory, sent.entries, sent.list) catch {
         e => fail Failed("writing patch list: {e}")
     }
     let total = le64_bytes(count)
-    write_memory(memory, total, box.count) catch {
+    write_memory(memory, total, sent.count) catch {
         e => fail Failed("writing patch count: {e}")
     }
     notify(s, child, memory)?
-    wait_for_zero(token, memory, box.count) catch {
+    wait_for_zero(token, memory, sent.count) catch {
         e => {
             await_exit(child, token) catch {
                 _ => fail Failed("waiting for the program to apply the patch: {message(e)}")
