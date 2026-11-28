@@ -1,0 +1,182 @@
+import std/file
+import std/flag
+import std/fuzz
+import std/os
+import std/process
+import std/sys
+import std/text
+import std/time
+import std/time/duration
+import signals = std/os/signal
+
+const worker_command = "__run"
+const hang_grace_ms = 30000
+
+fn specs() -> []flag.Spec {
+    let temp = os.env("TMPDIR") ?? "/tmp"
+    [
+        flag.Spec { name: "target", help: "the parser to fuzz, or all", fallback: "all" }
+        flag.Spec { name: "time", help: "how long to fuzz each target", fallback: "60s" }
+        flag.Spec { name: "out", help: "directory for each target's corpus and crashes", fallback: "{temp}/stdfuzz" }
+        flag.Spec { name: "seed", help: "seed of the mutation sequence", fallback: "1" }
+        flag.Spec { name: "list", help: "print the targets and stop", boolean: true, fallback: "false" }
+        flag.Spec { name: "seeds", help: "check that each target accepts its seeds and stop", boolean: true, fallback: "false" }
+    ]
+}
+
+fn fail_usage(message: str) {
+    sys.write_all(2, bytes("{message}\nUsage of stdfuzz:\n{flag.usage(specs())}\n")) or {}
+    os.exit(2)
+}
+
+fn chosen(name: str) -> []Case {
+    if name == "all" {
+        return cases()
+    }
+    var found: []Case = []
+    for entry in cases() {
+        if entry.name == name {
+            found.push(entry)
+        }
+    }
+    found
+}
+
+fn rejected_seeds(list: []Case) -> i64 {
+    var rejected = 0
+    for entry in list {
+        let accepts = entry.accepts
+        let seeds = entry.seeds
+        for index, seed in seeds() {
+            if !accepts(seed) {
+                print("{entry.name}: seed {index} is rejected")
+                rejected += 1
+            }
+        }
+    }
+    rejected
+}
+
+fn work(args: []str) -> i64 {
+    let entry = chosen(args[0])[0]
+    let millis = text.parse_int(args[2]) catch { _ => 0 }
+    let seed = text.parse_int(args[3]) catch { _ => 1 }
+    let accepts = entry.accepts
+    let seeds = entry.seeds
+    let target = fuzz.Target { name: entry.name, run: fn(data: []u8) { let _ = accepts(data) }, seeds: seeds(), tokens: entry.tokens }
+    let report = fuzz.run(target, fuzz.Options { dir: args[1], millis, seed: u64(seed) }) catch {
+        cause => {
+            print("{entry.name}: {cause}")
+            return 2
+        }
+    }
+    print("{entry.name}: {report.runs} runs, {report.slots} slots, {report.corpus} inputs kept")
+    0
+}
+
+fn watch(child: *process.ChildHandle, millis: i64, done: chan[bool]) {
+    select {
+        _ = <-done => {}
+        _ = <-time.after(duration.milliseconds(millis)) => {
+            process.kill_on(child, signals.Signal.Kill) or {}
+        }
+    }
+}
+
+fn session(entry: Case, dir: str, millis: i64, seed: i64, executable: str) -> bool {
+    let command = process.command(executable, [worker_command, entry.name, dir, "{millis}", "{seed}"])
+    let child = process.start_handle(command) catch {
+        cause => {
+            print("{entry.name}: start: {cause}")
+            return false
+        }
+    }
+    let done = chan[bool](1)
+    spawn watch(child, millis + hang_grace_ms, done)
+    let ended = process.wait_on(child) catch { _ => process.Exit.Exited(2) }
+    done <- true
+    process.success(ended)
+}
+
+fn keep(entry: Case, dir: str) {
+    let input = fuzz.interrupted(dir) catch { _ => none }
+    match input {
+        some(found) => {
+            let path = fuzz.keep_crash(dir, found) catch { _ => "" }
+            print("{entry.name}: finding kept at {path}")
+        }
+        none => print("{entry.name}: the worker failed with no input running")
+    }
+}
+
+fn fuzz_case(entry: Case, root: str, millis: i64, seed: i64, executable: str) -> i64 {
+    let dir = file.child_path(root, entry.name)
+    file.mkdir_all(dir) catch {
+        cause => {
+            print("{entry.name}: {cause}")
+            return 1
+        }
+    }
+    let stop = time.now_millis() + millis
+    var findings = 0
+    var round = 0
+    for time.now_millis() < stop {
+        if session(entry, dir, stop - time.now_millis(), seed + round, executable) {
+            break
+        }
+        keep(entry, dir)
+        findings += 1
+        round += 1
+    }
+    findings
+}
+
+fn main() {
+    let args = os.args()
+    if args.len > 5 && args[1] == worker_command {
+        os.exit(work(args[2..]))
+    }
+    let parsed = flag.parse(specs(), args[1..]) catch {
+        _ => {
+            fail_usage("stdfuzz: bad flags")
+            return
+        }
+    }
+    let list = chosen(flag.get(parsed, "target"))
+    if list.len == 0 {
+        fail_usage("stdfuzz: unknown target {flag.get(parsed, "target")}")
+    }
+    if flag.enabled(parsed, "list") {
+        for entry in list {
+            print(entry.name)
+        }
+        return
+    }
+    if flag.enabled(parsed, "seeds") {
+        os.exit(if rejected_seeds(list) > 0 { 1 } else { 0 })
+    }
+    if !fuzz.instrumented() {
+        fail_usage("stdfuzz: build this program with -entry fuzz")
+    }
+    let length = duration.parse(flag.get(parsed, "time")) catch {
+        _ => {
+            fail_usage("stdfuzz: bad -time")
+            return
+        }
+    }
+    let seed = flag.number(parsed, "seed") catch { _ => 1 }
+    let executable = os.executable() catch {
+        _ => {
+            fail_usage("stdfuzz: cannot find its own path")
+            return
+        }
+    }
+    var findings = 0
+    for entry in list {
+        findings += fuzz_case(entry, flag.get(parsed, "out"), duration.ceil_millis(length), seed, executable)
+    }
+    if findings > 0 {
+        print("{findings} findings")
+        os.exit(1)
+    }
+}

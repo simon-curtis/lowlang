@@ -111,6 +111,7 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 | `--target` | Picks `linux/amd64`, `windows/amd64` or `browser/wasm32`. Defaults to the host. |
 | `-c debug`, `--config debug` | Builds without optimisation. |
 | `-c release` | Optimises. This is the default. |
+| `-c fuzz` | Optimises, makes every block of the program record that it ran, which `std/fuzz` reads, and guards freed region memory as `-c debug` does. |
 | `-c race` | Optimises and makes the program panic when two green threads use one address at the same time and at least one of them writes. A native target only. See [Race configuration](#race-configuration). |
 | `--subsystem console\|gui` | Picks the PE subsystem of a Windows executable. |
 | `--trace file.json` | Writes a Chrome trace of the compilation. |
@@ -1271,9 +1272,45 @@ A panic ends the process without freeing regions.
 
 A pointer, slice or string that points into the region and is stored outside it dangles once the block ends. Storing it outside means keeping it in a variable, a heap object or a channel.
 
+The checker rejects the stores it can see with `region-escape`. Each region has a depth: code outside every region is at depth 0 and each nested `region` adds one. The checker gives every variable the depth of the memory it can point into.
+
+| Variable | Depth of its memory |
+| --- | --- |
+| Declared from a value the code builds, such as `new`, a call or an interpolated string | The depth of the declaration. |
+| Declared from a place, such as `let alias = h`, `let first = h.items[0]`, a `for` binding over a place or a `match` binding of a place | The depth of the variable that place starts from. |
+| Declared from `a ?? b` | The shallowest and the deepest of both sides. A side that leaves, such as `continue`, counts for nothing. |
+| Assigned again | The shallowest and the deepest of everything assigned to it. Storing through it uses the shallowest and storing it elsewhere uses the deepest. |
+
+A store names a place. The place has the depth of its variable's declaration when the store changes the variable itself, and the depth of the variable's memory when the store goes through a pointer, a slice, a map or a channel. A place is outside the region when its depth is less than the region's, and a store is rejected when the value's depth is greater than the place's.
+
+| Inside the region | Checked as |
+| --- | --- |
+| Assigning to an outside place whose type holds no pointer, string, slice, map, channel or function | Allowed. |
+| Assigning an outside place, `none`, a string literal or `[]` to an outside place | Allowed, since none of them is made in the region. |
+| Assigning any other value to an outside place | Rejected. |
+| `+=` on an outside string, a store into an outside map, and passing an outside place that holds memory as `mut`, which includes `push`, `pop`, `truncate` and `delete` | Rejected, since the callee may store or grow it. |
+| Sending a value that holds memory on an outside channel, unless the value is one of the allowed ones above | Rejected. |
+
+A closure written in the region is checked as the region is. A nested region treats the variables of the region around it as outside, and a value made in that outer region cannot be stored in a place outside both.
+
+```low
+var total = 0
+var longest = ""
+let words = ["low", "region"]
+let n = region {
+    let padded = "{words[1]}!"
+    total += padded.len
+    longest = words[1]
+    padded.len
+}
+print("{n} {total} {longest}")
+```
+
+The checker does not follow calls, and it reads the depth of a value only from a place. A function called in the region that stores its argument through a pointer it was given, an outside pointer that reaches the region as a call's result or through a field of a variable declared in the region, a `var` that a loop points at outside memory after a store through it, a `spawn` in the region and C code can still keep region memory, and reading it behaves as follows.
+
 | Build | Reading the dangling value |
 | --- | --- |
-| `-c debug` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
+| `-c debug`, `-c fuzz` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
 | Release | Gives the freed region's data or the later region's data, because a release build keeps the first chunks of a freed region committed for the next region on the thread. It panics only once the chunk has gone back to the operating system. |
 
 #### Regions, threads and the collector
@@ -3091,6 +3128,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
 | `redeclared` | error | A name is declared twice in one scope: a type, function, constant, field, variant, parameter or drop. | `fn f() {}` then `fn f() {}` |
 | `regex` | error | A generated regex call is not given one valid pattern literal. | `import std/regex` then `let re = regex.generated("(a")` |
+| `region-escape` | error | Code in a region stores a value made there in memory from outside it, or grows such memory. | `var kept: i64[] = []` then `region { kept.push(1) }` |
 | `region-exit` | error | `return`, `break`, `continue` or `?` leaves a region. | `region { return 1 }` |
 | `region-result` | error | A region returns a value that holds region memory it cannot copy out. | `let f = region { fn() -> i64 { 1 } }` |
 | `reserved-name` | error | A name starts with `__`. | `fn __f() {}` |
@@ -3546,6 +3584,7 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/csv` | RFC 4180 records with quoted fields, doubled quotes, embedded newlines and CRLF or LF line ends. |
 | `std/dotenv` | `.env` files. |
 | `std/flag` | Command-line flags from `Spec`s with help text, booleans and defaults: `--name value`, `--name=value`, single-dash forms and `--`. |
+| `std/fuzz` | Coverage-guided fuzzing of a function that reads bytes: `run` mutates a corpus and keeps what reaches new code, `interrupted` and `keep_crash` recover the input of a run that panicked. |
 | `std/log` | Leveled line logging (`debug`, `info`, `warn`, `error`) to a descriptor (stderr by default) as `level prefix: message`. |
 | `std/log/syslog` | RFC 5424 syslog. |
 | `std/log/journald` | The native protocol of systemd's journal. |
@@ -3781,7 +3820,7 @@ HTTP/2 covers:
 
 A reader green thread feeds frames to the connection, each request's handler runs on its own green thread, and the connection selects over frames and finished responses, so every write happens on one green thread.
 
-The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request.
+The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request. The `h2spec` workflow runs the h2spec release named in `.github/h2spec/h2spec.txt` against `.github/h2spec/server.low` every night, and `.github/h2spec/run.sh` fails on any result other than 145 of 146 tests passing with that one failure.
 
 #### Response trailers
 
@@ -9119,7 +9158,7 @@ The in-process assembler and linker reproduce GNU `as` and `ld` and `clang` and 
 - `compiler/asm` encodes the vector instructions in VEX form and in EVEX form (AVX-512 with the `F`, `BW`, `DQ` and `VL` extensions). EVEX takes `xmm`, `ymm` and `zmm` registers 0 to 31 and the opmask registers `k0` to `k7`. An operand carries `{k1}` merge masking (the first operand only, never `k0`). It carries `{z}` zeroing (a register with a mask). On the memory operand of a form that allows it, it carries `{1toN}` element broadcast, where `N` times the element size fills the vector. An 8-bit displacement counts units of the form's tuple size. That size is the vector length, the element size under a broadcast, or the element or 128-bit size of a broadcast source or a shift count. These are encoded in EVEX: the opmask moves, logic and tests (`kmov`, `kand`, `kandn`, `kor`, `kxnor`, `kxor`, `knot`, `kortest` and `ktest`, each in `b`, `w`, `d` and `q`), the lane arithmetic, minimum and maximum, logic and `vpternlog`, shifts by an `xmm` count, compares into a mask register (`vpcmp*`, `vcmpps`, `vcmppd`), `vpblendm`, the `vmovdqa32` to `vmovdqu64` moves, the `vpmov*2m` and `vpmovm2*` conversions and the `vpbroadcast` forms. A mnemonic that has both encodings assembles as VEX unless an operand is a `zmm` register, an `xmm` or `ymm` register from 16 up, masked or broadcast. A register from 16 up, a mask or a broadcast on a form without EVEX is an error. The vector code generator emits EVEX instructions only in its AVX-512 version (see Vectors).
 - `asm.Options.independent_chunks` makes a 32-byte alignment the origin of the relaxation heuristic's stretch, so a function lays out the same wherever it lands. `native.build` sets it for every unit, so the text path and the chunk path give identical images. `native.assembler`, which the oracle tests use, leaves it off and keeps `as`'s section-wide stretch.
 - `link.pe` writes a Windows image that the loader may relocate, with `DYNAMIC_BASE` and a `.reloc` section. `link.pe_fixed` writes the image of a dev build. It keeps the preferred base, strips relocations, clears `DYNAMIC_BASE` and returns the address of every symbol with the image.
-  - The image is based at `0x400000`, below the hot-reload region. It has the layout of `ld -static` with separate code: a read-only header segment, then read-execute `.text`, read-only `.rodata`, and read-write `.data` and `.bss`. Each is page-aligned in memory and congruent with its file offset. `.tbss` has a `PT_TLS` segment. The stack is non-executable.
+  - `link.static` writes a position-independent image, `ET_DYN` based at 0, when no section of the object holds an absolute relocation, and the kernel loads it at a random address. Generated code and data hold none: every reference is relative to `rip` or to the place that holds it. An object that holds an `Abs64`, `Abs32` or `Abs32S` relocation links as `ET_EXEC` based at `0x400000`. `link.static_fixed` writes that fixed image for a dev build, which sits below the hot-reload region. Both have the layout of `ld -static` with separate code: a read-only header segment, then read-execute `.text`, read-only `.rodata`, and read-write `.data` and `.bss`. Each is page-aligned in memory and congruent with its file offset. `.tbss` has a `PT_TLS` segment. The stack is non-executable.
   - Symbols resolve across the sections of the one object. `PC32` and `PLT32` resolve alike. `Abs32` and `Abs32S` fail when the value does not fit. An undefined symbol fails the link and names the symbol.
   - The file carries section headers and a symbol table of the object's non-`.L` symbols plus `__bss_start`, `_edata` and `_end`, so `debug/elf`, `readelf` and `gdb` read it, and `low dev` reads it to link patches against it. `_start` initialises the heap and the scheduler, starts `main` on the first green thread and enters the scheduler on the process stack.
 - A program that declares C libraries is assembled and linked in process too, by `link.Dynamic`, as a non-PIE executable that asks `/lib64/ld-linux-x86-64.so.2` to load its libraries. No C start files are linked.
@@ -9167,6 +9206,7 @@ Standard library:
 
 Standard library intrinsics:
 
+- `__coverage()` is the address, as a `ptr`, of the 65,536-byte coverage map `rt_coverage`, through `rt_coverage_map`. The map starts zeroed and the collector does not scan it. In a `-c fuzz` build each block of generated code starts with one store of 1 to a slot of the map. The slot is a hash of the block's label, so two builds of one program use the same slots and two blocks may share one. No other build writes the map. On `browser/wasm32` the address is 0. Only `std/fuzz` calls it.
 - `__argc()`, `__argv(i)` and `__envv(i)` read the argument count, argument `i` and environment entry `i` (`null` past the end) as NUL-terminated `ptr[u8]`s. The start code saves them from the initial stack in a static program and from `main`'s arguments in a dynamic one.
 - `__syscall(n, args...)` makes Linux syscall `n` with up to six integer, `bool` or `ptr` arguments. It returns `rax` as `i64`, a negative errno on failure. It is available only on `linux/amd64`, and the checker rejects a call on any other target.
   - It lowers to a `syscall` instruction. The code generator emits it inline for a constant number on the non-blocking list, and otherwise as a call to `rt_sysblock` (see the Scheduler section).
@@ -9223,7 +9263,7 @@ The garbage collector is a non-moving mark-sweep collector in the runtime:
   - Every live region's scan chunks, from the first object to the bump pointer, are conservative roots of a collection. Noscan chunks are never read. A candidate word that points into region memory is not followed; it sets a bit for its 64 KiB unit in a hit bitmap that each collection clears.
   - A quarantined range returns to the per-size pool of chunks after a collection in which no candidate word pointed into it, and a chunk is taken from the pool of its size before the range's bump pointer moves. When the range is exhausted, a chunk request collects once and retries, then panics with `region: address space exhausted`.
   - The 64 GiB range holds 65536 chunks of 1 MiB. A program that needs 3.3 GB of live region memory at once uses about 5% of it, and freed ranges are reused after one collection.
-  - A fault on a quarantined chunk, or on a kept chunk in a `-c debug` build, panics with `region: use of freed memory`. The panic comes from the signal handler on Linux and a vectored exception handler on Windows.
+  - A fault on a quarantined chunk, or on a kept chunk in a `-c debug` or `-c fuzz` build, panics with `region: use of freed memory`. The panic comes from the signal handler on Linux and a vectored exception handler on Windows.
   - `spawn` inside a region copies the call's environment from region memory to the heap before the green thread starts, and the new green thread has no current region.
   - Regions hold no state the hot-reload patches touch: a patch changes function code through `fn_table`, so an open region stays open.
 - `LOW_GCTRACE=1` prints one line per collection to stderr: `gc N pause_us= mark_us= sweep_us= live_kb= heap_kb= slow_allocs= refills= workers= return_us=`. The line comes from timestamps around the stop, mark, sweep, restart and the return of free pages after it, from per-thread counters of buffer refills and from the number of threads that marked, the collecting thread included.
@@ -9238,7 +9278,7 @@ The garbage collector is a non-moving mark-sweep collector in the runtime:
   - Goroutine stacks and regions are claimed by atomic index. Pins and `rt_cells` are scanned by the collecting thread.
   - Sweeping splits the heap bitmap into ranges of 8192 bitmap words (4 MB of heap), claimed by atomic index. Each range builds its own bins and small lists with their tails. It records its first start if that object is dead, its first marked object and the start of a free run left open at its end. The collector then walks the ranges in address order. It completes the runs that cross a range boundary and prepends each range's lists. So the free lists are the ones a sequential sweep builds, whatever the thread timing.
 - Roots come from stack maps.
-  - At every call the code generator records the frame words that may hold a heap pointer at that point: the saved callee-saved registers, spill slots of values that may be pointers and are live across the call, and every frame slot. The frame slots are contiguous, so a map lists them as one range of frame words that the collector scans with `rt_scan_range`. The maps form a table sorted by return address, and call sites whose maps are identical share one copy.
+  - At every call the code generator records the frame words that may hold a heap pointer at that point: the saved callee-saved registers, spill slots of values that may be pointers and are live across the call, and every frame slot. The frame slots are contiguous, so a map lists them as one range of frame words that the collector scans with `rt_scan_range`. The maps form a table sorted by return address, and call sites whose maps are identical share one copy. An entry is 8 bytes: the return address as a signed 32-bit offset from the entry itself, and the map as a 32-bit offset from the start of the table. The table therefore holds no absolute address.
   - A value passed to a C call that may be a pointer is live until the call returns, so a collection during the call keeps memory whose last use is that argument.
   - The words of `rt_cells`, one per hoisted literal, are scanned as roots in every collection.
 - Green-thread stacks:
@@ -10110,6 +10150,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - instances of an edited generic function patched;
   - a kernel edit reloading the functions that launch it;
   - restarts on layout, signature and capture changes.
+- `compiler/stdfuzz` feeds mutated bytes to the parsers of the standard library through `std/fuzz`. It is built with `-c fuzz`. It has one target per parser: `json`, `yaml`, `toml`, `xml`, `msgpack`, `cbor`, `regex`, `url`, `http1`, `deflate`, `zstd`, `brotli`, `bzip2`, `lz4`, `snappy`, `xz`, `x509`, `x509_crl`, `x509_ocsp`, `x509_request`, `x509_key`, `der`, `protobuf`, `proto`, `qpack`, `huffman`, `sse`, `stun`, `sdp`, `mail`, `quic_frames`, `quic_header`, `quic_parameters`, `ssh_blob`, `ssh_certificate`, `ssh_line`, `ssh_known_hosts` and `ssh_authorized`. The `huffman`, `sse`, `quic_frames` and `quic_parameters` targets also panic when their output disagrees with itself: text that does not survive encoding and decoding, a stream that gives other events when fed in two pieces, and frames or parameters that do not parse after being written. Each target runs in a child process, so a panic ends the child and leaves its input in `running`. The parent keeps that input under `crashes/`, starts the next child and exits with status 1 when any target had a finding. A child that outlives its time by 30 seconds is killed and its input kept the same way. `-seeds` fails when a target rejects one of its own seeds. The `stdfuzz` workflow runs it each night.
 - `compiler/lowfuzz` generates well-typed, terminating programs from a choice stream (`compiler/fuzz/gen`). It predicts their output with a reference interpreter (`compiler/fuzz/model`). It builds each program for the host with the release profile and with the dev profile. The profiles give the same optimisation and hot-reload code generation as `low build` and `low dev`. It runs both builds and reports any of these (`compiler/fuzz/oracle`):
   - compiler panic;
   - rejected program;

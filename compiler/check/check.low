@@ -617,7 +617,7 @@ fn body(c: *Checker, f: *ast.Func) ! diag.Error {
         if declared_here(c, p.name) {
             fail At(p.pos, "redeclared", "parameter {p.name} already declared")
         }
-        let l = new(ast.Local { name: p.name, type: f.param_types[i], mutable: p.mutable, param: true, ref: p.mutable, owner: f })
+        let l = new(ast.Local { name: p.name, type: f.param_types[i], mutable: p.mutable, param: true, ref: p.mutable, regions: c.ctx.region_depth, shallowest: c.ctx.source_low, deepest: c.ctx.source_high, owner: f })
         c.ctx.locals.push(l)
         f.param_locals.push(l)
     }
@@ -831,7 +831,7 @@ fn returnable(c: *Checker, t: *types.Type) -> bool {
 }
 
 fn declare(c: *Checker, name: str, t: *types.Type, mutable: bool) -> *ast.Local {
-    let l = new(ast.Local { name, type: t, mutable, owner: c.ctx.func })
+    let l = new(ast.Local { name, type: t, mutable, regions: c.ctx.region_depth, shallowest: c.ctx.source_low, deepest: c.ctx.source_high, owner: c.ctx.func })
     c.ctx.locals.push(l)
     l
 }
@@ -1015,7 +1015,9 @@ fn leaving(c: *Checker, pos: diag.Pos, keyword: str) ! diag.Error {
 
 fn destructure_let(c: *Checker, s: *ast.Let) ! diag.Error {
     let t = plain(c, s.value, none)?
-    let temp = new(ast.Local { name: "", type: t, owner: c.ctx.func })
+    bind_reach(c, reach(c, s.value))
+    defer { bind_reach(c, here(c)) }
+    let temp = new(ast.Local { name: "", type: t, regions: c.ctx.region_depth, shallowest: c.ctx.source_low, deepest: c.ctx.source_high, owner: c.ctx.func })
     let pattern = s.pattern ?? panic("destructuring let without a pattern")
     destructure(c, pattern, t, temp, s.mutable)?
 }
@@ -1112,7 +1114,9 @@ fn bind(c: *Checker, s: *ast.Let) -> *types.Type ! diag.Error {
         none => {}
     }
     rebound(c, s.name, s.pos)
+    bind_reach(c, reach(c, s.value))
     let l = declare(c, s.name, t, s.mutable)
+    bind_reach(c, here(c))
     s.local = l
     if !s.is_using {
         c.binding(l, s.pos)
@@ -1140,6 +1144,11 @@ fn assign(c: *Checker, s: *ast.Assign) ! diag.Error {
             fail At(ast.position(s.value), "type-mismatch", "cannot assign {value.text()} to a place of type {t.text()}")
         }
         droppable_assign(c, s, t)?
+        if op == lexer.Kind.Assign {
+            region_store(c, s.target, s.value, t, false)?
+        } else {
+            region_grow(c, s.target, t, s.pos)?
+        }
     }
 }
 
@@ -1165,6 +1174,7 @@ fn assign_target(c: *Checker, s: *ast.Assign) -> *types.Type ! diag.Error {
             let m = plain(c, entry.x, none)?
             if m.kind == MapKind {
                 c.spawn_write_root(entry.x, s.pos)
+                region_grow(c, entry.x, m, s.pos)?
                 expect_type(c, entry.index, m.key_of())?
                 entry.type = c.universe.optional(m.elem_of())?
                 s.entry = entry
@@ -1276,6 +1286,7 @@ fn mut_slice(c: *Checker, b: *Builtin, e: *ast.Call) -> *types.Type ! diag.Error
 
 fn borrow_in_place(c: *Checker, r: *ast.Ref) -> *types.Type ! diag.Error {
     let found = place(c, r.x, r.pos, "pass %s as mut", "mut argument must be a variable, a field, an element or a dereferenced pointer")?
+    region_grow(c, r.x, found.type, r.pos)?
     r.type = found.type
     found.type
 }
@@ -1315,6 +1326,9 @@ fn for_stmt(c: *Checker, s: *ast.For) -> bool ! diag.Error {
 fn for_in(c: *Checker, s: *ast.ForIn) ! diag.Error {
     let it = iteration(c, s)?
     push_scope(c)
+    if s.end == none {
+        bind_reach(c, reach(c, s.iter))
+    }
     if s.position != "" {
         s.position_local = declare(c, s.position, c.universe.i64, false)
     }
@@ -1324,12 +1338,13 @@ fn for_in(c: *Checker, s: *ast.ForIn) ! diag.Error {
     }
     match s.pattern {
         some(pattern) => {
-            let temp = new(ast.Local { name: "", type: it.value, owner: c.ctx.func })
+            let temp = new(ast.Local { name: "", type: it.value, regions: c.ctx.region_depth, shallowest: c.ctx.source_low, deepest: c.ctx.source_high, owner: c.ctx.func })
             s.value_local = temp
             destructure(c, pattern, it.value, temp, false)?
         }
         none => { s.value_local = declare(c, s.value, it.value, false) }
     }
+    bind_reach(c, here(c))
     let l = enter_loop(c, s.label, s.pos)?
     let _ = block(c, s.body, none)?
     exit_loop(c, l, s.pos)?
@@ -2920,10 +2935,10 @@ fn match_expr(c: *Checker, e: *ast.Match, want: *types.Type?) ! diag.Error {
     if t == c.universe.void || t == c.universe.never {
         fail At(ast.position(e.x), "match-type", "cannot match on a value of type {t.text()}")
     }
-    e.type = arms(c, e.arms, t, want, e.pos)?
+    e.type = arms(c, e.arms, t, reach(c, e.x), want, e.pos)?
 }
 
-fn arms(c: *Checker, list: []*ast.Arm, enum_type: *types.Type, want: *types.Type?, pos: diag.Pos) -> *types.Type ! diag.Error {
+fn arms(c: *Checker, list: []*ast.Arm, enum_type: *types.Type, subject: Reach, want: *types.Type?, pos: diag.Pos) -> *types.Type ! diag.Error {
     var produces: []*types.Type = []
     let covered: [*types.Variant: bool] = [:]
     var wildcard = false
@@ -2933,7 +2948,9 @@ fn arms(c: *Checker, list: []*ast.Arm, enum_type: *types.Type, want: *types.Type
             fail At(arm.pattern.pos, "unreachable-arm", "unreachable arm; an earlier arm matches everything")
         }
         push_scope(c)
+        bind_reach(c, subject)
         pattern(c, arm.pattern, enum_type)?
+        bind_reach(c, here(c))
         let produced_type = branch(c, arm.body, want, want)?
         produces.push(produced_type)
         pop_scope(c)
@@ -3079,7 +3096,7 @@ fn catch_expr(c: *Checker, e: *ast.Catch, want: *types.Type?) ! diag.Error {
     }
     let handled_as = handled_type(t.ok_of(), want)
     e.type = handled_as
-    let produced_type = arms(c, e.arms, t.err_of(), handled_as, e.pos)?
+    let produced_type = arms(c, e.arms, t.err_of(), here(c), handled_as, e.pos)?
     if t.ok_of() != c.universe.void && !handled_as.accepts(produced_type) {
         fail At(e.pos, "type-mismatch", "catch arms must produce {handled_as.text()}, found {produced_type.text()}")
     }
