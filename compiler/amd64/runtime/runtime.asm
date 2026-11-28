@@ -76,6 +76,12 @@ rt_simd_avx512:
 	.asciz "LOW_SIMD=avx512"
 rt_nl:
 	.ascii "\n"
+.if RT_RACE
+rt_race_prefix:
+	.ascii "panic: race: "
+rt_race_and:
+	.ascii " and "
+.endif
 rt_panic_prefix:
 	.ascii "panic: "
 rt_error_prefix:
@@ -102,6 +108,16 @@ rt_hex_digits:
 
 	.bss
 	.p2align 3
+.if RT_RACE
+rt_race_reported:
+	.zero 8
+rt_race_armed:
+	.zero 8
+rt_race_cold:
+	.zero 262144
+rt_race_watch:
+	.zero RACE_SLOTS*16
+.endif
 rt_heap_lock:
 	.zero 8
 rt_heap_start:
@@ -543,6 +559,155 @@ rt_die:
 	call rt_write
 	pop rdi
 	jmp rt_exit
+
+.if RT_RACE
+	.globl rt_race
+rt_race:
+	push rcx
+	movzx ecx, byte ptr [rip+rt_race_armed]
+	RACE_UNLESS_ARMED_RETURN
+	mov rcx, rax
+	RACE_SAVE_FLAGS
+	push rax
+	mov rax, rcx
+	push rdx
+	push rsi
+	push rdi
+	mov rsi, [rsp+48]
+	mov ecx, eax
+	shr ecx, 3
+	and ecx, RACE_SLOTS-1
+	shl ecx, 4
+	lea rdx, [rip+rt_race_watch]
+	add rdx, rcx
+	mov rcx, [rdx]
+	test rcx, rcx
+	jnz 3f
+	mov rdi, [rsp+40]
+	imul edi, edi, 0x9E3779B1
+	shr edi, 16
+	lea rcx, [rip+rt_race_cold]
+	lea rcx, [rcx+rdi*4]
+	mov edi, [rcx]
+	cmp edi, RACE_COLD_RUNS
+	jae 8f
+	inc edi
+	mov [rcx], edi
+	lea ecx, [rdi-1]
+	test ecx, edi
+	mov edi, RACE_STALL_COLD
+	jz 6f
+8:
+	TLS_GET rcx, TLS_M
+	dec qword ptr [rcx+M_RACE]
+	jns 2f
+	push rax
+	push rdx
+	rdtsc
+	and eax, RACE_JITTER
+	add eax, RACE_INTERVAL
+	mov [rcx+M_RACE], rax
+	pop rdx
+	pop rax
+	mov edi, RACE_STALL
+6:
+	mov ecx, [rsi]
+	shl rcx, 56
+	or rcx, rax
+	push rax
+	xor eax, eax
+	lock cmpxchg [rdx], rcx
+	pop rax
+	jnz 2f
+	mov [rdx+8], rsi
+	push rax
+	push rdx
+	rdtsc
+	shl rdx, 32
+	or rax, rdx
+	add rdi, rax
+7:
+	pause
+	rdtsc
+	shl rdx, 32
+	or rax, rdx
+	cmp rax, rdi
+	jb 7b
+	pop rdx
+	pop rax
+	mov qword ptr [rdx], 0
+2:
+	pop rdi
+	pop rsi
+	pop rdx
+	pop rax
+	RACE_RESTORE_FLAGS
+	pop rcx
+	ret
+3:
+	mov rdi, rcx
+	shr rdi, 56
+	or edi, [rsi]
+	test edi, RACE_WRITE
+	jz 2b
+	mov rdi, rcx
+	shl rdi, 8
+	shr rdi, 8
+	shr rcx, 56
+	and ecx, 15
+	add rcx, rdi
+	cmp rax, rcx
+	jae 2b
+	mov ecx, [rsi]
+	and ecx, 15
+	add rcx, rax
+	cmp rdi, rcx
+	jae 2b
+	jmp rt_race_report
+
+rt_race_report:
+	and rsp, -16
+	sub rsp, 16
+	mov [rsp], rsi
+	mov [rsp+8], rdx
+	mov eax, 1
+	xchg [rip+rt_race_reported], rax
+	test rax, rax
+	jnz 3f
+	mov ecx, 256
+1:
+	pause
+	dec ecx
+	jnz 1b
+	mov edi, 2
+	lea rsi, [rip+rt_race_prefix]
+	mov edx, 13
+	call rt_write
+	mov rsi, [rsp]
+	mov edx, [rsi+4]
+	add rsi, 8
+	mov edi, 2
+	call rt_write
+	mov edi, 2
+	lea rsi, [rip+rt_race_and]
+	mov edx, 5
+	call rt_write
+	mov rsi, [rsp+8]
+	mov rsi, [rsi+8]
+	mov edx, [rsi+4]
+	add rsi, 8
+	mov edi, 2
+	call rt_write
+	mov edi, 2
+	lea rsi, [rip+rt_nl]
+	mov edx, 1
+	call rt_write
+	mov edi, 2
+	jmp rt_exit
+3:
+	pause
+	jmp 3b
+.endif
 
 rt_panic:
 	lea rsi, [rip+rt_panic_prefix]

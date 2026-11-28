@@ -111,6 +111,7 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 | `--target` | Picks `linux/amd64`, `windows/amd64` or `browser/wasm32`. Defaults to the host. |
 | `-c debug`, `--config debug` | Builds without optimisation. |
 | `-c release` | Optimises. This is the default. |
+| `-c race` | Optimises and makes the program panic when two green threads use one address at the same time and at least one of them writes. A native target only. See [Race configuration](#race-configuration). |
 | `--subsystem console\|gui` | Picks the PE subsystem of a Windows executable. |
 | `--trace file.json` | Writes a Chrome trace of the compilation. |
 | `--map file` | Writes the address of every symbol. |
@@ -1916,6 +1917,7 @@ If a `dir`, `dir/...` or `path/name_test.low:LINE` names nothing below the curre
 | `--update` | Passes `-update` to the child, which rewrites golden files. |
 | `--nocache` | Builds every program and runs every test instead of reusing cached programs and replaying cached passes, and stores nothing. |
 | `--max-errors n` | Stops checking a module's build after `n` errors, 50 by default. |
+| `-c name`, `--config name` | Builds the test programs in the `release`, `debug` or `race` configuration. `release` is the default. |
 
 #### How a test run builds and runs
 
@@ -2025,7 +2027,7 @@ A failure, a crash, a timeout and a skip are never stored. An entry is written t
 
 #### The test program cache
 
-A module's test program is reused when nothing it was built from has changed. The program cache is off under `--nocache` and when `compiler.Disk.cache` is empty.
+A module's test program is reused when nothing it was built from has changed. Each configuration keeps its own program. The program cache is off under `--nocache` and when `compiler.Disk.cache` is empty.
 
 A program's entry is `<cache>/test/programs/<key[0..2]>/<key>`. The key is the SHA-256 of a format line, the target, the module's directory (its name for a standard library module) and the current directory.
 
@@ -2769,6 +2771,27 @@ Channel and value expressions are evaluated first, in order. Ready arms are take
 `sleep(ms)` pauses the green thread.
 
 `wait_readable(fd)` and `wait_writable(fd)` wait until a file descriptor is ready, using epoll on Linux. On Windows `fd` is a waitable handle and both wait until it is signalled. One green thread may wait on a descriptor at a time.
+#### Race configuration
+
+`low build -c race`, `low run -c race` and `low test -c race` build a program that reports a data race. A data race is two green threads using the same bytes at the same time, with no lock or channel ordering them, where at least one writes.
+
+```
+panic: race: write in bump (counter.low:5) and read in total (counter.low:12)
+```
+
+The line names both accesses by their function and the file and line where that function starts. A function inlined into another is named as the function that holds it, and an access inside the map code is named `__map_get`, `__map_set` or another `__map_` function. The process exits with status 2, as for any panic.
+
+| Part | Rule |
+| --- | --- |
+| What is checked | A read or write of 1, 2, 4 or 8 bytes through a pointer, of a slice element or of a field behind a pointer, and the same inside the map code. Accesses are compared by their bytes, so two threads writing neighbouring elements of a `u8[]` do not race. |
+| What is not checked | A local, the stores that fill a value `new` has just made, a read of a closure's captures, the cell of a hoisted literal, vector code, a `str` compared with a literal, a copy the runtime makes with its own routines, `std/sys`, and the channel, `select`, `fork` and scheduler code. |
+| When it reports | Only when the two accesses overlap during the run. A run without a report does not prove the program has no race. |
+| Before the first `spawn` | Nothing is checked, and the cost is a call for each access: a loop over a slice ran 5 times slower. A test program has spawned before its test starts. |
+| One CPU | Green threads then never run at the same time, and nothing is reported. |
+| Cost | Once the program has spawned, a loop over a slice ran 14 times slower and a `std/crypto/fhe/tfhe` test 7.5 times slower, so a test near its time limit needs a higher `--timeout`. Code that depends on timing can behave differently. |
+
+A race on a value of more than one word is a memory safety hole in a release build. A reader can see the tag of one enum variant with the payload of another, or the pointer of one slice with the length of another.
+
 ### Kernels
 
 `kernel fn` declares a kernel: a function held to the part of Low that a GPU can run. A kernel is called like any other function, once for each index of the range it works over.
@@ -9038,6 +9061,10 @@ The contracts between the stages have one owner each:
 
 ### Scheduler
 
+- In a `-c race` build, `amd64.watch` writes a call to `rt_race` before each load and store whose address is not in the frame. The call passes the address and a record of the access size, whether it writes, and the text that names it. `rt_race` returns at once until a green thread has called `spawn`.
+  - `rt_race_watch` holds 256 watched accesses, indexed by the address's word. An access that finds a watch on bytes it overlaps, where either side writes, reports both and exits.
+  - An access becomes a watch and stalls its OS thread when the count of runs at its return address reaches a power of two up to 65,536, for 300,000 timestamp-counter ticks, and when a per-thread counter of 20,000 to 36,383 accesses runs out, for 30,000 ticks. The watch is cleared after the stall.
+  - Loads are not folded into the instruction that uses them, so each one is a separate instruction the call can precede.
 - Green threads run on OS threads, one per CPU in the process's affinity mask. Threads start as work appears, with `clone` in a static program and `pthread_create` in a dynamic one. A thread whose green thread is in a C call does not count against the limit, so another starts while C blocks.
 - Run queues:
   - Each OS thread keeps a 256-entry run queue. A full queue spills to a global queue. `spawn` queues on the global queue when its own thread already holds 16.
@@ -10023,7 +10050,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - `.maxrss` is a limit on peak memory in KB.
   - `.maxtime` is a limit on the wall-clock time of one run, as a duration such as `1s`. Only programs whose point is speed have one. A program with a `.maxtime` or `.maxrss` runs on its own, not alongside the others.
   - `.needed` lists the shared libraries the binary must link, one per line in sorted order. Without it the binary must be static with no interpreter. A program with one has no Windows build.
-  - `.tags` declares what the runner cannot learn from the program. `simd` marks a program that compiles to vector code and runs a second time with `LOW_SIMD=sse2`, and a third time with `LOW_SIMD=avx512` on a host whose `/proc/cpuinfo` lists `avx512f`, `avx512vl`, `avx512bw` and `avx512dq` (the `run` suite prints whether it does). `linux-only` marks a program that uses operating system services the Windows standard library lacks, such as signals, pseudo-terminals, inotify, Unix sockets, file modes or `/proc`. It marks a program that relies on a Linux kernel guarantee, such as appends from concurrent threads landing whole. Such a program has no Windows build. `debug` builds the program with `-c debug`. The runner builds each program with `--map` and fails when `simd` and the build it runs disagree: a program has vector code when the map lists a function's `.avx512`, `.avx2` and `.sse2` versions beside its stub.
+  - `.tags` declares what the runner cannot learn from the program. `simd` marks a program that compiles to vector code and runs a second time with `LOW_SIMD=sse2`, and a third time with `LOW_SIMD=avx512` on a host whose `/proc/cpuinfo` lists `avx512f`, `avx512vl`, `avx512bw` and `avx512dq` (the `run` suite prints whether it does). `linux-only` marks a program that uses operating system services the Windows standard library lacks, such as signals, pseudo-terminals, inotify, Unix sockets, file modes or `/proc`. It marks a program that relies on a Linux kernel guarantee, such as appends from concurrent threads landing whole. Such a program has no Windows build. `debug` builds the program with `-c debug`. `race` builds it with `-c race`, and the `browser` suite leaves it out. `race_write` needs a host with two CPUs, since it passes only when the race is reported. The runner builds each program with `--map` and fails when `simd` and the build it runs disagree: a program has vector code when the map lists a function's `.avx512`, `.avx2` and `.sse2` versions beside its stub.
 - `testdata/windows` holds programs that only run on Windows, with `.out`, `.err` and `.maxtime`.
 - `std/<module>/examples` holds the module's examples, with `.out`. An example with no Windows build has a `.tags` of `linux-only`. The runner does not check `simd` for them.
 - `testdata/fail` holds programs that must fail to compile with the errors in `.err`, one per line, each ending with its diagnostic code in brackets. `two_independent_errors` reports two errors from one file, and `root_error_no_cascade` one error for a root mistake its later statements use, with no unused error for the local and the import that only the failed statement reads. File paths in the message are shown relative to the fixture. `.target` names the target to build for, such as `browser/wasm32`. `fixture.read_target` reads it. Without it the program builds for `linux/amd64`.

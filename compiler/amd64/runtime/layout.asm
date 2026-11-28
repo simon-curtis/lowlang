@@ -37,6 +37,26 @@
 	.set M_GCSEQ, 2400
 	.set M_RETURNING, 2408
 	.set M_IDLESPIN, 2416
+	.set M_RACE, 2424
+	.set RACE_SLOTS, 256
+	.set RACE_WRITE, 16
+	.set RACE_INTERVAL, 20000
+	.set RACE_JITTER, 16383
+	.set RACE_STALL, 30000
+	.set RACE_STALL_COLD, 300000
+	.set RACE_COLD_RUNS, 65536
+
+	.macro RACE_UNLESS_ARMED_RETURN
+	.byte 0xe3, 0x02, 0xeb, 0x02, 0x59, 0xc3
+	.endm
+
+	.macro RACE_SAVE_FLAGS
+	.byte 0x9f, 0x0f, 0x90, 0xc0
+	.endm
+
+	.macro RACE_RESTORE_FLAGS
+	.byte 0x04, 0x7f, 0x9e
+	.endm
 	.set ALLOC_SMALL, 255
 	.set ALLOC_BUFFER, 16384
 	.set RELEASE_MIN, 32768
