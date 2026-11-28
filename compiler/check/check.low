@@ -39,7 +39,10 @@ pub struct Checker {
     pending: []*ast.Func = []
     moving: []*ast.Func = []
     marking: []*ast.Func = []
+    kernels: []*ast.Func = []
     spawns: i64 = 0
+    forks: i64 = 0
+    launches: i64 = 0
     drops: [*types.Type: *DropSource] = [:]
     droppables: [*types.Type: bool] = [:]
     drop_funcs: [*types.Type: *ast.Func] = [:]
@@ -65,6 +68,7 @@ pub struct Checker {
     used_imports: [*ast.Import: bool] = [:]
     bindings: []Bound = []
     spawned: [*ast.Closure: bool] = [:]
+    forked: [*ast.Closure: bool] = [:]
     reported_at: [str: bool] = [:]
 }
 
@@ -232,7 +236,7 @@ fn resolve(c: *Checker, t: *ast.TypeName) -> *types.Type ! diag.Error {
     if t.module == "" {
         match found {
             some(b) => {
-                if b.kind == TypeBuiltin {
+                if b.kind == TypeBuiltin && !shadowed_type(c, b) {
                     return builtin_type(c, b, t)?
                 }
             }
@@ -260,8 +264,22 @@ fn resolve(c: *Checker, t: *ast.TypeName) -> *types.Type ! diag.Error {
     if t.module != "" {
         return imported_type(c, t.module, t.name, t.pos)?
     }
-    let home = local(c)
-    home.types[t.name] ?? fail At(t.pos, "unknown-type", "unknown type {t.name}")
+    local_type(c, t.name) ?? fail At(t.pos, "unknown-type", "unknown type {t.name}")
+}
+
+fn shadowed_type(c: *Checker, b: *Builtin) -> bool {
+    b.shadowable && (local(c).types[b.name] != none || local(c).generics[b.name] != none)
+}
+
+fn local_type(c: *Checker, name: str) -> *types.Type? {
+    match local(c).types[name] {
+        some(t) => return t
+        none => {}
+    }
+    if text.starts_with(name, "__") {
+        return scope(c, "").types[name]
+    }
+    none
 }
 
 fn map_key(c: *Checker, key: *types.Type, pos: diag.Pos) -> *types.Type ! diag.Error {
@@ -339,6 +357,9 @@ fn declare_type(c: *Checker, name: str, pos: diag.Pos, t: *types.Type, exported:
     let is_generic = home.generics[name] != none
     if home.types[name] != none || reserved_type(c, name) || is_generic {
         fail At(pos, "redeclared", "type {name} already declared")
+    }
+    if name == launch_struct {
+        t.pointer_name = launch_type
     }
     t.module = c.ctx.file.module
     t.exported = exported
@@ -583,6 +604,9 @@ fn function(c: *Checker, f: *ast.Func) ! diag.Error {
         if !c.ctx.abstract {
             c.marking.push(f)
         }
+        if f.kernel {
+            c.kernels.push(f)
+        }
     })?
 }
 
@@ -593,7 +617,7 @@ fn body(c: *Checker, f: *ast.Func) ! diag.Error {
         if declared_here(c, p.name) {
             fail At(p.pos, "redeclared", "parameter {p.name} already declared")
         }
-        let l = new(ast.Local { name: p.name, type: f.param_types[i], mutable: p.mutable, param: true, ref: p.mutable, owner: f })
+        let l = new(ast.Local { name: p.name, type: f.param_types[i], mutable: p.mutable, param: true, ref: p.mutable, regions: c.ctx.region_depth, shallowest: c.ctx.source_low, deepest: c.ctx.source_high, owner: f })
         c.ctx.locals.push(l)
         f.param_locals.push(l)
     }
@@ -687,6 +711,8 @@ fn closure(c: *Checker, e: *ast.Closure, expected: *types.Type?) ! diag.Error {
     next.deferring = false
     next.regions = 0
     next.region_loops = 0
+    next.forking = c.forked[e] != none
+    next.fork_hint = fork_hint(c)
     enter(c, next, fn() ! diag.Error { body(c, f) })?
     e.type = signature_of(c, f, false)?
 }
@@ -805,7 +831,7 @@ fn returnable(c: *Checker, t: *types.Type) -> bool {
 }
 
 fn declare(c: *Checker, name: str, t: *types.Type, mutable: bool) -> *ast.Local {
-    let l = new(ast.Local { name, type: t, mutable, owner: c.ctx.func })
+    let l = new(ast.Local { name, type: t, mutable, regions: c.ctx.region_depth, shallowest: c.ctx.source_low, deepest: c.ctx.source_high, owner: c.ctx.func })
     c.ctx.locals.push(l)
     l
 }
@@ -951,6 +977,7 @@ fn stmt(c: *Checker, s: ast.Stmt) -> bool ! diag.Error {
         }
         Defer(n) => defer_stmt(c, n)?
         Spawn(n) => spawn_stmt(c, n)?
+        Fork(n) => fork_stmt(c, n)?
         Send(n) => send(c, n)?
     }
     false
@@ -977,14 +1004,20 @@ fn leaving(c: *Checker, pos: diag.Pos, keyword: str) ! diag.Error {
     if c.ctx.deferring {
         fail At(pos, "defer", "{keyword} cannot appear in a deferred statement")
     }
-    if c.ctx.regions > 0 && keyword != "break" && keyword != "continue" {
+    let jump = keyword == "break" || keyword == "continue"
+    if c.ctx.regions > 0 && !jump {
         fail At(pos, "region-exit", "{keyword} cannot leave a region")
+    }
+    if c.ctx.forking && !jump && keyword != "?" && keyword != "fail" {
+        fail At(pos, "fork-exit", "{keyword} cannot leave a fork branch")
     }
 }
 
 fn destructure_let(c: *Checker, s: *ast.Let) ! diag.Error {
     let t = plain(c, s.value, none)?
-    let temp = new(ast.Local { name: "", type: t, owner: c.ctx.func })
+    bind_reach(c, reach(c, s.value))
+    defer { bind_reach(c, here(c)) }
+    let temp = new(ast.Local { name: "", type: t, regions: c.ctx.region_depth, shallowest: c.ctx.source_low, deepest: c.ctx.source_high, owner: c.ctx.func })
     let pattern = s.pattern ?? panic("destructuring let without a pattern")
     destructure(c, pattern, t, temp, s.mutable)?
 }
@@ -1081,7 +1114,9 @@ fn bind(c: *Checker, s: *ast.Let) -> *types.Type ! diag.Error {
         none => {}
     }
     rebound(c, s.name, s.pos)
+    bind_reach(c, reach(c, s.value))
     let l = declare(c, s.name, t, s.mutable)
+    bind_reach(c, here(c))
     s.local = l
     if !s.is_using {
         c.binding(l, s.pos)
@@ -1109,6 +1144,11 @@ fn assign(c: *Checker, s: *ast.Assign) ! diag.Error {
             fail At(ast.position(s.value), "type-mismatch", "cannot assign {value.text()} to a place of type {t.text()}")
         }
         droppable_assign(c, s, t)?
+        if op == lexer.Kind.Assign {
+            region_store(c, s.target, s.value, t, false)?
+        } else {
+            region_grow(c, s.target, t, s.pos)?
+        }
     }
 }
 
@@ -1134,6 +1174,7 @@ fn assign_target(c: *Checker, s: *ast.Assign) -> *types.Type ! diag.Error {
             let m = plain(c, entry.x, none)?
             if m.kind == MapKind {
                 c.spawn_write_root(entry.x, s.pos)
+                region_grow(c, entry.x, m, s.pos)?
                 expect_type(c, entry.index, m.key_of())?
                 entry.type = c.universe.optional(m.elem_of())?
                 s.entry = entry
@@ -1245,6 +1286,7 @@ fn mut_slice(c: *Checker, b: *Builtin, e: *ast.Call) -> *types.Type ! diag.Error
 
 fn borrow_in_place(c: *Checker, r: *ast.Ref) -> *types.Type ! diag.Error {
     let found = place(c, r.x, r.pos, "pass %s as mut", "mut argument must be a variable, a field, an element or a dereferenced pointer")?
+    region_grow(c, r.x, found.type, r.pos)?
     r.type = found.type
     found.type
 }
@@ -1284,6 +1326,9 @@ fn for_stmt(c: *Checker, s: *ast.For) -> bool ! diag.Error {
 fn for_in(c: *Checker, s: *ast.ForIn) ! diag.Error {
     let it = iteration(c, s)?
     push_scope(c)
+    if s.end == none {
+        bind_reach(c, reach(c, s.iter))
+    }
     if s.position != "" {
         s.position_local = declare(c, s.position, c.universe.i64, false)
     }
@@ -1293,12 +1338,13 @@ fn for_in(c: *Checker, s: *ast.ForIn) ! diag.Error {
     }
     match s.pattern {
         some(pattern) => {
-            let temp = new(ast.Local { name: "", type: it.value, owner: c.ctx.func })
+            let temp = new(ast.Local { name: "", type: it.value, regions: c.ctx.region_depth, shallowest: c.ctx.source_low, deepest: c.ctx.source_high, owner: c.ctx.func })
             s.value_local = temp
             destructure(c, pattern, it.value, temp, false)?
         }
         none => { s.value_local = declare(c, s.value, it.value, false) }
     }
+    bind_reach(c, here(c))
     let l = enter_loop(c, s.label, s.pos)?
     let _ = block(c, s.body, none)?
     exit_loop(c, l, s.pos)?
@@ -1384,6 +1430,9 @@ struct Target {
 }
 
 fn target(c: *Checker, pos: diag.Pos, keyword: str, label: str) -> Target ! diag.Error {
+    if c.ctx.loops.len == 0 && c.ctx.forking {
+        fail At(pos, "fork-exit", "{keyword} cannot leave a fork branch")
+    }
     if c.ctx.loops.len == 0 && label == "" {
         fail At(pos, "break-outside", "{keyword} outside of a loop")
     }
@@ -1431,6 +1480,10 @@ fn ret(c: *Checker, s: *ast.Return) ! diag.Error {
 }
 
 fn fail_stmt(c: *Checker, s: *ast.Fail) ! diag.Error {
+    if c.ctx.forking {
+        fork_fail(c, s)?
+        return
+    }
     require_result(c, s.pos, "fail")?
     if adopts_error(c) {
         let t = plain(c, s.value, none)?
@@ -1485,6 +1538,7 @@ fn expr(c: *Checker, e: ast.Expr, expected: *types.Type?) -> *types.Type ! diag.
                 none => {}
             }
             n.type = t
+            n.defaulted = t == c.universe.i64 && !expects_number(want)
             if n.wide && t != c.universe.u64 {
                 fail At(n.pos, "overflow", "{u64(n.value)} overflows {t.text()}")
             }
@@ -1504,6 +1558,7 @@ fn expr(c: *Checker, e: ast.Expr, expected: *types.Type?) -> *types.Type ! diag.
                 none => {}
             }
             n.type = t
+            n.defaulted = t == c.universe.f64 && !expects_number(want)
         }
         StrLit(n) => { n.type = c.universe.str }
         BoolLit(n) => { n.type = c.universe.bool }
@@ -1763,6 +1818,11 @@ fn index_expr(c: *Checker, e: *ast.Index) ! diag.Error {
     } else {
         integer(c, e.index)?
     }
+}
+
+fn expects_number(want: *types.Type?) -> bool {
+    let w = want ?? return false
+    w.is_number()
 }
 
 fn integer(c: *Checker, e: ast.Expr) ! diag.Error {
@@ -2875,10 +2935,10 @@ fn match_expr(c: *Checker, e: *ast.Match, want: *types.Type?) ! diag.Error {
     if t == c.universe.void || t == c.universe.never {
         fail At(ast.position(e.x), "match-type", "cannot match on a value of type {t.text()}")
     }
-    e.type = arms(c, e.arms, t, want, e.pos)?
+    e.type = arms(c, e.arms, t, reach(c, e.x), want, e.pos)?
 }
 
-fn arms(c: *Checker, list: []*ast.Arm, enum_type: *types.Type, want: *types.Type?, pos: diag.Pos) -> *types.Type ! diag.Error {
+fn arms(c: *Checker, list: []*ast.Arm, enum_type: *types.Type, subject: Reach, want: *types.Type?, pos: diag.Pos) -> *types.Type ! diag.Error {
     var produces: []*types.Type = []
     let covered: [*types.Variant: bool] = [:]
     var wildcard = false
@@ -2888,7 +2948,9 @@ fn arms(c: *Checker, list: []*ast.Arm, enum_type: *types.Type, want: *types.Type
             fail At(arm.pattern.pos, "unreachable-arm", "unreachable arm; an earlier arm matches everything")
         }
         push_scope(c)
+        bind_reach(c, subject)
         pattern(c, arm.pattern, enum_type)?
+        bind_reach(c, here(c))
         let produced_type = branch(c, arm.body, want, want)?
         produces.push(produced_type)
         pop_scope(c)
@@ -3007,6 +3069,10 @@ fn error_result(c: *Checker, e: ast.Expr, keyword: str, pos: diag.Pos, want: *ty
 
 fn try_expr(c: *Checker, e: *ast.Try, want: *types.Type?) ! diag.Error {
     leaving(c, e.pos, "?")?
+    if c.ctx.forking {
+        fork_try(c, e, want)?
+        return
+    }
     require_result(c, e.pos, "?")?
     let t = error_result(c, e.x, "?", e.pos, want)?
     if adopts_error(c) {
@@ -3030,7 +3096,7 @@ fn catch_expr(c: *Checker, e: *ast.Catch, want: *types.Type?) ! diag.Error {
     }
     let handled_as = handled_type(t.ok_of(), want)
     e.type = handled_as
-    let produced_type = arms(c, e.arms, t.err_of(), handled_as, e.pos)?
+    let produced_type = arms(c, e.arms, t.err_of(), here(c), handled_as, e.pos)?
     if t.ok_of() != c.universe.void && !handled_as.accepts(produced_type) {
         fail At(e.pos, "type-mismatch", "catch arms must produce {handled_as.text()}, found {produced_type.text()}")
     }

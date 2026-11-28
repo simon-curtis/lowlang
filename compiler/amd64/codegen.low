@@ -38,12 +38,17 @@ struct Generator {
     previous: Moved = Moved {}
     table: *FuncTable? = none
     suffix: str = ""
+    modules: [str: u64] = [:]
     maps: []StackMap = []
+    coverage: bool = false
     stubs: []PollStub = []
     jumps: []JumpTable = []
     tier: Tier = Baseline
     owner: str = ""
     data_tail: bool = false
+    race: bool = false
+    watching: bool = false
+    site: str = ""
 }
 
 struct DataChunk {
@@ -101,8 +106,8 @@ struct Define {
     value: i64
 }
 
-fn new_generator(platform: Platform, table: *FuncTable?, suffix: str) -> *Generator {
-    new(Generator { platform, table, suffix })
+fn new_generator(prog: *ir.Program, platform: Platform, table: *FuncTable?, suffix: str) -> *Generator {
+    new(Generator { platform, table, suffix, modules: prog.module_digests, race: prog.race, coverage: prog.coverage })
 }
 
 fn hot_macros(hot: bool) -> str {
@@ -129,7 +134,7 @@ pub fn environment(prog: *ir.Program, platform: Platform, table: *FuncTable?) ->
     let dynamic = platform_dynamic(platform, prog)
     var out = builder.builder()
     out.write("\t.intel_syntax noprefix\n")
-    let symbols = [Define { name: "RT_DYNAMIC", value: bit(dynamic) }, Define { name: "RT_REGION_GUARD", value: bit(prog.guard_regions) }]
+    let symbols = [Define { name: "RT_DYNAMIC", value: bit(dynamic) }, Define { name: "RT_REGION_GUARD", value: bit(prog.guard_regions) }, Define { name: "RT_RACE", value: bit(prog.race) }, Define { name: "RT_COVERAGE_SLOTS", value: ir.coverage_slots }]
     write_symbols(mut out, symbols)
     out.write(hot_macros(table != none))
     out.write(layout_asm())
@@ -179,7 +184,7 @@ fn write_tail(g: *Generator, prog: *ir.Program) {
 }
 
 pub fn generate(prog: *ir.Program, platform: Platform, table: *FuncTable?, release: bool, jobs: ir.Runner) -> Output {
-    let g = new_generator(platform, table, "")
+    let g = new_generator(prog, platform, table, "")
     ir.mark(jobs, "codegen")
     let parts = generate_parts(prog, platform, table, release, jobs)
     ir.mark(jobs, "codegen.merge")
@@ -206,7 +211,7 @@ pub fn generate(prog: *ir.Program, platform: Platform, table: *FuncTable?, relea
 }
 
 pub fn generate_pieces(prog: *ir.Program, platform: Platform, env: *asm.Env, staged: *asm.Staged, jobs: ir.Runner) -> []asm.Piece ! asm.Error {
-    let g = new_generator(platform, none, "")
+    let g = new_generator(prog, platform, none, "")
     var head = builder.builder()
     head.write(environment(prog, platform, none))
     head.write(runtime_text(platform))
@@ -364,7 +369,7 @@ fn drop_blocks(f: *ir.Func, release: bool) {
 
 fn emit_part(prog: *ir.Program, f: *ir.Func, platform: Platform, table: *FuncTable?) -> Part {
     let local = prog.with_blocks(f)
-    let g = new_generator(platform, table, "")
+    let g = new_generator(prog, platform, table, "")
     g.function(local)
     Part { text: g.text.to_str(), chunks: g.chunks, maps: g.maps, data_tail: g.data_tail }
 }
@@ -494,18 +499,21 @@ fn exit_on_error(g: *Generator, err: *types.Type, in_registers: bool) {
     g.emit("je {exit}")
     g.emit("mov rax, {variant}")
     g.emit("lea rcx, [rip+{g.variant_names(err)}]")
-    g.emit("mov rdi, [rcx+8*rax]")
+    g.emit("lea rcx, [rcx+4*rax]")
+    g.emit("movsxd rdi, dword ptr [rcx]")
+    g.emit("add rdi, rcx")
     g.emit("call rt_error")
     g.label(exit)
 }
 
 fn variant_names(g: *Generator, enum_type: *types.Type) -> str {
     let table = g.new_label()
-    var names: []str = []
+    var out = builder.builder()
+    out.write("\t.p2align 2\n{table}:\n")
     for v in enum_type.variants {
-        names.push(g.message_label(v.name))
+        out.write("\t.long {g.message_label(v.name)} - .\n")
     }
-    g.data_always("\t.p2align 3\n{table}:\n\t.quad {text.join(names, ",")}\n")
+    g.data_always(out.to_str())
     table
 }
 
@@ -543,6 +551,36 @@ fn data_text(chunks: []DataChunk) -> str {
         }
     }
     out.to_str()
+}
+
+fn file_name(path: str) -> str {
+    var start = 0
+    for i in 0..path.len {
+        if path[i] == '/' || path[i] == '\\' {
+            start = i + 1
+        }
+    }
+    path[start..]
+}
+
+fn watched(name: str) -> bool {
+    if text.starts_with(name, "__") {
+        return text.starts_with(name, "__map_")
+    }
+    !text.starts_with(name, "std.sys.")
+}
+
+fn race_site(g: *Generator, kind: i64, s: str) -> str {
+    var h: u64 = 14695981039346656037
+    for i in 0..s.len {
+        h = h ^ u64(s[i])
+        h = h * 1099511628211
+    }
+    let l = ".Lrace_{h:x}_{kind}"
+    if g.first_use(l) {
+        g.chunks.push(DataChunk { key: l, text: "\t.p2align 3\n{l}:\n\t.long {kind}, {s.len}\n\t.ascii {diag.quote(s)}\n" })
+    }
+    l
 }
 
 fn string_label(g: *Generator, s: str) -> str {
@@ -602,7 +640,7 @@ fn embed_table_label(g: *Generator, spec: str) -> str {
         if g.first_use(data) {
             g.chunks.push(DataChunk { key: data, text: "\t.p2align 4\n{data}:\n\t.incbin {quote_string(row[1])}\n", file: true })
         }
-        out.write("\t.quad {name}, {row[0].len}, {data}, {row[3]}\n")
+        out.write("\t.long {name} - ., {row[0].len}, {data} - ., {row[3]}\n")
     }
     g.data_keyed(l, out.to_str())
     l
@@ -635,6 +673,8 @@ fn message_label(g: *Generator, s: str) -> str {
 fn function(g: *Generator, f: *ir.Func) {
     let sym = symbol(f.name, g.suffix)
     g.owner = "{sym}."
+    g.watching = g.race && watched(f.name)
+    g.site = "{f.name} ({file_name(diag.pos_file(f.pos))}:{diag.pos_line(f.pos)})"
     if !uses_vectors(f) {
         g.tier = Baseline
         g.body(f, sym, mangle(f.name), false)
@@ -657,7 +697,7 @@ fn function(g: *Generator, f: *ir.Func) {
 fn body(g: *Generator, f: *ir.Func, sym: str, prefix: str, vectors: bool) {
     g.scope = prefix
     g.labels = 0
-    var plan = LowerMode { floats: !vectors, wrap: !vectors, register_bytes: g.home_bytes(vectors) }
+    var plan = LowerMode { floats: !vectors, wrap: !vectors, register_bytes: g.home_bytes(vectors), race: g.watching }
     var mf = lower(f, prefix, plan)
     var allocation = mf.allocate()
     var mode = mf.frame_mode(f, allocation.saved, vectors)
@@ -928,6 +968,15 @@ fn copies(g: *Generator, fr: *Frame, list: []*PhiCopy) {
     g.parallel(moves)
 }
 
+fn coverage_slot(label: str) -> u64 {
+    var h: u64 = 14695981039346656037
+    for i in 0..label.len {
+        h = h ^ u64(label[i])
+        h = h * 1099511628211
+    }
+    h % u64(ir.coverage_slots)
+}
+
 fn block(g: *Generator, fr: *Frame, mb: *Mblock, next: *Mblock?) {
     if fr.aligns_loop(mb) {
         g.align(loop_alignment)
@@ -938,6 +987,9 @@ fn block(g: *Generator, fr: *Frame, mb: *Mblock, next: *Mblock?) {
             g.enter_frame(fr)
         }
         g.save_registers(fr)
+    }
+    if g.coverage {
+        g.emit("mov byte ptr [rip+rt_coverage+{coverage_slot(mb.label)}], 1")
     }
     fr.direct = none
     fr.masked = none
@@ -1112,7 +1164,7 @@ fn instr(g: *Generator, fr: *Frame, ins: *Instr) {
     }
     match ins.op {
         OpConst => g.constant(fr.loc(dest(ins)), v.aux)
-        OpEmbed => g.address(fr.loc(dest(ins)), "[rip+{g.embed_label(v.str, u64(v.aux))}]")
+        OpEmbed => g.address(fr.loc(dest(ins)), "[rip+{g.embed_label(v.str, g.modules[v.str] ?? u64(v.aux))}]")
         OpEmbedTable => g.address(fr.loc(dest(ins)), "[rip+{g.embed_table_label(v.str)}]")
         OpString => g.address(fr.loc(dest(ins)), "[rip+{g.string_label(v.str)}]")
         OpCell => g.address(fr.loc(dest(ins)), cell_address(v.aux))
@@ -1462,7 +1514,7 @@ fn write_maps(g: *Generator, mut out: builder.Builder) {
     out.write("\t.quad {g.maps.len}\n")
     let t = new(MapTable {})
     for m in g.maps {
-        out.write("\t.quad {m.label}, .Lmap{t.place_map(m)}\n")
+        out.write("\t.long {m.label} - ., .Lmap{t.place_map(m)} - rt_maps\n")
     }
     for i, m in t.maps {
         out.write(".Lmap{i}:\n\t.quad {map_count(m)}\n")

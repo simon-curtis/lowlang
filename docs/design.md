@@ -109,8 +109,10 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 | --- | --- |
 | `-o`, `--output` | Names the output. |
 | `--target` | Picks `linux/amd64`, `windows/amd64` or `browser/wasm32`. Defaults to the host. |
-| `-c debug`, `--config debug` | Builds without optimisation. |
-| `-c release` | Optimises. This is the default. |
+| `-c debug`, `--config debug` | Builds without optimisation and sets `buildinfo.debug`. This is the default. |
+| `-c release` | Optimises. |
+| `-c fuzz` | Optimises, makes every block of the program record that it ran, which `std/fuzz` reads, and guards freed region memory as `-c debug` does. |
+| `-c race` | Optimises and makes the program panic when two green threads use one address at the same time and at least one of them writes. A native target only. See [Race configuration](#race-configuration). |
 | `--subsystem console\|gui` | Picks the PE subsystem of a Windows executable. |
 | `--trace file.json` | Writes a Chrome trace of the compilation. |
 | `--map file` | Writes the address of every symbol. |
@@ -131,7 +133,7 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 
 Builds each named program and places its executable in `LOW_BIN` or `~/.low/bin`. The executable is named as `low build` names it. It prints `installed <path>` on standard output for each.
 
-- `--target` names the host and `-c` picks the configuration, as for `low build`. `--subsystem` is a usage error.
+- `--target` names the host. `-c` picks the configuration as for `low build`, and defaults to `release`. `--subsystem` is a usage error.
 - With no program named, it builds `.` when that directory holds `.low` files. Otherwise it builds every program the project declares (see [Projects](#projects)), each named after its directory.
 - An executable that cannot be replaced is first renamed to `<name>.old`, and the next install removes that file. A running executable on Windows, for example, cannot be replaced.
 
@@ -161,11 +163,11 @@ Marks a version in the package index as yanked, or with `--undo` as available ag
 
 ### low dev
 
-Runs the program and patches changed functions into it on save. Changing `main`, a type's layout or a function's signature restarts it. [Hot reload](#hot-reload) describes how.
+Runs the program and patches changed functions into it on save. Changing `main`, a type's layout or a function's signature restarts it. The program is a `debug` build. [Hot reload](#hot-reload) describes how.
 
 ### low ir and low asm
 
-`low ir` prints the optimised SSA form. `low asm` prints the generated assembly. Both take `--json` and `--max-errors` as [`low build`](#low-build) does.
+`low ir` prints the optimised SSA form, then the kernel build of each kernel the program reaches, each headed `kernel fn`. `low asm` prints the generated assembly. Both take `-c`, which defaults to `release`, and `--json` and `--max-errors` as [`low build`](#low-build) does.
 
 ### low lint
 
@@ -1270,9 +1272,45 @@ A panic ends the process without freeing regions.
 
 A pointer, slice or string that points into the region and is stored outside it dangles once the block ends. Storing it outside means keeping it in a variable, a heap object or a channel.
 
+The checker rejects the stores it can see with `region-escape`. Each region has a depth: code outside every region is at depth 0 and each nested `region` adds one. The checker gives every variable the depth of the memory it can point into.
+
+| Variable | Depth of its memory |
+| --- | --- |
+| Declared from a value the code builds, such as `new`, a call or an interpolated string | The depth of the declaration. |
+| Declared from a place, such as `let alias = h`, `let first = h.items[0]`, a `for` binding over a place or a `match` binding of a place | The depth of the variable that place starts from. |
+| Declared from `a ?? b` | The shallowest and the deepest of both sides. A side that leaves, such as `continue`, counts for nothing. |
+| Assigned again | The shallowest and the deepest of everything assigned to it. Storing through it uses the shallowest and storing it elsewhere uses the deepest. |
+
+A store names a place. The place has the depth of its variable's declaration when the store changes the variable itself, and the depth of the variable's memory when the store goes through a pointer, a slice, a map or a channel. A place is outside the region when its depth is less than the region's, and a store is rejected when the value's depth is greater than the place's.
+
+| Inside the region | Checked as |
+| --- | --- |
+| Assigning to an outside place whose type holds no pointer, string, slice, map, channel or function | Allowed. |
+| Assigning an outside place, `none`, a string literal or `[]` to an outside place | Allowed, since none of them is made in the region. |
+| Assigning any other value to an outside place | Rejected. |
+| `+=` on an outside string, a store into an outside map, and passing an outside place that holds memory as `mut`, which includes `push`, `pop`, `truncate` and `delete` | Rejected, since the callee may store or grow it. |
+| Sending a value that holds memory on an outside channel, unless the value is one of the allowed ones above | Rejected. |
+
+A closure written in the region is checked as the region is. A nested region treats the variables of the region around it as outside, and a value made in that outer region cannot be stored in a place outside both.
+
+```low
+var total = 0
+var longest = ""
+let words = ["low", "region"]
+let n = region {
+    let padded = "{words[1]}!"
+    total += padded.len
+    longest = words[1]
+    padded.len
+}
+print("{n} {total} {longest}")
+```
+
+The checker does not follow calls, and it reads the depth of a value only from a place. A function called in the region that stores its argument through a pointer it was given, an outside pointer that reaches the region as a call's result or through a field of a variable declared in the region, a `var` that a loop points at outside memory after a store through it, a `spawn` in the region and C code can still keep region memory, and reading it behaves as follows.
+
 | Build | Reading the dangling value |
 | --- | --- |
-| `-c debug` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
+| `-c debug`, `-c fuzz` | Panics with `region: use of freed memory` until a later region on the same OS thread reuses that memory. After that it reads the later region's data. |
 | Release | Gives the freed region's data or the later region's data, because a release build keeps the first chunks of a freed region committed for the next region on the thread. It panics only once the chunk has gone back to the operating system. |
 
 #### Regions, threads and the collector
@@ -1916,6 +1954,7 @@ If a `dir`, `dir/...` or `path/name_test.low:LINE` names nothing below the curre
 | `--update` | Passes `-update` to the child, which rewrites golden files. |
 | `--nocache` | Builds every program and runs every test instead of reusing cached programs and replaying cached passes, and stores nothing. |
 | `--max-errors n` | Stops checking a module's build after `n` errors, 50 by default. |
+| `-c name`, `--config name` | Builds the test programs in the `release`, `debug`, `fuzz` or `race` configuration. `release` is the default. |
 
 #### How a test run builds and runs
 
@@ -2025,7 +2064,7 @@ A failure, a crash, a timeout and a skip are never stored. An entry is written t
 
 #### The test program cache
 
-A module's test program is reused when nothing it was built from has changed. The program cache is off under `--nocache` and when `compiler.Disk.cache` is empty.
+A module's test program is reused when nothing it was built from has changed. Each configuration keeps its own program. The program cache is off under `--nocache` and when `compiler.Disk.cache` is empty.
 
 A program's entry is `<cache>/test/programs/<key[0..2]>/<key>`. The key is the SHA-256 of a format line, the target, the module's directory (its name for a standard library module) and the current directory.
 
@@ -2171,7 +2210,7 @@ The standard functions come from `compiler/lint/std_index.low`. `compiler/tableg
 
 `prefer-loop-label` flags a `break` out of an inner loop that sets a boolean flag to a literal. It does so when the statement right after that loop is `if flag { break }` or `if flag { continue }` (or `if !flag` for a flag set to `false`), with no `else`.
 
-It suggests labelling the loop that `if` acts on and jumping to it with `break name` or `continue name`, reusing the label the `if` already names. Breaks inside a nested loop, closure, `spawn` or `defer` are not counted.
+It suggests labelling the loop that `if` acts on and jumping to it with `break name` or `continue name`, reusing the label the `if` already names. Breaks inside a nested loop, closure, `spawn`, `fork` or `defer` are not counted.
 
 #### Lint: one-letter-name
 
@@ -2607,6 +2646,8 @@ A constraint lists what a type parameter supports, joined with `+`.
 | `Number` | Adds arithmetic, numeric literals, conversion with `T(x)` and the `f`, `e` and `n` formats and pictures of interpolation. | |
 | `Integer` | Adds bitwise operators and shifts and the `d`, `x`, `X` and `b` formats. It implies `Hash`. | |
 | `Float` | | `f64` and `f32`. |
+| `Vector` | The vector operations that `std/simd` wraps. | The vector types of `### Vectors`. |
+| `Plain` | Nothing more. It says a value holds no reference, so its bytes can live in memory the collector does not scan. | Numbers, `bool`, vectors, and structs, enums and optionals whose fields and payloads are all `Plain`. |
 
 An unconstrained parameter can only be moved, stored, passed, printed and interpolated, with a width but no format, each instance rendering its own type. Anything else a generic function needs, such as an ordering of its elements, is passed in as a function value.
 
@@ -2629,7 +2670,7 @@ Values of different kinds that share behaviour, such as the elements of a UI tre
 
 ### Concurrency
 
-`spawn` starts a green thread, and green threads pass values to each other over channels.
+`spawn` starts a green thread, and green threads pass values to each other over channels. `fork` runs several expressions at once and binds their values.
 
 <!-- prelude
 let fd: i32 = 0
@@ -2665,7 +2706,7 @@ wait_readable(fd)
 - The function value and the arguments are evaluated before it starts.
 - `mut` arguments are not allowed.
 - A function that can fail must have its error handled inside the spawned call.
-- A spawned closure, or a closure written inside one or passed to `spawn`, cannot change a local it captures (`spawn-write`). Assigning it, passing it as `mut`, calling `push`, `pop`, `truncate` or `delete` on it, storing into a map it holds and setting one of its fields are all changes. Writes through a pointer and stores into a slice element are not checked. Send values back over a channel.
+- A spawned closure, or a closure written inside one or passed to `spawn`, cannot change a local it captures (`spawn-write`). Assigning it, passing it as `mut`, calling `push`, `pop`, `truncate` or `delete` on it, storing into a map it holds and setting one of its fields are all changes. Writes through a pointer and stores into a slice element are not checked. Two green threads that write one such value without a lock race, and a `-c race` build reports them. Send values back over a channel.
 
 A program ends when `main` returns, whatever other green threads are doing.
 
@@ -2673,6 +2714,64 @@ A program ends when `main` returns, whatever other green threads are doing.
 | --- | --- |
 | Every green thread is waiting and nothing can wake one | `every green thread is blocked forever` |
 | A green thread exhausts its stack | `stack overflow` |
+
+#### Fork
+
+`let a, b = fork { f(), g() }` runs each branch on its own green thread, waits for all of them and then binds one name to each branch's value.
+
+```low
+enum LoadError {
+    Missing(path: str)
+}
+
+fn size(path: str) -> i64 ! LoadError {
+    if path.len == 0 {
+        fail Missing(path)
+    }
+    path.len
+}
+
+fn sum(xs: i64[]) -> i64 {
+    if xs.len < 4 {
+        var n = 0
+        for x in xs {
+            n += x
+        }
+        return n
+    }
+    let mid = xs.len / 2
+    let left, right = fork { sum(xs[..mid]), sum(xs[mid..]) }
+    left + right
+}
+
+fn sizes(a: str, b: str) -> i64 ! LoadError {
+    let first, second = fork { size(a)?, size(b)? }
+    first + second
+}
+
+print(sum([1, 2, 3, 4, 5, 6, 7, 8]))
+print(sizes("base", "local") catch { Missing(path) => -1 })
+```
+
+| Part | Rule |
+| --- | --- |
+| Names | One for each branch, at least two. `_` discards a value, and a branch that produces no value takes `_`. `var` makes every name assignable. The names take no type annotation. |
+| Branches | Expressions separated by commas or newlines. |
+| Scope | The names are bound when the fork ends. A branch reads the locals around the `let`, never a name of the same `let` (`fork-sibling`). |
+| Threads | A fork of n branches starts n-1 green threads and runs the last branch on the forking one, which then waits. |
+| Writes | A branch cannot change a local it captures (`fork-write`), under the same rule as a spawned closure. Writes through a pointer and stores into a slice element are not checked, and a `-c race` build reports two branches that race on one. |
+| Errors | `?` or `fail` in a branch ends that branch with an error. Every branch still runs to its end. The statement then fails with the error of the first failing branch in source order, so the result does not depend on timing. The enclosing function needs that error type. |
+| Exits | `return`, `break`, `continue` and a `catch` mapping cannot leave a branch (`fork-exit`). A closure inside a branch returns for itself, and a loop inside a branch takes its own `break` and `continue`. |
+| Values | A branch cannot produce a value with `drop`. |
+| Panics | A panic in a branch ends the process, as in any green thread. |
+
+`fork` is a contextual keyword. It is an ordinary identifier except where an expression begins and `{` follows, outside the head of an `if`, `for` or `match`. There it must follow a `let` or `var` with one name for each branch (`fork-let`).
+
+Inside a `region`, the last branch allocates in the region and the other branches allocate on the garbage-collected heap, as `spawn` does. Their values stay alive while the region does and are copied with the region's value.
+
+On `browser/wasm32` the branches interleave on one thread. The results are the same.
+
+Forking has no sequential cutoff. A recursive function stops forking below a size it chooses, as `sum` does above.
 
 #### Channels
 
@@ -2709,6 +2808,97 @@ Channel and value expressions are evaluated first, in order. Ready arms are take
 `sleep(ms)` pauses the green thread.
 
 `wait_readable(fd)` and `wait_writable(fd)` wait until a file descriptor is ready, using epoll on Linux. On Windows `fd` is a waitable handle and both wait until it is signalled. One green thread may wait on a descriptor at a time.
+#### Race configuration
+
+`low build -c race`, `low run -c race` and `low test -c race` build a program that reports a data race. A data race is two green threads using the same bytes at the same time, with no lock or channel ordering them, where at least one writes.
+
+```
+panic: race: write in bump (counter.low:5) and read in total (counter.low:12)
+```
+
+The line names both accesses by their function and the file and line where that function starts. A function inlined into another is named as the function that holds it, and an access inside the map code is named `__map_get`, `__map_set` or another `__map_` function. The process exits with status 2, as for any panic.
+
+| Part | Rule |
+| --- | --- |
+| What is checked | A read or write of 1, 2, 4 or 8 bytes through a pointer, of a slice element or of a field behind a pointer, and the same inside the map code. Accesses are compared by their bytes, so two threads writing neighbouring elements of a `u8[]` do not race. |
+| What is not checked | A local, the stores that fill a value `new` has just made, a read of a closure's captures, the cell of a hoisted literal, vector code, a `str` compared with a literal, a copy the runtime makes with its own routines, `std/sys`, and the channel, `select`, `fork` and scheduler code. |
+| When it reports | Only when the two accesses overlap during the run. A run without a report does not prove the program has no race. |
+| Before the first `spawn` | Nothing is checked, and the cost is a call for each access: a loop over a slice ran 5 times slower. A test program has spawned before its test starts. |
+| One CPU | Green threads then never run at the same time, and nothing is reported. |
+| Cost | Once the program has spawned, a loop over a slice ran 14 times slower and a `std/crypto/fhe/tfhe` test 7.5 times slower, so a test near its time limit needs a higher `--timeout`. Code that depends on timing can behave differently. |
+
+A race on a value of more than one word is a memory safety hole in a release build. A reader can see the tag of one enum variant with the payload of another, or the pointer of one slice with the length of another.
+
+### Kernels
+
+`kernel fn` declares a kernel: a function held to the part of Low that a GPU can run. A kernel is called like any other function, once for each index of the range it works over.
+
+```low
+kernel fn saxpy(id: u32, a: f32, x: f32[], mut y: f32[]) {
+    y[id] = a * x[id] + y[id]
+}
+
+fn main() {
+    let x: f32[] = [1.0, 2.0, 3.0]
+    var y: f32[] = [10.0, 20.0, 30.0]
+    for i in 0..x.len {
+        saxpy(u32(i), 2.0, x, mut y)
+    }
+    print(y[2])
+}
+```
+
+`kernel` is a contextual keyword. It is an ordinary identifier everywhere except before `fn` at the start of a declaration, after `pub` if the kernel is public.
+
+A kernel's first parameter is the invocation index, of type `u32`. A kernel has no type parameters, returns nothing and cannot fail. Only a slice parameter can be `mut`, and a kernel cannot assign a new slice to a slice parameter.
+
+Every value in a kernel, and in each function a kernel calls, has one of these types:
+
+| Type | Notes |
+|---|---|
+| `bool`, `i32`, `u32`, `f32` | |
+| `i64`, `u64`, `f64` | |
+| A vector | As `### Vectors` describes. |
+| A struct | Every field has a type in this table. An `extern struct` is not accepted. |
+| An enum | No variant has fields. |
+| A slice | Of any type above. |
+
+A number literal that has no type from its context would be an `i64` or an `f64`, which a kernel rejects: write `let half: f32 = 0.5`. A literal used as an index, a slice bound, a range bound, a shift count or the argument of a conversion is accepted without one.
+
+A kernel and the functions it calls cannot use:
+
+- `new`, a slice literal, a map, a string, interpolation or a closure, since each allocates;
+- `push` and the other builtins outside `sqrt`, `floor`, `exp`, the conversions and the vector operations;
+- `spawn`, a channel or `select`;
+- `?`, `catch`, `fail`, or a call to a function that can fail;
+- `defer` or `region`;
+- a pointer, a function value or a call through one;
+- a C function;
+- recursion, direct or through other functions.
+
+The checker reports the first rejected construct a kernel reaches, in the kernel or in a function it calls, and names the kernel.
+
+`launch(kernel, count, arguments)` binds a kernel to the number of invocations to run and to its arguments after the index. It runs nothing: a function of `std/gpu` runs what it gives, once for each index below `count`. What it gives has the type `launch`, so a job can be returned, held in a field and run any number of times.
+
+```low
+import std/gpu
+
+kernel fn saxpy(id: u32, a: f32, x: f32[], mut y: f32[]) {
+    y[id] = a * x[id] + y[id]
+}
+
+fn main() {
+    let x: f32[] = [1.0, 2.0, 3.0]
+    var y: f32[] = [10.0, 20.0, 30.0]
+    gpu.run_on_cpu(launch(saxpy, 3, 2.0, x, mut y))
+    print(y[2])
+}
+```
+
+The arguments are checked as a call checks them, and a `mut` parameter takes `mut` before its slice. `launch` evaluates `count` and then each argument once, and a run reads and writes the elements of the slices it was given. The invocations of one run have no order, so each one writes elements no other invocation reads or writes. A kernel cannot call `launch`.
+
+`gpu.run_on_cpu(job)` calls the kernel as any function is called. `gpu.run(device, job)` runs its SPIR-V build on a Vulkan device. The two give the same integers. They give the same floats with three exceptions, which Vulkan leaves to the device. A float `/` or `sqrt` may differ in the last places, by up to 2.5 units in the last place for a division. A result below the smallest normal float may become zero. A NaN may carry different bits. Where the CPU panics on an index outside a slice or an integer division by zero, the device stops that invocation and `run` fails with `Faulted` after the others have run.
+
 ## Errors
 
 An error type is an enum. A function that can fail declares `-> T ! E`.
@@ -2863,6 +3053,12 @@ Every compile error and warning carries a code, printed after the message in bra
 | `extern-type` | error | An `extern` declaration uses a type C cannot pass. | `extern "c" { fn puts(s: str) -> i32 }` |
 | `field-tag` | error | A field tag is not a plain string literal. | `struct P { x: i64 "{1}" }` |
 | `float-literal` | error | A float literal cannot be read or does not fit `f64`. | `1e999` |
+| `fork-arity` | error | A `fork` has more or fewer branches than the `let` has names. | `let a, b = fork { 1, 2, 3 }` |
+| `fork-exit` | error | `return`, `break`, `continue` or a `catch` mapping leaves a fork branch. | a branch that runs `return 1` |
+| `fork-let` | error | `fork` is written without a `let` of one name for each branch, or such a `let` has no `fork`. | `let a = fork { 1, 2 }` |
+| `fork-sibling` | error | A fork branch reads a name the same `let` binds. | `let a, b = fork { 1, a + 1 }` |
+| `fork-void` | error | A name other than `_` is given to a fork branch that produces no value. | `let a, b = fork { print(1), 2 }` |
+| `fork-write` | error | A fork branch changes a local it captures. | `var n = 0` then a branch that runs `n = 5` |
 | `format-spec` | error | A format spec in an interpolation is malformed. | `"{x:q}"` |
 | `format-type` | error | A value cannot be formatted with the given spec. | `"{true:x}"` |
 | `has-drop` | error | A value with `drop` is copied where it would be dropped twice: captured, spawned, stored or destructured. | `spawn worker(conn)` where `conn` has `drop` |
@@ -2874,9 +3070,16 @@ Every compile error and warning carries a code, printed after the message in bra
 | `infer-type` | error | A type cannot be inferred and needs an annotation. | `let xs = []` |
 | `infinite-size` | error | A struct or enum contains itself by value. | `struct Node { next: Node }` |
 | `instance-limit` | error | A generic is instantiated with too many distinct type arguments. | a generic function called at thousands of types |
+| `kernel-construct` | error | A kernel, or a function it calls, uses a construct a kernel cannot run. | `kernel fn k(id: u32, mut out: u32[]) { print(id) }` |
+| `kernel-device` | error | A kernel given to `launch` uses something its device build cannot hold. | `launch(k, 1, pair, mut out)` where `k` takes the struct `pair` by value |
+| `kernel-literal` | error | A number literal in a kernel takes a 64-bit type because its context gives it none. | `kernel fn k(id: u32, mut out: f32[]) { let half = 0.5 }` |
+| `kernel-recursion` | error | A function a kernel calls reaches itself. | `fn depth(n: u32) -> u32 { depth(n) }` called from a kernel |
+| `kernel-signature` | error | A kernel has type parameters, a result, a `mut` parameter that is not a slice, or no `u32` index as its first parameter. | `kernel fn k(a: f32, mut out: f32[]) {}` |
+| `kernel-type` | error | A kernel, or a function it calls, holds a value of a type a kernel cannot hold. | `kernel fn k(id: u32, src: u8[], mut out: u32[]) {}` |
 | `label-shadow` | error | A loop label repeats the label of an enclosing loop. | `outer: for { outer: for { } }` |
 | `label-target` | error | A label is not followed by a `for` loop. | `outer: print(1)` |
 | `large-struct` | warning | A struct is large enough that every copy is costly. | a struct of 64 or more words |
+| `launch-kernel` | error | The first argument of `launch` is not the name of a kernel. | `fn plain(id: u32) {}` then `launch(plain, 4)` |
 | `loop-bindings` | error | A `for` loop binds more names than its iterable gives. | `for a, b in 0..3 {}` |
 | `main-signature` | error | `main` takes parameters or returns a value. | `fn main(x: i64) {}` |
 | `main-use` | error | A function, drop or field default uses what the statements outside a function produce. | `fn f() { main() }` beside top-level statements |
@@ -2925,6 +3128,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
 | `redeclared` | error | A name is declared twice in one scope: a type, function, constant, field, variant, parameter or drop. | `fn f() {}` then `fn f() {}` |
 | `regex` | error | A generated regex call is not given one valid pattern literal. | `import std/regex` then `let re = regex.generated("(a")` |
+| `region-escape` | error | Code in a region stores a value made there in memory from outside it, or grows such memory. | `var kept: i64[] = []` then `region { kept.push(1) }` |
 | `region-exit` | error | `return`, `break`, `continue` or `?` leaves a region. | `region { return 1 }` |
 | `region-result` | error | A region returns a value that holds region memory it cannot copy out. | `let f = region { fn() -> i64 { 1 } }` |
 | `reserved-name` | error | A name starts with `__`. | `fn __f() {}` |
@@ -2970,7 +3174,7 @@ Every compile error and warning carries a code, printed after the message in bra
 
 ## Builtins
 
-Every module sees these names without an import. A function in the program named `pop`, `truncate`, `close`, `sleep`, `wait_readable` or `wait_writable` takes precedence over the builtin. `compiler/check/builtins.low` is the only table of builtin names, parameters, `mut` markers, receivers and handlers. `compiler/tests/check` requires an entry here for each public one.
+Every module sees these names without an import. A function or a type in a module named `launch` takes precedence there over the builtin of that kind. A function in the program named `pop`, `truncate`, `close`, `sleep`, `wait_readable` or `wait_writable` takes precedence over the builtin. `compiler/check/builtins.low` is the only table of builtin names, parameters, `mut` markers, receivers and handlers. `compiler/tests/check` requires an entry here for each public one.
 
 ### `bytes`
 
@@ -3011,6 +3215,10 @@ Every module sees these names without an import. A function in the program named
 ### `len`
 
 `xs.len` is an `i64`: the number of elements in a slice, the number of entries in a map, or the number of bytes in a `str`.
+
+### `launch`
+
+`launch(kernel, count: u32, arguments) -> launch` binds a kernel to an invocation count and to one argument for each of its parameters after the index, and runs nothing. `kernel` is the name of a `kernel fn`. Each argument is checked against its parameter as in a call, with `mut` before the slice a `mut` parameter takes, and is evaluated once, after `count`. The result holds what a run needs: the kernel's SPIR-V module, the bytes of its push constants, each slice with its size in bytes, and a function that calls the kernel's CPU build with one index. `std/gpu` runs it.
 
 ### `load`
 
@@ -3089,6 +3297,7 @@ Calling a numeric type converts a number to it, as in `u8(x)`, `f64(n)` and `i64
 | `bool` | `true` and `false`. |
 | `str` | An immutable pointer and length over UTF-8 bytes. `str(b)` copies a `u8[]` into a string, and `str(p)` copies a NUL-terminated `ptr[u8]`. |
 | `ptr` | `ptr[T]` is a nullable pointer to C memory. `ptr` alone is `void*` and converts to and from any `ptr[T]`. |
+| `launch` | What `launch(kernel, count, arguments)` gives: a kernel bound to its count and arguments, which `std/gpu` runs. |
 | `chan` | `chan[T]` is a channel of `T` values. `chan[T](n)` makes a channel holding up to `n` values. `chan[T]()` makes an unbuffered one. |
 | `u8x16` | 16 lanes of `u8`, 128 bits. |
 | `u8x32` | 32 lanes of `u8`, 256 bits. |
@@ -3176,6 +3385,7 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/file` | Opening: `open`, `create`, `append` and `update` return a droppable `File` whose `handle` is a copyable `FileHandle`. |
 | `std/file/watch` | inotify. |
 | `std/net` | Addresses: IPv4 and IPv6 `Addr`, `parse_ip`, `format_ip`, `unmap` (the IPv4 bytes of an IPv4-mapped IPv6 address), `parse_addr`, `format`, `in_network` (tests an address against a CIDR prefix) and `is_global` (false for addresses the IANA special-purpose registries mark as not globally reachable, and for multicast). |
+| `std/net/restart` | Starts a server again after it ends abnormally: a watching process keeps the TCP and Unix listeners and the UDP sockets and runs the server as a child of the same executable, which takes each one by its address or path. |
 | `std/net/sntp` | An SNTP client (RFC 4330). |
 | `std/net/punycode` | Punycode (RFC 3492): `encode` writes a string as ASCII digits without the `xn--` prefix. |
 | `std/net/idna` | Internationalised domain names by UTS #46 (Unicode 16.0.0): `to_ascii(domain, Options)` returns the `xn--` form and fails with an `Error` that names the failed check. |
@@ -3366,12 +3576,15 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/retry` | `Policy` with attempts, base, multiplier, maximum delay, `Jitter` (`None`, `Full`, `Equal`, `Decorrelated`), a deadline, a seeded `Rng` and a cancel token. |
 | `std/ratelimit` | `Bucket` (token bucket in exact nanosecond units) with `allow`, `allow_n`, `reserve`, `wait` and `set_rate`. |
 | `std/singleflight` | `Group[K, V]` with `do`, `do_shared`, `forget` and `in_flight`, which run one call per key while the others wait for its result. |
+| `std/parallel` | `each(count, job)` calls a job once for every index on one green thread per CPU, `chunks` hands it ranges of indices, `try_each` returns the error of the lowest failing index and `map` keeps the order of its slice. |
+| `std/gpu` | Runs what `launch` gives: `run(device, job)` on a Vulkan device that `open` gives, which keeps each kernel's pipeline and binds a `Buffer`'s slice with no copy, and `run_on_cpu(job)` on the CPU through `std/parallel`. |
 | `std/atomic` | `Int`, `Bool` and `Flag` built on compare-and-swap, with `load_int`, `store_int`, `add_int`, `swap_int`, `compare_and_swap_int` and `update_int`, and the same forms for `Bool`. |
 | `std/rand` | A seedable, non-cryptographic xoshiro256** generator: `seeded`, `rng` (all 256 bits of state from `std/crypto`), `next`, unbiased `below` and `between`, `float`, `chance`, `shuffle` and `pick`. |
 | `std/uuid` | Random v4 and time-ordered v7 UUIDs, `format`, `parse` (reports the offset of the first bad character), `version`, `timestamp` for v7, `equal` and `nil`. |
 | `std/csv` | RFC 4180 records with quoted fields, doubled quotes, embedded newlines and CRLF or LF line ends. |
 | `std/dotenv` | `.env` files. |
 | `std/flag` | Command-line flags from `Spec`s with help text, booleans and defaults: `--name value`, `--name=value`, single-dash forms and `--`. |
+| `std/fuzz` | Coverage-guided fuzzing of a function that reads bytes: `run` mutates a corpus and keeps what reaches new code, `interrupted` and `keep_crash` recover the input of a run that panicked. |
 | `std/log` | Leveled line logging (`debug`, `info`, `warn`, `error`) to a descriptor (stderr by default) as `level prefix: message`. |
 | `std/log/syslog` | RFC 5424 syslog. |
 | `std/log/journald` | The native protocol of systemd's journal. |
@@ -3550,6 +3763,50 @@ A server speaks HTTP/1.1 and HTTP/2 on the same port.
 
 Over TLS, ALPN offers `h2` and `http/1.1` and the same detection applies. The `h2c` upgrade from HTTP/1.1, deprecated by RFC 9113, is not offered.
 
+#### HTTP server limits
+
+`serve` and `serve_tls` bound what a client can hold open with the defaults of `http.Limits`; `serve_with`, `serve_tls_with` and `serve_conn_with` take a `Limits` value. Times are in milliseconds and sizes in bytes, and a time limit of 0 is off.
+
+| Field | Default | What happens past it |
+| --- | --- | --- |
+| `head_timeout`: a request's line and headers, from the accept for the first request and including the TLS handshake, and an HTTP/2 header block sent in pieces while no handler runs | 30 seconds | The connection is closed. |
+| `body_timeout` and `body_rate`: every `body_timeout` of a buffered request body must bring `body_rate` bytes for each of its seconds, or the end of the body. Bytes that arrive faster earn no later window. | 30 seconds, 16 KiB a second | The HTTP/1 connection is closed, and the HTTP/2 stream is reset with `ENHANCE_YOUR_CALM`. |
+| `write_timeout`: the client takes 64 KiB of a response | 60 seconds | The connection is closed. On HTTP/2 the client owes 64 KiB in this time for each response whose handler has returned, counted across the connection, which is 1.1 KiB a second for each such response with the default, and a connection a whole `write_timeout` behind is ended with `GOAWAY` and `ENHANCE_YOUR_CALM`. |
+| `idle_timeout`: the next HTTP/1 request, or a frame on an HTTP/2 connection with no handler running | 120 seconds | The connection is closed. |
+| `max_body`: one buffered request body, and what the bodies of one connection hold of `max_bodies` | 64 MiB | `413`, from the `content-length` when there is one; the HTTP/2 stream is reset with `ENHANCE_YOUR_CALM`, or with `REFUSED_STREAM` for the connection's share. |
+| `max_bodies`: the request bodies being received across the connections of one call, not counting the first 64 KiB of each connection | 256 MiB | `503` and the HTTP/1 connection is closed, and the HTTP/2 stream is reset with `REFUSED_STREAM`. |
+| `max_connections`: the connections of one call | Seven eighths of the descriptors the process may open, halved, between 16 and 4096; 4096 where there is no such limit | The connection that has waited longest for its next request is closed, or else the one longest in a request's line and headers, or else the one whose request body last met `body_rate` longest ago, or else, among the connections whose handlers have all returned and that only send their responses, the one that has sent the fewest bytes a second over the last 4 to 8 seconds. After those come the connection that has sent a response's `stream` longest with no handler running, then the one taken over through `upgrade` longest ago, then the one whose handler has run longest past `handler_timeout`. Displacing a connection cancels the token of its requests and closes it. Connections of the last two kinds are displaced only while the handlers still running on displaced ones number at most an eighth of the limit, and at least one, or belong to a single connection. A connection with a handler running inside `handler_timeout` is never displaced; when nothing can be displaced, the new connection is closed. Below the limit no connection is displaced. |
+| `max_connections_per_address`: the connections of one call from one socket peer address, never a header | 0, off | A new connection from that address displaces one of that address's own connections, chosen as `max_connections` chooses, or is closed. Each whole address counts on its own, so a client that holds an IPv6 prefix has a limit for every address in it. Leave it off behind a proxy, where every client shares one address. |
+| `handler_timeout`: the time a handler runs | 0, off | `Request.token` is cancelled. The limit is cooperative: a handler that ignores its token runs on. On HTTP/1 and HTTP/2 its connection can then be displaced at `max_connections`; on HTTP/3 only the token is cancelled. A handler that called `upgrade` is not timed. On a connection served through `serve_duplex_conn_with` or `serve_duplex_conn_in`, and so for a gRPC call, the time runs until the response ends. |
+
+These hold whatever the `Limits`:
+
+| Limit | What happens past it |
+| --- | --- |
+| 100 header lines, 64 KiB of header lines | `413`. |
+| A `transfer-encoding` other than `chunked`, more than one, one beside a `content-length`, or `content-length` headers that differ | `400`. |
+| 128 `CONTINUATION` frames in a header block, or an empty one that does not end it | `GOAWAY` with `ENHANCE_YOUR_CALM`. |
+| 200 streams reset by the client before any part of their response is sent, or reset by the server with an error, refilled at 20 a second | `GOAWAY` with `ENHANCE_YOUR_CALM`. |
+| An HPACK integer of more than 5 continuation bytes | `GOAWAY` with `COMPRESSION_ERROR`. |
+
+Each entry applies these fields:
+
+| Entry | Fields |
+| --- | --- |
+| `serve`, `serve_on`, `serve_with`, `serve_tls`, `serve_tls_on`, `serve_tls_with` | All, shared by the connections of the call. |
+| `serve_conn_with` | All but `max_connections`. `max_body` bounds one body and the bodies of the connection together, so `max_bodies` binds only when it is the smaller. |
+| `serve_conn`, `serve_conn_on`, `serve_stream` | The default `max_body`, for one body and for the bodies of the connection together, and no time limit. |
+| `serve_stream_with` | `max_body`, for one body and for the bodies of the stream together, and no time limit. |
+| `serve_duplex_conn_on`, `serve_duplex_tls_conn_on` | The default `head_timeout` and `write_timeout`, and for an HTTP/1 request body `body_timeout`, `body_rate` and `max_body`. An idle connection or stream is never closed, and an HTTP/2 request body, which the handler reads, has no limit. |
+| `serve_duplex_conn_with`, `serve_duplex_tls_conn_with`, and a `grpc.Server` through `ServerOptions.limits` | `head_timeout`, `write_timeout` and `idle_timeout`, and for an HTTP/1 request body `body_timeout`, `body_rate`, `max_body` and `max_bodies`. An HTTP/2 request body, which the handler reads, has no limit. `ServerOptions.limits` defaults to an `idle_timeout` of zero, and its `max_connections` and `max_connections_per_address` are shared by the server's connections through `serve_duplex_conn_in`. `handler_timeout` is the longest a call may last: past it the call is cancelled and ends with `Cancelled`, and a connection whose calls are all past it can be displaced. With it off, a connection with a call in progress is never displaced, so clients that hold a call on every connection keep new connections out. |
+| `serve_quic`, `serve_quic_on`, `serve_quic_with` | All, shared by the connections of the call, as the HTTP/3 rows below apply them. |
+
+Over HTTP/3 the limits bound request streams and connections. A request stream is reset with `H3_EXCESSIVE_LOAD` when its header section outlasts `head_timeout`, its body arrives below `body_rate` or grows past `max_body`, or the client takes longer than `write_timeout` for 64 KiB of the response, and with `H3_REQUEST_REJECTED` when its body passes `max_bodies`, which counts every byte of an HTTP/3 body. A connection is closed with `H3_EXCESSIVE_LOAD` when it opens no request within `head_timeout` of being accepted or has had no request open for `idle_timeout`. `max_connections` is 4096 when zero; at it a new connection displaces the one that has had no request open the longest, or else the one that has waited longest to open its first, or else the slowest of the connections that only send responses whose handlers have returned, or else the one that has only sent a `stream` longest, and is itself closed while every connection has a handler running. A response the handler has returned stays in the QUIC connection until the client acknowledges it, bounded by `quic.Config.max_send_buffer` and `quic.Config.send_timeout` of the listener, not by `Limits`.
+
+With the defaults and 4096 connections, the bodies being received hold at most 256 MiB and the 64 KiB of each connection another 256 MiB. A body holds memory only while it arrives at 16 KiB a second or more, so one 64 MiB body lasts 68 minutes at most, and keeping the 256 MiB full takes eight connections that each upload at that rate, 128 KiB a second together, for as long as the denial lasts. While it is full a request of at most 64 KiB is still served, and a larger one gets `503`. A server whose requests are small sets `max_body`: at 1 MiB the same takes 512 connections and 8 MiB a second. The concurrent uploads of one HTTP/2 connection share one `max_body`, so a proxy that carries many clients on one connection to the server needs a `max_body` sized for them together. A body that has reached its handler is outside every count: what the handlers hold is the rate of requests times the time a handler runs. At `max_connections`, a request whose line and headers are still arriving is closed only after every connection that waits for a request and every connection longer in its head has gone, so it is served when it sends its head faster than new connections arrive in the number of `max_connections`.
+
+The time a handler runs is not limited, nor is the time a response takes while the client keeps reading it. A body leaves the `max_bodies` count when its handler is called. One green thread per call closes the connections past a time limit, at a fifteenth of the shortest time limit and at least once a second. An accept that fails for want of descriptors, buffers or memory, or because the client aborted, is tried again after 50 milliseconds, so `serve` returns only when the listener is closed or fails for good.
+
 #### HTTP/2 coverage
 
 HTTP/2 covers:
@@ -3565,7 +3822,7 @@ HTTP/2 covers:
 
 A reader green thread feeds frames to the connection, each request's handler runs on its own green thread, and the connection selects over frames and finished responses, so every write happens on one green thread.
 
-The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request.
+The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request. The `h2spec` workflow runs the h2spec release named in `.github/h2spec/h2spec.txt` against `.github/h2spec/server.low` every night, and `.github/h2spec/run.sh` fails on any result other than 145 of 146 tests passing with that one failure.
 
 #### Response trailers
 
@@ -3573,7 +3830,7 @@ A handler's `Response.trailers` are sent as a final HEADERS frame over HTTP/2; H
 
 #### HTTP/3 server
 
-HTTP/3 (RFC 9114) is served by `serve_quic` and `serve_quic_on` over a `quic.Listener` whose ALPN is `h3`. A connection that negotiated another protocol is closed with `H3_GENERAL_PROTOCOL_ERROR`.
+HTTP/3 (RFC 9114) is served by `serve_quic`, `serve_quic_on` and `serve_quic_with` over a `quic.Listener` whose ALPN is `h3`. A connection that negotiated another protocol is closed with `H3_GENERAL_PROTOCOL_ERROR`.
 
 ##### HTTP/3 server control and QPACK streams
 
@@ -4952,7 +5209,7 @@ A client accepts one Retry. It ignores Retry and Version Negotiation once it has
 
 #### QUIC stateless reset
 
-A short-header datagram of at least 42 bytes for no connection gets a smaller stateless reset. Its token is an HMAC of the connection ID.
+A short-header datagram of at least 22 bytes for no connection gets a stateless reset one byte smaller, of 43 bytes at most. Its token is an HMAC of the connection ID. A reset answers a packet (RFC 9000 section 10.3), so a client that sends nothing learns that its connection is gone at its idle timeout, or at the next ping when it sets `Config.keep_alive`.
 
 #### QUIC handshake buffers and keys
 
@@ -5011,7 +5268,7 @@ Connection migration is not supported.
 Flow control applies per stream and per connection in both directions, and the receive windows are credited as the application reads.
 
 - Data past the flow control limit, a changed final size and an offset plus length over 2^62-1 fail the connection with the matching error.
-- `write` parks while the stream's 1 MiB send buffer or the peer's credit is exhausted.
+- `write` parks while the stream's 1 MiB send buffer is full or the streams of the connection together hold `Config.max_send_buffer` (2 MiB) of unacknowledged data. Each stream may hold 16 KiB whatever the connection holds. A peer that acknowledges neither 64 KiB of the held data nor all of what was held when the count started, within `Config.send_timeout` (60 seconds), has its connection closed with `NO_ERROR`, and the calls on it fail `TimedOut`.
 
 #### QUIC stream receive buffer
 
@@ -8714,6 +8971,8 @@ Every codec has buffer functions, a streaming decoder and a streaming encoder. T
 | `get`, `post`, `put`, `patch`, `del` and `route` | Add handlers for paths with `:name` parameters and a trailing `*`. |
 | `group` | Makes a sub-application with a prefix and more middleware that registers its routes on the same router. |
 
+Routes are tried in registration order and a middleware wraps the routes registered after it. `route` panics for a `*` that is not the last segment, and for a route that could never run because one registered before it matches every request it matches. `GET /files/:name` before `GET /files/new` is such a pair, and so is a `GET` route before a `HEAD` route of the same path.
+
 | Request | Answer |
 | --- | --- |
 | An unknown path | A 404. |
@@ -8730,14 +8989,24 @@ Middleware is a struct of a `run` closure and an optional security scheme.
 | Middleware | Behaviour |
 | --- | --- |
 | `api_key`, `basic` and `bearer` | Authenticate requests and set `Context.user`. |
-| `sessions` | Keeps a map in a cookie sealed with AES-256-GCM, with the cookie name as associated data and an expiry inside. |
+| `sessions` | Keeps a map in a cookie sealed with AES-256-GCM, with the cookie name as associated data and an expiry, a random session id and its issue time inside. |
 | `csrf` | Requires the session's token in `X-CSRF-Token` on unsafe methods. |
 | `require_session`, `cors` (with the request headers it allows), `logger` and `compress` | Complete the set. |
 | `compress` | Picks Zstandard, Brotli or gzip, in that order, from what `Accept-Encoding` allows. |
 
+#### Web session revocation
+
+`session_clear` and a sign-in through `oidc_login` revoke the session's id in the `SessionStore` of `SessionOptions.store` until the cookie would have expired. `sessions` asks the store when it opens a cookie and again before it sends one, so a copy of a signed-out cookie gives an empty session and a request that was running at sign-out cannot set the cookie again. A session whose id has never held a value in `Session.values` is not recorded, so a visitor who never held a value of the application adds nothing to the store, and a request running while such a session is cleared can set its cookie again. What `csrf_token` and `oidc_login` keep is sealed in the cookie apart from `Session.values`, so no value name is special. A new session takes an id the store does not report revoked.
+
+A `SessionStore` is two functions. `revoke` records a key until a time and reports whether this call recorded it, and `revoked` reports whether a key is revoked. An application supplies its own over a database it shares between processes. The key of a session is its id, and the key of a sign-in state starts with `oidc_state:`.
+
+`memory_session_store` is the default, one for each `sessions` call, so two `sessions` middlewares that share a key and a cookie name must be given one store. An entry leaves at its expiry. Sessions and sign-in states are counted apart, in a table of 1,048,576 entries each. A new entry that finds its table full of live ones makes the store set the table aside, start an empty one and build a Bloom filter of 2 MiB from the one set aside on a green thread, so nobody is signed out and lookups and new entries wait for none of it; the table set aside answers lookups until its filter takes its place. A filter leaves once its last entry has expired. It reports about 1 in 2,000 keys it never held as revoked, among sessions issued and sign-ins started before it was made, so with all 16 filters of a table live about 0.7% of those sessions are signed out by a false match. A table holds 16 filters at most. A full table that finds all 16 in use makes the store revoke every session issued up to that moment, or for sign-in states refuse every sign-in started up to that moment, which signs nobody out. That takes about 17.8 million live entries in one table: 206 sign-outs a second for a day at the default `max_age`, each of a session that held a value, so about 412 requests a second where a visitor gets such a session without signing in. A store the application supplies has none of these bounds or filters and keeps entries by its own rules. It holds nothing a process before it recorded, so it refuses every session issued and every sign-in started more than a second before it was made: a restart signs every user out, and no cookie revoked before the restart is accepted. `file_session_store` keeps users signed in across a restart.
+
+`file_session_store` keeps the same tables and filters in a file as well, for one process on one host, so revocations outlast the process. It flushes each entry before `revoke` reports `true`. A file that is empty, cut short or altered makes it revoke every session issued up to the moment it is opened, and a file it cannot write makes it report every key revoked. It appends each entry to the file and reads the file line by line when it opens. It writes the file anew on a green thread once the file holds 1,024 more lines than live entries and after a full table has moved into its filter, while entries go on being appended. A table set aside whose filter never reached the file is read back as entries. The file holds at most about 250 MiB, and about 400 MiB until it is written anew.
+
 #### Web JWT and OpenID Connect verification
 
-`jwt` verifies bearer tokens against a key set with `std/crypto/jose`. `oidc` does the same for an OpenID Connect issuer. It reads the discovery document and the JWKS and refreshes them hourly. It refreshes early, at most once a minute, when a token names a key it does not know.
+`jwt` verifies bearer tokens against a key set with `std/crypto/jose`. `oidc` does the same for the issuer, audience and token type of an `OidcResource`. It reads the discovery document and the JWKS and refreshes them hourly. It refreshes early, at most once a minute, when a token names a key it does not know. One request fetches at a time, without following redirects and within five seconds, while the others verify against the cached keys. When a fetch fails, the cached keys serve for up to a day after the last fetch that succeeded and the next fetch waits ten seconds. A token must carry `exp` and a `sub` that is not empty, and its `iss` and the discovery document's `issuer` must equal the configured issuer exactly. Its header must carry the `typ` of `OidcResource.typ`, which defaults to `at+jwt` (RFC 9068), so an ID token issued to the same client is refused. An empty `typ` accepts every type. `oidc` fails with `Invalid` for an empty issuer or audience.
 
 #### Web OpenID Connect login routes
 
@@ -8745,8 +9014,10 @@ Middleware is a struct of a `run` closure and an optional security scheme.
 
 | Route | Behaviour |
 | --- | --- |
-| Sign-in | Redirects to the issuer with `state`, `nonce` and a PKCE S256 challenge kept in the session. |
-| Callback | Checks the state, exchanges the code and verifies the ID token and its nonce. It hands the claims to the application. |
+| Sign-in | Redirects to the issuer with `state`, `nonce` and a PKCE S256 challenge kept in the session with the time. |
+| Callback | Checks the state and removes it from the session, refuses a callback later than `OidcClient.max_login_age` (ten minutes by default), refuses a state the `SessionStore` reports revoked, records the state as spent and refuses one already spent, so a copy of the sign-in cookie reaches no second code exchange. It refuses an `iss` parameter that names another issuer, exchanges the code and verifies the ID token and its nonce. It refuses an ID token without a `sub` or with the `typ` of an access token. It revokes the session when its id has held a value of the application, starts an empty one under a new id and hands the claims to the application. |
+
+`oidc_login` fails with `Invalid` for an empty issuer or client identifier.
 
 #### Web streaming responses
 
@@ -8831,6 +9102,10 @@ The contracts between the stages have one owner each:
 
 ### Scheduler
 
+- In a `-c race` build, `amd64.watch` writes a call to `rt_race` before each load and store whose address is not in the frame. The call passes the address and a record of the access size, whether it writes, and the text that names it. `rt_race` returns at once until a green thread has called `spawn`.
+  - `rt_race_watch` holds 256 watched accesses, indexed by the address's word. An access that finds a watch on bytes it overlaps, where either side writes, reports both and exits.
+  - An access becomes a watch and stalls its OS thread when the count of runs at its return address reaches a power of two up to 65,536, for 300,000 timestamp-counter ticks, and when a per-thread counter of 20,000 to 36,383 accesses runs out, for 30,000 ticks. The watch is cleared after the stall.
+  - Loads are not folded into the instruction that uses them, so each one is a separate instruction the call can precede.
 - Green threads run on OS threads, one per CPU in the process's affinity mask. Threads start as work appears, with `clone` in a static program and `pthread_create` in a dynamic one. A thread whose green thread is in a C call does not count against the limit, so another starts while C blocks.
 - Run queues:
   - Each OS thread keeps a 256-entry run queue. A full queue spills to a global queue. `spawn` queues on the global queue when its own thread already holds 16.
@@ -8885,7 +9160,7 @@ The in-process assembler and linker reproduce GNU `as` and `ld` and `clang` and 
 - `compiler/asm` encodes the vector instructions in VEX form and in EVEX form (AVX-512 with the `F`, `BW`, `DQ` and `VL` extensions). EVEX takes `xmm`, `ymm` and `zmm` registers 0 to 31 and the opmask registers `k0` to `k7`. An operand carries `{k1}` merge masking (the first operand only, never `k0`). It carries `{z}` zeroing (a register with a mask). On the memory operand of a form that allows it, it carries `{1toN}` element broadcast, where `N` times the element size fills the vector. An 8-bit displacement counts units of the form's tuple size. That size is the vector length, the element size under a broadcast, or the element or 128-bit size of a broadcast source or a shift count. These are encoded in EVEX: the opmask moves, logic and tests (`kmov`, `kand`, `kandn`, `kor`, `kxnor`, `kxor`, `knot`, `kortest` and `ktest`, each in `b`, `w`, `d` and `q`), the lane arithmetic, minimum and maximum, logic and `vpternlog`, shifts by an `xmm` count, compares into a mask register (`vpcmp*`, `vcmpps`, `vcmppd`), `vpblendm`, the `vmovdqa32` to `vmovdqu64` moves, the `vpmov*2m` and `vpmovm2*` conversions and the `vpbroadcast` forms. A mnemonic that has both encodings assembles as VEX unless an operand is a `zmm` register, an `xmm` or `ymm` register from 16 up, masked or broadcast. A register from 16 up, a mask or a broadcast on a form without EVEX is an error. The vector code generator emits EVEX instructions only in its AVX-512 version (see Vectors).
 - `asm.Options.independent_chunks` makes a 32-byte alignment the origin of the relaxation heuristic's stretch, so a function lays out the same wherever it lands. `native.build` sets it for every unit, so the text path and the chunk path give identical images. `native.assembler`, which the oracle tests use, leaves it off and keeps `as`'s section-wide stretch.
 - `link.pe` writes a Windows image that the loader may relocate, with `DYNAMIC_BASE` and a `.reloc` section. `link.pe_fixed` writes the image of a dev build. It keeps the preferred base, strips relocations, clears `DYNAMIC_BASE` and returns the address of every symbol with the image.
-  - The image is based at `0x400000`, below the hot-reload region. It has the layout of `ld -static` with separate code: a read-only header segment, then read-execute `.text`, read-only `.rodata`, and read-write `.data` and `.bss`. Each is page-aligned in memory and congruent with its file offset. `.tbss` has a `PT_TLS` segment. The stack is non-executable.
+  - `link.static` writes a position-independent image, `ET_DYN` based at 0, when no section of the object holds an absolute relocation, and the kernel loads it at a random address. Generated code and data hold none: every reference is relative to `rip` or to the place that holds it. An object that holds an `Abs64`, `Abs32` or `Abs32S` relocation links as `ET_EXEC` based at `0x400000`. `link.static_fixed` writes that fixed image for a dev build, which sits below the hot-reload region. Both have the layout of `ld -static` with separate code: a read-only header segment, then read-execute `.text`, read-only `.rodata`, and read-write `.data` and `.bss`. Each is page-aligned in memory and congruent with its file offset. `.tbss` has a `PT_TLS` segment. The stack is non-executable.
   - Symbols resolve across the sections of the one object. `PC32` and `PLT32` resolve alike. `Abs32` and `Abs32S` fail when the value does not fit. An undefined symbol fails the link and names the symbol.
   - The file carries section headers and a symbol table of the object's non-`.L` symbols plus `__bss_start`, `_edata` and `_end`, so `debug/elf`, `readelf` and `gdb` read it, and `low dev` reads it to link patches against it. `_start` initialises the heap and the scheduler, starts `main` on the first green thread and enters the scheduler on the process stack.
 - A program that declares C libraries is assembled and linked in process too, by `link.Dynamic`, as a non-PIE executable that asks `/lib64/ld-linux-x86-64.so.2` to load its libraries. No C start files are linked.
@@ -8933,6 +9208,7 @@ Standard library:
 
 Standard library intrinsics:
 
+- `__coverage()` is the address, as a `ptr`, of the 65,536-byte coverage map `rt_coverage`, through `rt_coverage_map`. The map starts zeroed and the collector does not scan it. In a `-c fuzz` build each block of generated code starts with one store of 1 to a slot of the map. The slot is a hash of the block's label, so two builds of one program use the same slots and two blocks may share one. No other build writes the map. On `browser/wasm32` the address is 0. Only `std/fuzz` calls it.
 - `__argc()`, `__argv(i)` and `__envv(i)` read the argument count, argument `i` and environment entry `i` (`null` past the end) as NUL-terminated `ptr[u8]`s. The start code saves them from the initial stack in a static program and from `main`'s arguments in a dynamic one.
 - `__syscall(n, args...)` makes Linux syscall `n` with up to six integer, `bool` or `ptr` arguments. It returns `rax` as `i64`, a negative errno on failure. It is available only on `linux/amd64`, and the checker rejects a call on any other target.
   - It lowers to a `syscall` instruction. The code generator emits it inline for a constant number on the non-blocking list, and otherwise as a call to `rt_sysblock` (see the Scheduler section).
@@ -8989,7 +9265,7 @@ The garbage collector is a non-moving mark-sweep collector in the runtime:
   - Every live region's scan chunks, from the first object to the bump pointer, are conservative roots of a collection. Noscan chunks are never read. A candidate word that points into region memory is not followed; it sets a bit for its 64 KiB unit in a hit bitmap that each collection clears.
   - A quarantined range returns to the per-size pool of chunks after a collection in which no candidate word pointed into it, and a chunk is taken from the pool of its size before the range's bump pointer moves. When the range is exhausted, a chunk request collects once and retries, then panics with `region: address space exhausted`.
   - The 64 GiB range holds 65536 chunks of 1 MiB. A program that needs 3.3 GB of live region memory at once uses about 5% of it, and freed ranges are reused after one collection.
-  - A fault on a quarantined chunk, or on a kept chunk in a `-c debug` build, panics with `region: use of freed memory`. The panic comes from the signal handler on Linux and a vectored exception handler on Windows.
+  - A fault on a quarantined chunk, or on a kept chunk in a `-c debug` or `-c fuzz` build, panics with `region: use of freed memory`. The panic comes from the signal handler on Linux and a vectored exception handler on Windows.
   - `spawn` inside a region copies the call's environment from region memory to the heap before the green thread starts, and the new green thread has no current region.
   - Regions hold no state the hot-reload patches touch: a patch changes function code through `fn_table`, so an open region stays open.
 - `LOW_GCTRACE=1` prints one line per collection to stderr: `gc N pause_us= mark_us= sweep_us= live_kb= heap_kb= slow_allocs= refills= workers= return_us=`. The line comes from timestamps around the stop, mark, sweep, restart and the return of free pages after it, from per-thread counters of buffer refills and from the number of threads that marked, the collecting thread included.
@@ -9004,7 +9280,7 @@ The garbage collector is a non-moving mark-sweep collector in the runtime:
   - Goroutine stacks and regions are claimed by atomic index. Pins and `rt_cells` are scanned by the collecting thread.
   - Sweeping splits the heap bitmap into ranges of 8192 bitmap words (4 MB of heap), claimed by atomic index. Each range builds its own bins and small lists with their tails. It records its first start if that object is dead, its first marked object and the start of a free run left open at its end. The collector then walks the ranges in address order. It completes the runs that cross a range boundary and prepends each range's lists. So the free lists are the ones a sequential sweep builds, whatever the thread timing.
 - Roots come from stack maps.
-  - At every call the code generator records the frame words that may hold a heap pointer at that point: the saved callee-saved registers, spill slots of values that may be pointers and are live across the call, and every frame slot. The frame slots are contiguous, so a map lists them as one range of frame words that the collector scans with `rt_scan_range`. The maps form a table sorted by return address, and call sites whose maps are identical share one copy.
+  - At every call the code generator records the frame words that may hold a heap pointer at that point: the saved callee-saved registers, spill slots of values that may be pointers and are live across the call, and every frame slot. The frame slots are contiguous, so a map lists them as one range of frame words that the collector scans with `rt_scan_range`. The maps form a table sorted by return address, and call sites whose maps are identical share one copy. An entry is 8 bytes: the return address as a signed 32-bit offset from the entry itself, and the map as a 32-bit offset from the start of the table. The table therefore holds no absolute address.
   - A value passed to a C call that may be a pointer is live until the call returns, so a collection during the call keeps memory whose last use is that argument.
   - The words of `rt_cells`, one per hoisted literal, are scanned as roots in every collection.
 - Green-thread stacks:
@@ -9208,6 +9484,35 @@ Optimiser:
   - A predecessor that passes a constant skips a block that branches on a phi, or on its negation, and holds nothing else but constants that only feed its successors' phis. The predecessor jumps to the successor the constant selects. It takes a copy of each constant that successor's phis read from the block. Use counts follow each moved edge. The threaded predecessors leave the block together once all are visited. Blocks are visited successors first, so a chain of such blocks is threaded in one pass.
   - The phi that joins `a && b` takes `false` from the edge where `a` is false, and the phi that joins `a || b` takes `true` from the edge where `a` is true, so a condition built from them threads into branches on its operands.
   - The backend threads a block the same way when a predecessor copies a constant, or a value its own predecessor branched on, into the register the block branches on.
+
+#### Kernel builds
+
+A kernel is compiled like any function, and that function is what a call runs. `ir.kernel_builds` also gives each kernel the program reaches a second body, in `ir.Program.kernels`: a copy of the kernel's SSA as it was built, before the optimiser, with every call replaced by the body of its callee until none is left, then simplified. The checker has already refused recursion and calls through function values, so the loop ends. `low` does not build them into a program.
+
+### SPIR-V
+
+`compiler/spirv` turns one kernel build into a SPIR-V 1.5 compute module, `spirv.generate`:
+
+- The module declares the `Shader` and `Int64` capabilities, and `Float64` when the kernel computes in `f64` or calls `exp`, so a device needs `shaderInt64` and for those kernels `shaderFloat64`. The workgroup is 64 by 1 by 1.
+- Every SSA value is a 64-bit word, as in the native build. A typed integer operation computes in 64 bits and then sign-extends or masks to its width. An `f32` is its bit pattern in the low half, and a compare gives 0 or 1.
+- Each slice parameter is a storage buffer of 32-bit words, bound in parameter order from binding 1 of set 0. Each stack slot is an array of 32-bit words local to the invocation, zero at entry. An address is a 64-bit word: the buffer or slot in the high half and a byte offset in the low half. A load or store of 8 bytes reads or writes two words. Where the SSA does not fix which buffer an address names, as with a slice an `if` picks, the load or store is an `OpSwitch` over every buffer and slot.
+- The push constants hold the invocation count, then each scalar parameter after the index, then each slice's length. A 64-bit integer or `f64` parameter takes 8 bytes and any other scalar 4. The first parameter is `GlobalInvocationId.x + GlobalInvocationId.y * ir.kernel_row`, computed in 64 bits, and an invocation at or past the count returns. A work group holds `ir.kernel_group` invocations, 64, along x. `ir.kernel_row` is 64 times 65535, the invocations of the 65535 groups every device accepts in one dimension, so a count above it takes a second dimension of groups and any `u32` count fits one dispatch. `launch` stores both numbers in the `__Launch`, and `std/gpu` dispatches by them.
+- The first word of the buffer at binding 0 is the flag. A failure stores its code there and returns: 1 for a bounds check, 2 for a division by zero, 3 for an address that names no buffer or slot.
+- A value used outside its block, and each phi, is a variable of the function. The value is stored where it is defined and loaded in each block that reads it.
+- Control flow is structured from the dominator tree. A block two or more forward edges enter becomes the merge of a one-case `OpSwitch`, and a loop header becomes an `OpLoopMerge`. A branch that SPIR-V forbids, such as one that leaves two constructs at once, stores a code in a `route` variable and leaves through the merges between, each of which branches on the code.
+- Division, remainder, shifts, conversions from a float, `ctz` and `mulhi` give the native build's result for every input: a shift count of 64 or more, the lowest integer divided by -1, a float outside the integer's range. `exp` is the runtime's `rt_exp` in `f64`, with its constants, for an `f32` argument too.
+- A float add, subtract, multiply or divide is `NoContraction`, so the device cannot fuse a multiply and an add that the CPU keeps apart. A conversion between `f32` and `f64` is too, because Mesa's Intel driver otherwise removes a narrowing followed by a widening.
+- A signed remainder is the dividend minus the `OpSDiv` quotient times the divisor. NVIDIA's driver gives `OpSRem` a wrong value for a negative dividend.
+- A vector operation works one lane at a time on the lane's 32-bit or 64-bit words.
+
+The push constant layout is `ir.kernel_layout`, which `compiler/spirv` and the lowering of `launch` both read: a member sits at the next multiple of its own size, 8 bytes for a 64-bit integer or `f64` and 4 for anything else.
+
+The type `launch` is a pointer to the prelude's `__Launch`, whose `types.Type.pointer_name` makes a diagnostic print it as `launch`. `launch` is lowered from an expansion the checker builds, `ast.Launch`: one binding for the count and one for each argument, and a call of the prelude's `__launch` with the count and a closure that calls the kernel with an index and the bound arguments. The lowering then gives the `__Launch` its module and writes its operands:
+
+- The module is an `embed` value named by `ir.kernel_module_path`. `native` generates the module of each kernel a `launch` names, keeps it in `ir.Program.modules` behind its length in 8 bytes and holds it with the embedded files. The label of the embedded data carries a hash of those bytes from `ir.Program.module_digests`, as an embedded file's label carries the file's, so under `low dev` a change to a kernel or to a function it calls reloads the functions that launch it. A kernel no `launch` names gets no module, so a kernel only called on the CPU builds whatever the back end refuses. A refusal of a launched kernel is the error `kernel-device` at the kernel. `compiler/wasm` holds an empty module, since `browser/wasm32` has no device.
+- `__launch_scalar` writes each scalar argument at its member's offset, and `__launch_slice` writes each slice's length and records its pointer, its size in bytes and whether the parameter is `mut`.
+
+It fails with `spirv.Error.Unsupported` on a jump table, irreducible control flow, a float remainder, a load or store of 8 or 16 bits, a vector with lanes under 32 bits, a vector shuffle, a `mut` slice's header used as a value, an `if` whose two arms enter one block that holds a phi, a call's result read outside the call's block, a struct or vector passed as a scalar parameter, push constants over 128 bytes, and a runtime routine other than `rt_exp`.
 
 ### Code generation
 
@@ -9448,7 +9753,7 @@ Mechanism:
   - Objects are `ptr`, strings are `ptr[u8]` and `fixed` is an `i32`.
   - Events become an `extern struct` listener of `extern fn` fields. Each field defaults to a generated function that ignores the event, so a listener names only the events it handles. `interface_add_listener(ifs, proxy, listener, data)` copies it into the record's C memory. Callbacks receive the listener's `data` pointer, which is a pinned Low object.
   - Enum entries are constants such as `wl_shm_format_argb8888: u32`. Names that clash with Low keywords or builtins gain a trailing `_`.
-- `compiler/vkgen/registry` holds the Vulkan registry, `vk.xml.gz` from Vulkan-Docs v1.4.363, and `vulkan.list`. The list selects extensions, commands, extra types such as `pNext` structures, and the library each target loads.
+- `compiler/vkgen/registry` holds the Vulkan registry, `vk.xml.gz` from Vulkan-Docs v1.4.363, and two selection lists: `vulkan.list` for `std/ui/gpu` and `compute.list` for `std/gpu`. A list selects extensions, commands, extra types such as `pNext` structures, and the library each target loads.
   - `low run compiler/vkgen -registry compiler/vkgen/registry/vk.xml.gz -select compiler/vkgen/registry/vulkan.list -o std/ui/gpu` writes `vulkan.low` and one `vulkan_<os>.low` per target. A `command` line that ends with a target name, such as `command vkCreateWaylandSurfaceKHR linux`, goes only to that target's file. `library windows vulkan-1` names the library its `extern` block links.
   - Commands and every type they reach are generated, skipping Vulkan SC variants. Enum values come from the core enums, every Vulkan feature level and the selected extensions.
   - A handle is a one-field `extern struct`. The field is `ptr` for dispatchable handles and `i64` for the others, so `VkBuffer {}` is the null handle and handles of different kinds do not mix.
@@ -9729,7 +10034,7 @@ Text fields, the cursor and the clipboard:
 Text areas:
 
 - `text_area(source)` is a multi-line editor over a `LineSource`, a struct of function values the application provides: `line_count() -> i64`, `line_text(i) -> str` (a line without its line break), `edit(TextEdit)`, and the optional `edit_all(TextEdit[])`, `line_runs(i) -> TextRun[]`, `line_fill(i) -> Color?`, `line_marks(i) -> TextMark[]`, `line_hidden(i) -> bool` and `hidden_before(i) -> i64`. `line_source(line_count, line_text, edit)` leaves the optional functions empty, with `line_hidden` returning `false` and `hidden_before` returning `0`. The application owns the document. The functions read the live document and not a snapshot, since keys, clicks and an input method's text reach the area between frames. A `TextEdit` replaces the text from `start` up to `end` with `text`. Each of `start` and `end` is a `TextPosition` of a line and a byte offset in it. The line breaks in `text` are `\n`. The area works out where its caret lands from the replacement and takes the removed text before it calls `edit`. `edit` applies exactly the change it is given. After each call the area reads back the lines the edit touches and the line count. When the document differs from what the edit describes, as when the application ignores or alters it, the area drops its undo and redo history and keeps its caret within the text the document holds. Before it reads a position, whether for a key, a click, a drag, an input method's text or `set_text_area_selection`, the area moves the caret and the anchor into the current document: the line to the last line, and the byte offset to the line's length and down to a grapheme boundary. Because of this, an edit the application made to the document between frames never leaves a position outside it. A count below one is read as one empty line.
-- The element is a leaf 300 by 200 logical pixels, `focusable`, with the text cursor and the key context `TextArea`. The box builders and `text_color`, `text_size`, `font_family`, `font_weight`, `font_style` and `line_height` change it. A `key_context` added to it extends `TextArea` and does not replace it. It keeps per key, and so by `id` where the tree moves it, the caret and the anchor as `TextPosition`s, the preferred column of vertical moves as a distance in layout pixels, the scroll position, the preedit and the undo and redo history. `text_area_selection`, `set_text_area_selection`, `text_area_selections`, `set_text_area_selections`, `text_area_top_line` and `scroll_text_area_to_line` read and set the selection or selections and the first line in view. `text_area_top_shift(cx, key)` returns the pixels of the first line scrolled out of view above the top. With `text_area_top_line`, it lets a gutter beside the area follow it between whole lines. `reset_text_area(cx, key)` clears the caret, the selections, the history, the preedit and the scroll position kept under a key, as for an area just added to the tree. It is for the application that replaces the document. `placeholder(e, s)` and `placeholder_color(e, c)` apply to a text area as to a field. The placeholder is drawn from the start of the content box while the document is one line with no text and no composition is showing. It is never part of the document. `selection_color(e, c)` sets the colour a field or a text area paints its selection in. Without it the colour is blue at an alpha of 0.4. `text_area_apply(cx, key, edits, after)` makes edits of the application's own, such as toggling a comment or indenting a selection, one undoable step. The edits name positions in the document as it is, may come in any order and must not overlap. They reach the source last position first as one `edit_all` call or one `edit` call each, with the history, the read-back check and the selection restored by undo from before the step as for several selections. The selection becomes `after`, and the step is its own group like a paste. An invalid step (outside the document, overlapping, all empty) or a `read_only` or absent area leaves everything as it was. The edits and `after` keep the document's line numbers, so a step may edit the lines of a fold. `text_area_point_of(cx, key, position)` returns the top left, in window coordinates, of the cell of a position as the last frame drew it. It returns `none` when the position lies outside the content box or on a hidden line. A line below a fold is at the row it is drawn in. `text_area_position_at(cx, key, point)` returns the position a click at a window point selects, or `none` when the area was not drawn. Neither changes the area, so a completion popup can anchor to any offset and the application can build double-click and alt-drag selections of its own. `reveal_text_area_selection(cx, key, selection)` makes the next frame scroll to the caret of `selection` on both axes in place of the primary selection's. It is for the application that adds a selection with `set_text_area_selections` and wants that one in view. It moves no selection and applies to one frame. A key, click or drag before that frame drops it. `text_area_selection` and `text_area_selections` are tracked reads like `field_selection`: they depend on the area's selections and input method composition.
+- The element is a leaf 300 by 200 logical pixels, `focusable`, with the text cursor and the key context `TextArea`. The box builders and `text_color`, `text_size`, `font_family`, `font_weight`, `font_style` and `line_height` change it. A `key_context` added to it extends `TextArea` and does not replace it. It keeps per key, and so by `id` where the tree moves it, the caret and the anchor as `TextPosition`s, the preferred column of vertical moves as a distance in layout pixels, the scroll position, the preedit and the undo and redo history. `text_area_selection`, `set_text_area_selection`, `text_area_selections`, `set_text_area_selections`, `text_area_top_line` and `scroll_text_area_to_line` read and set the selection or selections and the first line in view. `text_area_top_shift(cx, key)` returns the pixels of the first line scrolled out of view above the top. With `text_area_top_line`, it lets a gutter beside the area follow it between whole lines. `scroll_text_area_by(cx, key, dx, dy)` scrolls the area by pixels as the wheel over it does, as far as its content allows, so an element beside the area, such as that gutter, passes the wheel on from `on_scroll_wheel`. `reset_text_area(cx, key)` clears the caret, the selections, the history, the preedit and the scroll position kept under a key, as for an area just added to the tree. It is for the application that replaces the document. `placeholder(e, s)` and `placeholder_color(e, c)` apply to a text area as to a field. The placeholder is drawn from the start of the content box while the document is one line with no text and no composition is showing. It is never part of the document. `selection_color(e, c)` sets the colour a field or a text area paints its selection in. Without it the colour is blue at an alpha of 0.4. `text_area_apply(cx, key, edits, after)` makes edits of the application's own, such as toggling a comment or indenting a selection, one undoable step. The edits name positions in the document as it is, may come in any order and must not overlap. They reach the source last position first as one `edit_all` call or one `edit` call each, with the history, the read-back check and the selection restored by undo from before the step as for several selections. The selection becomes `after`, and the step is its own group like a paste. An invalid step (outside the document, overlapping, all empty) or a `read_only` or absent area leaves everything as it was. The edits and `after` keep the document's line numbers, so a step may edit the lines of a fold. `text_area_point_of(cx, key, position)` returns the top left, in window coordinates, of the cell of a position as the last frame drew it. It returns `none` when the position lies outside the content box or on a hidden line. A line below a fold is at the row it is drawn in. `text_area_position_at(cx, key, point)` returns the position a click at a window point selects, or `none` when the area was not drawn. Neither changes the area, so a completion popup can anchor to any offset and the application can build double-click and alt-drag selections of its own. `reveal_text_area_selection(cx, key, selection)` makes the next frame scroll to the caret of `selection` on both axes in place of the primary selection's. It is for the application that adds a selection with `set_text_area_selections` and wants that one in view. It moves no selection and applies to one frame. A key, click or drag before that frame drops it. `text_area_selection` and `text_area_selections` are tracked reads like `field_selection`: they depend on the area's selections and input method composition.
 - The editing keys are actions, as in gpui's `examples/input.rs`, which declares `actions!` for each key and binds them with `KeyBinding::new` (`input.rs:13-35`, `681-693`). `text_area_bindings()` returns the default bindings in the context `TextArea`. The application passes them to `bind_keys`, so a later binding of the same keystrokes wins and an empty action unbinds. The actions are `text_area.left`, `right`, `up`, `down`, `word_left`, `word_right`, `line_start`, `line_end`, `document_start`, `document_end`, `page_up`, `page_down` and the `select_` form of each, `backspace`, `delete`, `delete_word_left`, `delete_word_right`, `new_line`, `tab`, `select_all`, `copy`, `cut`, `paste`, `undo`, `redo`, `add_cursor_above`, `add_cursor_below`, `select_next_occurrence`, `select_all_occurrences` and `collapse_selections`. Dispatching one runs the `capture_action` handlers of the elements on the path first, from the outside in. Then it runs the area's own `on_action` handlers, then its built-in handler, which stops the action. So the focused area has the first claim, as the handlers of gpui's example are registered on the focused element. An application overrides an action on the area by handling it there. It keeps the default by calling `propagate`. An element around the area intercepts an editing action with `capture_action`, which stops the built-in handler when it calls `stop_propagation`. An `on_action` handler on an ancestor does not run for an action the area handles. `is_action_available` and `available_actions` list them for a focused area. Typed text is not an action: a key that makes text and is bound to nothing inserts that text at the caret, as the field does, with every code point below space except Tab dropped.
 - Left and Right move by extended grapheme cluster, and by word with Control, and cross from the end of a line to the start of the next. Up and Down keep the column the caret had when the vertical run began, as the distance in layout pixels from the left edge. They land on the grapheme boundary nearest it, so a short line in between does not lose the column. Up on the first line goes to its start and Down on the last to its end. Home and End go to the start and end of the line. Control with them goes to the start and end of the document. Page Up and Page Down move the caret and the view by the lines in view less one. Shift extends the selection from the anchor. An arrow without Shift collapses a selection to its near edge, as the field does. Backspace and Delete join lines at a line's start and end. Control makes them remove a word. A selection of several lines is removed by typing, Backspace, Delete, cut or paste.
 - Tab inserts a tab character through `text_area.tab`, as a code editor does. An application that wants Tab to move focus binds `tab` to the empty action; Shift+Tab is not bound, so it moves focus back. Enter inserts `\n` through `text_area.new_line`. Escape is bound to `text_area.collapse_selections`, which the area handles only while it holds several selections, so with one the key bubbles to the application as before.
@@ -9741,6 +10046,7 @@ Text areas:
 - A text area holds one or more selections, each an anchor and a caret, kept in document order and never overlapping. The first is the primary: the view scrolls to it, the input method's preedit and `text_area_selection` follow it, and `set_text_area_selection` replaces all of them with one. `text_area_selections(cx, key)` returns every selection in document order and `set_text_area_selections(cx, key, selections)` replaces them. An empty slice changes nothing, and the positions are fitted to the document as `set_text_area_selection` fits one. Selections that overlap merge. An empty selection touching another merges into it. Two non-empty selections that only touch stay apart. A merged selection keeps the direction of whichever reached further. Every caret is drawn and every selection painted. A frame finds the ones in view by binary search, so its cost follows the lines in view and the selections among them and not the document or the selection count. A single selection takes the same paint path with no allocation. Movement keys move every caret, each keeping its own preferred column, and carets that meet merge. Typed text, an input method's `Commit`, Enter, Tab, Backspace, Delete, the word deletions, cut and paste apply at every selection as one step: one undo group that restores the whole set of selections from before it on undo and from after it on redo. Copy joins the selections' texts with `\n`. Paste splits the text at `\n` and gives one line to each selection when there are as many lines as selections, and otherwise inserts the whole text at each. A step of several edits reaches the source as one `edit_all(edits)` call when the source provides it, and as one `edit` call per element otherwise. The edits are ordered last position first by `start` and then `end`, so applying them in order never moves a position a later one names. Every position is in the document as it was before the step. No two edits overlap, as edits that would overlap, such as a word deletion from two carets in one word, are merged into their union first. An insertion at the start of a deletion comes after the deletion. Undo and redo replay a group through `edit`, one change at a time. After the batch the area reads back the line count and each edit's text as for a single edit and drops its history on a difference. `text_area.add_cursor_above` and `text_area.add_cursor_below` (Control+Alt+Up and Down) add a caret one line above or below the caret of each selection, at its preferred column. `text_area.select_next_occurrence` (Control+D) selects the word at the caret when the primary selection is empty. Otherwise it adds the next match of the newest selection's text after it, wrapping round the document, comparing case-sensitively, skipping a match that overlaps a selection and doing nothing when every match is selected. `text_area.select_all_occurrences` (Control+Shift+D) selects every match. A press with Control adds a caret and a double or triple click with Control adds the word or line, and dragging after it extends the added selection. A drag with Alt makes a column selection. It has one selection per line between the pressed and the pointer's line, each between the two columns read from that line's own shaped text. So `tab_size` stops are honoured, and a line shorter than the column gets a caret at its end. With Control and Alt the column selections are added to the existing ones. A plain press collapses to one selection. A drag with the middle button makes the same column selection as a drag with Alt, from the press to the pointer, with Control keeping the existing selections as Control and Alt does. A middle press without movement leaves one caret at the press, takes focus as a left press does and pastes nothing. The drag keeps following the pointer outside the area, as the platform keeps the pointer captured for any held button on Windows. It ends at the release of the middle button. A middle press does not stop propagation, so `on_mouse_down` handlers for `Button.Middle` on the area and the elements around it still run.
 - An input method's `Preedit` is shown underlined at the caret, and `Commit` inserts at the caret. A preedit that starts while the selection is not empty first removes the selection through `source.edit` as a history group of its own, so no hidden text is drawn and the lines after a multi-line selection move up. A commit with a selection still present replaces it in one group. The preedit itself is not in the history until the commit. The platform delivers the preedit's range in bytes of the preedit, and the area uses it as the field does. gpui's `impl EntityInputHandler` (`input.rs:261`) counts UTF-16 units over the whole document, and its `text_for_range`, `bounds_for_range` and `character_index_for_point` (`input.rs:262`, `352`, `373`) have no counterpart here.
 - The view is a top line, as an `i64`, and the pixels of it scrolled off, below one line, so a document of a million lines keeps full precision where a pixel offset in `f32` would not. The wheel scrolls both axes and, like a scrolling box, hands the event on when it cannot move. After any caret move or edit the next frame scrolls the least that brings the caret into view on both axes, as `uniform_list`'s `scroll_to_item` does for a row (`uniform_list.rs:395-440`). A wheel turn or `scroll_text_area_to_line` afterwards is left alone. The horizontal range is the widest line among those in view, so it follows the lines the view shows and not the whole document. Lines do not wrap.
+- `blank_before(i)` leaves blank rows between lines: it returns how many blank rows are drawn above line `i` in all, and for `line_count()` those below the last line too. A blank row is one line high and holds no text, so an element laid over the area can draw there, as an editor does for the lines a change removed. Scrolling, the scroll bar, `text_area_visible_row` and `text_area_top_shift` count the rows, a press on one lands on the line below it, and the caret passes over them. `none`, the default, leaves no rows.
 - `line_hidden(i)` folds a line. The line is not read for drawing and takes no height. The caret and the vertical, page, horizontal and column-selection moves skip it. A click or drag lands on the line drawn at that row. `Ctrl+Home`, `Ctrl+End` and a click above or below the lines go to the first and last lines drawn. Positions, `TextEdit`s, selections, the undo history, `text_area_top_line` and `scroll_text_area_to_line` all keep the document's line numbers. The wheel, the page keys, the scroll bar and the reveal of the caret count only the lines drawn, so the scroll range is the number of lines drawn at the line height. `hidden_before(i)` is how many of the lines before line `i` are hidden, `hidden_before(line_count())` being the total. `hidden_before(i)` gives the scroll range, the thumb offset, `text_area_visible_row` and the line a bar drag lands on without a pass over the document. The area calls `line_hidden` only while it reports a hidden line, and then about lines near the view and the caret. So a source that hides nothing is never asked and costs what it did without the feature. A top line that becomes hidden moves to the nearest line drawn above it, or below when none is. A selection across a hidden range keeps covering it, so copying it copies the folded text. An edit inside a hidden range is the application's to refuse. `text_area_visible_row(cx, key, line)` returns how many lines drawn lie between the first line in view and `line`, or `none` for a hidden line or one out of view. So a gutter numbers each row by walking `line_hidden` from `text_area_top_line`. It places each row that many rows below the top, less `text_area_top_shift`.
 - A frame reads from the source only the lines that intersect the view, which is the visible range of `uniform_list` (`uniform_list.rs:450-457`) at a fixed line height, the text size times 1.618034 rounded to a device pixel until `line_height` sets it; nothing is read for the lines outside it, the caret's line included when it is out of view. A click, a key or a drag reads the lines it needs, a few at most apart from copying or deleting a selection.
 - A line is drawn from its runs, the plain gaps between them in the element's text style. Each run is shaped on its own, in the element's colour unless the run sets one and in its `weight` when the text system has a face for it. The pieces sit one after another, so the caret, the selection and a click all read the same positions. `line_fill` fills the full width of a line's row behind its selection and text, across the area's padding on each side. A line's gutter is not supported. A `TextRun` may carry a `background`, a colour drawn from its first byte to its last at the height of the line, behind its text. A `TextMark` is a stretch of one line, a `start` and `end` byte offset, a `color` and a `MarkStyle`. The application returns it from `line_marks` for a search match, a diagnostic or another participant's caret and selection. The area asks for the marks of the lines drawn only, so never for a hidden line, and not for the line that holds the input method's preedit. `Fill` draws the colour behind the text. `Underline` draws a straight `scene.Underline` one logical pixel thick at the foot of the line. `Squiggle` draws a wavy `scene.Underline` of the same thickness and three times as high at the foot of it. Both are over the text. `Bar` draws a one-pixel bar the height of the line at `end`. A stretch with no bytes draws that bar at its offset in every style. The underlines are in device pixels, snapped as a quad is, and the clip of the content box cuts them. Offsets are moved to the line's end and down to a grapheme boundary, an `end` before `start` is read as `start`, and marks are drawn in the order given. From the bottom up a line is its `line_fill`, run backgrounds, `Fill` marks, the selection, the text, the other marks and the caret.
@@ -9769,10 +10075,13 @@ Text areas:
   - `compiler/tests/wlgen` tests the generated signatures and checks, then builds a registry client from the vendored protocols and, when a Wayland compositor is running, runs it.
   - `compiler/tests/vkgen` tests declaration parsing, extension enum values and the selection format, and checks the shape of the generated bindings. It renders a rounded, bordered quad offscreen with the quad shaders through the bindings and dynamic rendering, comparing pixels. It skips without libvulkan or a Vulkan 1.3 device.
 - `compiler/tests/shaders` checks that the sources and the SPIR-V match the sums recorded in `shaders.sum` and validates the SPIR-V with `spirv-val` when installed.
+- `compiler/tests/spirv` generates the module of each kernel in `testdata/run/kernel.low`. One test validates each module with `spirv-val --target-env vulkan1.2`; `compiler/oracletool` pins SPIRV-Tools v2026.4, and the test skips without it. The other runs `parity.py` under `python3`, skipping without it: `interp.py` interprets each module as the fixture's `main` calls its kernel, and the values must equal the lines of `testdata/run/kernel.out`. It also checks the flag after a failed bounds check and a division by zero, and that an invocation at or past the count stores nothing.
+- `testdata/run/launch.low` launches kernels from a function, a generic function and a closure and runs them with `gpu.run_on_cpu`, prints the push constants each `launch` packs, and returns a `launch` from a function and holds one in a struct field. `testdata/run/launch_shadowed` declares its own type named `launch` and still calls the builtin. `testdata/fail/launch_type` holds the name a mismatch prints for the type. `testdata/run/launch_imported` launches a kernel of another module. The `launch_*` programs in `testdata/fail` hold each rejected `launch`, and `launch_device` a kernel the SPIR-V back end refuses. `testdata/run/launch_imported` and `testdata/run/fork_imported` also hold a `launch` and a `fork` written in an imported module, whose expansions call prelude functions from outside the root module.
+- `std/gpu/device_test_amd64.low` runs kernels on every Vulkan device the host has and compares each with `run_on_cpu`: float arithmetic, struct slices with `bool`, `f64` and `i64` fields, loops, vectors, conversions, a count above `ir.kernel_row`, a job run after a collection, an empty slice and a count of zero. Division and `sqrt` are compared within a tolerance. Infinities, NaN and negative zero must come out as on the CPU. An index outside a slice and a division by zero must give `Faulted`. Two kernels alternate on one device over slices that grow and shrink, and a module whose bytes change at one address must be built again. A `Buffer`'s slice as input, as output, as both and as one slice read and written must match the CPU with no operand copied, a part of one must be bound only at an offset the device allows, and a buffer dropped before or after its device must leave nothing behind. These tests skip on a host with no such device. One test checks the order `open` prefers devices in.
 
 ## Tests
 
-The tests are Low programs. `compiler/lowtest` is the fixture harness. Build it with `low build compiler/lowtest -o lowtest`. Then run `lowtest <low binary> [run|examples|fail|lint|test|windows|browser]... [-filter text]` from the repository root. It checks any `low` binary against the sidecar files using only its command line. Each `compiler/tests/<name>` is a `std/testing` program for `compiler/<name>`, run with `low run compiler/tests/<name>`. `low` tests `compiler/low`, `editors` tests the editor grammars and `ui` tests the `std/ui` modules. A test that needs a tool outside `low` skips when the tool is missing. The `run` and `examples` suites skip on a Windows host. The `windows` suite skips on a Linux host. So the workflow runs the `windows` and `test` suites, `low test std/...` and the Win32 tests on a Windows runner. That runner uses a `low.exe` and `lowtest.exe` built for Windows. The `windows` suite prints the processor and the enabled XState feature mask of its host. It runs a program whose expected stderr comes back empty once more, and the report holds the exit status of both runs. So a lost panic message on a runner can be told from a host that always loses it. The `compiler/tests/asm` and `compiler/tests/link` oracle tests need the pinned binutils and LLVM below. The workflow does not install them, so these tests run by hand.
+The tests are Low programs. `compiler/lowtest` is the fixture harness. Build it with `low build -c release compiler/lowtest -o lowtest`. Then run `lowtest <low binary> [run|examples|fail|lint|test|windows|browser]... [-filter text]` from the repository root. It checks any `low` binary against the sidecar files using only its command line. Each `compiler/tests/<name>` is a `std/testing` program for `compiler/<name>`, run with `low run compiler/tests/<name>`. `low` tests `compiler/low`, `editors` tests the editor grammars and `ui` tests the `std/ui` modules. A test that needs a tool outside `low` skips when the tool is missing. The `run` and `examples` suites skip on a Windows host. The `windows` suite skips on a Linux host. So the workflow runs the `windows` and `test` suites, `low test std/...` and the Win32 tests on a Windows runner. That runner uses a `low.exe` and `lowtest.exe` built for Windows. The `windows` suite prints the processor and the enabled XState feature mask of its host. It runs a program whose expected stderr comes back empty once more, and the report holds the exit status of both runs. So a lost panic message on a runner can be told from a host that always loses it. The `compiler/tests/asm` and `compiler/tests/link` oracle tests need the pinned binutils and LLVM below. The workflow does not install them, so these tests run by hand.
 
 ### Fixtures
 
@@ -9784,7 +10093,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - `.maxrss` is a limit on peak memory in KB.
   - `.maxtime` is a limit on the wall-clock time of one run, as a duration such as `1s`. Only programs whose point is speed have one. A program with a `.maxtime` or `.maxrss` runs on its own, not alongside the others.
   - `.needed` lists the shared libraries the binary must link, one per line in sorted order. Without it the binary must be static with no interpreter. A program with one has no Windows build.
-  - `.tags` declares what the runner cannot learn from the program. `simd` marks a program that compiles to vector code and runs a second time with `LOW_SIMD=sse2`, and a third time with `LOW_SIMD=avx512` on a host whose `/proc/cpuinfo` lists `avx512f`, `avx512vl`, `avx512bw` and `avx512dq` (the `run` suite prints whether it does). `linux-only` marks a program that uses operating system services the Windows standard library lacks, such as signals, pseudo-terminals, inotify, Unix sockets, file modes or `/proc`. It marks a program that relies on a Linux kernel guarantee, such as appends from concurrent threads landing whole. Such a program has no Windows build. `debug` builds the program with `-c debug`. The runner builds each program with `--map` and fails when `simd` and the build it runs disagree: a program has vector code when the map lists a function's `.avx512`, `.avx2` and `.sse2` versions beside its stub.
+  - `.tags` declares what the runner cannot learn from the program. `simd` marks a program that compiles to vector code and runs a second time with `LOW_SIMD=sse2`, and a third time with `LOW_SIMD=avx512` on a host whose `/proc/cpuinfo` lists `avx512f`, `avx512vl`, `avx512bw` and `avx512dq` (the `run` suite prints whether it does). `linux-only` marks a program that uses operating system services the Windows standard library lacks, such as signals, pseudo-terminals, inotify, Unix sockets, file modes or `/proc`. It marks a program that relies on a Linux kernel guarantee, such as appends from concurrent threads landing whole. Such a program has no Windows build. `debug` builds the program with `-c debug`. `race` builds it with `-c race`, and the `browser` suite leaves it out. Every other program builds with `-c release`. `race_write` needs a host with two CPUs, since it passes only when the race is reported. The runner builds each program with `--map` and fails when `simd` and the build it runs disagree: a program has vector code when the map lists a function's `.avx512`, `.avx2` and `.sse2` versions beside its stub.
 - `testdata/windows` holds programs that only run on Windows, with `.out`, `.err` and `.maxtime`.
 - `std/<module>/examples` holds the module's examples, with `.out`. An example with no Windows build has a `.tags` of `linux-only`. The runner does not check `simd` for them.
 - `testdata/fail` holds programs that must fail to compile with the errors in `.err`, one per line, each ending with its diagnostic code in brackets. `two_independent_errors` reports two errors from one file, and `root_error_no_cascade` one error for a root mistake its later statements use, with no unused error for the local and the import that only the failed statement reads. File paths in the message are shown relative to the fixture. `.target` names the target to build for, such as `browser/wasm32`. `fixture.read_target` reads it. Without it the program builds for `linux/amd64`.
@@ -9794,7 +10103,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - `.args` lists extra arguments for `low test`, one per line, after the path and `--notime`.
   - `.out` and `.err` are the expected stdout and stderr, empty when absent, with the absolute path of the directory removed. Module names are paths from the repository root. The repository root is the working directory of `lowtest`.
   - `.status` is the expected exit status, `0` when absent.
-- `bench/<name>/main.low` are the benchmark programs. The compile benchmark and the determinism test use them.
+- `bench/<name>/main.low` are the benchmark programs. The compile benchmark and the determinism test use them. `bench/blur` blurs a 3840 by 2160 image of `u32` pixels with two kernels, on the CPU and on every device, prints the time of the first round and the fastest later one for copied slices and for held buffers, and exits with status 1 when a device's pixels differ from the CPU's.
 
 ### Checks
 
@@ -9803,6 +10112,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
 - The `fail` and `lint` suites check every `testdata/fail` and `testdata/lint` program against its sidecar.
 - The `test` suite runs `low test --notime --nocache` on every `testdata/test` directory. It compares stdout, stderr and the exit status with the directory's sidecars. It runs on both hosts. A test build cannot be expressed in a `testdata/fail` program, so the rejected test shapes are fixtures here. The fixtures also cover these cases: a crashing test, a test that times out, skipped tests, `--run` on a subtest, `--skip`, `--failfast`, `--count`, `--shuffle`, `--json` on a passing module and on one that fails to build, `--list`, selection by `file:line`, a test file for each operating system that defines the same test, a `...` walk that leaves out `testdata`, `examples`, dot and underscore directories while another module fails to build, a module with no test files and a test that reads a file beside its module. `testdata/run/test_files_left_out` holds a test file that does not compile, which shows that `low build` and `low run` leave test files out.
 - `low test std/...` runs the unit tests in the `_test.low` files of the standard library modules, built against the standard library embedded in `low`. Each file tests one module through its private code, so it uses the module's names without an import. Each file covers one area of its module:
+  - `std/http`: the time limits of `serve` with limits of a few hundred milliseconds: a silent client and a request head sent in pieces are closed at the head limit, a body that stops is closed at the stall limit and one that keeps arriving is served, a handler outlasts every limit, and an idle HTTP/1 connection and an HTTP/2 connection without requests are closed at the idle limit.
   - `std/testing`: `selected` for each `/` level of a filter, `settings_from` for every flag and each flag error, the failure message of each assertion that returns, and `sub`, `table` and `table_of` against a `T` the test builds.
   - `std/path`: `clean`, `join`, `base`, `dir`, `ext`, `stem`, `is_absolute` and `matches` over empty paths, `.`, `..`, repeated and trailing separators and the root.
   - `std/filepath`: every function against `std/path` on paths without a volume, with `/` turned into the target's separator, and on Windows `volume`, `is_absolute`, `clean`, `join`, `base` and `dir` over drives, drive-relative paths, shares and device paths.
@@ -9818,7 +10128,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - `std/crypto/fhe/bfv`: batching against SHA-256 digests of the plaintexts SEAL 4.1's `BatchEncoder` makes for three parameter sets. Slot-wise `add`, `sub`, `negate`, `add_plain`, `multiply_plain`, `multiply`, `multiply_relinearize`, row rotations both ways and the row swap on random values. At the default parameters, the fresh budget is at least the bound `log2(Q) - log2(t * (N + 4) / 2) - 1`, each product costs at most `log2(t) + log2(N) + 2` bits, each budget is within 2 bits of SEAL's and exactly five squarings decrypt. Switching down to every level keeps the plaintext. A wrong secret key, a tampered ciphertext and a product relinearized with another key's relinearization key leave no budget. A missing Galois key fails. Ciphertexts at different levels refuse to add. Parameters above the standard's bound, of an unlisted degree, with a special prime smaller than a ciphertext prime or a plaintext modulus too large are rejected, and encoding is refused without batching.
   - `std/crypto/fhe/ckks`: the encoder against the plaintext SEAL 4.1's `CKKSEncoder` makes at degree 16 and against the SHA-256 digest of its plaintext at degree 8192, and the primes against SEAL's. At the default parameters, the precision of a fresh ciphertext, a rescaled square and a fourth power is each above a bound of 12 times the error derived from the parameters and within 1 bit of SEAL's. At the default parameters, the precision of rotations both ways and conjugation is above the bound with the key-switching error and 3 bits above SEAL's. SEAL's figures are means over repeated runs. `add`, `sub`, `negate`, `add_plain`, rotation and a rescaled `multiply_plain` at every level after `drop_to`. Three-part products that decrypt, add and relinearize. A wrong secret key and another key's relinearization key leave less than 1 bit. Each error variant from the operation or parameters that cause it.
   - `std/crypto/fhe/tfhe`: the default parameters against the reference library's set and each `Error` variant from the parameters that cause it. Torus products against the schoolbook product at degrees 2 to 1024 with extreme coefficients. Gadget digits are balanced and sum to the input rounded to the nearest multiple of the last digit. The measured deviation of the noise sampler at `2^-15` and `2^-25`. The noise of fresh ciphertexts, of the external product by a key bit of 0 and of 1, of the key switch and of a blind rotation is each within 10 to 25 percent of the variance the formulas predict. Decryption under a wrong secret key is right for about half the bits. Every gate on every input, on fresh ciphertexts and on ciphertexts of an earlier gate, with the phase before bootstrapping and the output phase at least 1/16 of a turn from the decision boundary, and `mux` for both selectors. Gates under another key's cloud key give both right and wrong bits. A 4-bit adder built from the gates sums 15 and 1 and 11 and 7.
-- The `browser` suite builds every `testdata/run` program and std example for `browser/wasm32`. It runs each one with `low run --target browser/wasm32` and compares stdout, stderr and the exit status with the same sidecars. It ignores compiler warnings on stderr. It does not apply `.maxtime`, `.needed` and `.tags`. `.maxrss` becomes `LOW_WASM_MAX_PAGES`, the limit divided by 64 KB. This does not hold for the programs `fixture.browser_page_environment` names (`heap_lazy_zero`, `region_reuse`, `rt_heap_release` and `ssa_fill_memory`). Their native peak stays below the size of their data because pages never touched are never committed, while the browser runtime zeroes every page it hands out. The suite skips entirely when `node` is not on `PATH`. With `LOW_GC=stress` in its environment, the suite runs the programs under the stress option of `### WebAssembly`: it builds each module with `LOW_GC` removed, because the compiler's own collector would also stress, and runs it with `node` and the `host.mjs` embedded in the harness. Its summary line counts three groups apart from the passes and failures:
+- The `browser` suite builds every `testdata/run` program and std example for `browser/wasm32`. It builds and runs each one with `-c release`, through `low run --target browser/wasm32`, and compares stdout, stderr and the exit status with the same sidecars. It ignores compiler warnings on stderr. It does not apply `.maxtime`, `.needed` and `.tags`. `.maxrss` becomes `LOW_WASM_MAX_PAGES`, the limit divided by 64 KB. This does not hold for the programs `fixture.browser_page_environment` names (`heap_lazy_zero`, `region_reuse`, `rt_heap_release` and `ssa_fill_memory`). Their native peak stays below the size of their data because pages never touched are never committed, while the browser runtime zeroes every page it hands out. The suite skips entirely when `node` is not on `PATH`. With `LOW_GC=stress` in its environment, the suite runs the programs under the stress option of `### WebAssembly`: it builds each module with `LOW_GC` removed, because the compiler's own collector would also stress, and runs it with `node` and the `host.mjs` embedded in the harness. Its summary line counts three groups apart from the passes and failures:
   - Skipped: programs the loader rejects with a `browser/wasm32 has no` message because they reach `std/sys` or a C library, and `region_freed`, whose use after a region faults only where a region unmaps its memory.
   - Unsupported by the back end: programs whose build fails with a `browser/wasm32:` message, such as `wait_readable` and `wait_writable`.
   - Any other build failure is a failure.
@@ -9841,7 +10151,9 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - stored function values, closures, callbacks and spawned threads running patched code;
   - a program with more functions than the smallest `fn_table`;
   - instances of an edited generic function patched;
+  - a kernel edit reloading the functions that launch it;
   - restarts on layout, signature and capture changes.
+- `compiler/stdfuzz` feeds mutated bytes to the parsers of the standard library through `std/fuzz`. It is built with `-c fuzz`. It has one target per parser: `json`, `yaml`, `toml`, `xml`, `msgpack`, `cbor`, `regex`, `url`, `http1`, `deflate`, `zstd`, `brotli`, `bzip2`, `lz4`, `snappy`, `xz`, `x509`, `x509_crl`, `x509_ocsp`, `x509_request`, `x509_key`, `der`, `protobuf`, `proto`, `qpack`, `huffman`, `sse`, `stun`, `sdp`, `mail`, `quic_frames`, `quic_header`, `quic_parameters`, `ssh_blob`, `ssh_certificate`, `ssh_line`, `ssh_known_hosts` and `ssh_authorized`. The `huffman`, `sse`, `quic_frames` and `quic_parameters` targets also panic when their output disagrees with itself: text that does not survive encoding and decoding, a stream that gives other events when fed in two pieces, and frames or parameters that do not parse after being written. Each target runs in a child process, so a panic ends the child and leaves its input in `running`. The parent keeps that input under `crashes/`, starts the next child and exits with status 1 when any target had a finding. A child that outlives its time by 30 seconds is killed and its input kept the same way. `-seeds` fails when a target rejects one of its own seeds. The `stdfuzz` workflow runs it each night.
 - `compiler/lowfuzz` generates well-typed, terminating programs from a choice stream (`compiler/fuzz/gen`). It predicts their output with a reference interpreter (`compiler/fuzz/model`). It builds each program for the host with the release profile and with the dev profile. The profiles give the same optimisation and hot-reload code generation as `low build` and `low dev`. It runs both builds and reports any of these (`compiler/fuzz/oracle`):
   - compiler panic;
   - rejected program;
