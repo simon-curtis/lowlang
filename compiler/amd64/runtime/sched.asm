@@ -995,6 +995,9 @@ rt_spawn:
 	cmp qword ptr [rax+G_REGION], 0
 	jne rt_spawn_region
 rt_spawn_start:
+.if RT_RACE
+	mov byte ptr [rip+rt_race_armed], 1
+.endif
 	push rbx
 	push r12
 	push r13
