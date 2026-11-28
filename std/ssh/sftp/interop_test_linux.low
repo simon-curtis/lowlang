@@ -8,8 +8,6 @@ import std/ssh
 import std/ssh/key
 import std/testing
 import std/text
-import std/time
-import std/time/duration
 
 const interop_vectors = "testdata/ssh"
 
@@ -350,13 +348,6 @@ fn free_port() -> i64 {
     l.handle.addr.port
 }
 
-fn port_open(port: i64) -> bool {
-    using tcp = net.dial("127.0.0.1", port) catch {
-        e => return false
-    }
-    true
-}
-
 fn write_sshd_config(dir: str, port: i64) -> str {
     let path = "{dir}/sshd_config"
     var text = "Port {port}\nListenAddress 127.0.0.1\n"
@@ -366,35 +357,57 @@ fn write_sshd_config(dir: str, port: i64) -> str {
     text = "{text}PidFile {dir}/sshd.pid\n"
     text = "{text}AuthorizedKeysFile {dir}/id.pub\n"
     text = "{text}PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n"
-    text = "{text}AllowTcpForwarding yes\nLogLevel ERROR\nSubsystem sftp /usr/lib/ssh/sftp-server\n"
+    text = "{text}AllowTcpForwarding yes\nLogLevel INFO\nSubsystem sftp /usr/lib/ssh/sftp-server\n"
     text = "{text}KexAlgorithms +diffie-hellman-group14-sha256,diffie-hellman-group16-sha512\n"
     file.write_text(path, text) or panic("sshd_config")
     path
 }
 
-fn start_sshd(dir: str, port: i64) -> process.Command {
+struct Sshd {
+    handle: *process.ChildHandle
+    port: i64
+}
+
+fn logged_until(stream: io.Stream, line: str) -> str {
+    let buf = io.buffer(4096)
+    var log = ""
+    for !text.contains(log, line) {
+        let n = stream.read(buf) or 0
+        if n == 0 {
+            break
+        }
+        log = "{log}{str(buf[..n])}"
+    }
+    log
+}
+
+fn start_sshd(dir: str) -> Sshd {
     generate_key(dir, "host_ed25519", "ed25519")
     generate_key(dir, "host_ecdsa", "ecdsa")
     generate_key(dir, "host_rsa", "rsa")
     generate_key(dir, "id", "ed25519")
-    let config = write_sshd_config(dir, port)
-    process.Command {
-        program: process.find("sshd") ?? "sshd"
-        args: ["-D", "-e", "-f", config]
-        stdin: process.Stdio.Null
-        stdout: process.Stdio.Null
-        stderr: process.Stdio.Null
-    }
-}
-
-fn wait_for_port(port: i64) -> bool {
-    for attempt in 0..100 {
-        if port_open(port) {
-            return true
+    var log = ""
+    for _ in 0..3 {
+        let port = free_port()
+        let command = process.Command {
+            program: process.find("sshd") ?? "sshd"
+            args: ["-D", "-e", "-f", write_sshd_config(dir, port)]
+            stdin: process.Stdio.Null
+            stdout: process.Stdio.Null
+            stderr: process.Stdio.Piped
         }
-        time.sleep_for(duration.milliseconds(50))
+        let handle = process.start_handle(command) or panic("start sshd")
+        let stderr = handle.stderr ?? panic("no stderr")
+        log = logged_until(stderr, "Server listening on")
+        if text.contains(log, "Server listening on") {
+            return Sshd { handle, port }
+        }
+        let _ = process.wait_on(handle) or process.Exit.Exited(1)
+        if !text.contains(log, "Address already in use") {
+            break
+        }
     }
-    false
+    panic("sshd did not listen: {log}")
 }
 
 fn low_client_config(dir: str, algorithms: ssh.Algorithms) -> ssh.ClientConfig {
@@ -425,10 +438,9 @@ fn test_low_client_against_openssh_sshd(t: *testing.T) {
         testing.skip(t, "{absent} is not installed")
     }
     let dir = file.temp_dir("interop-sshd") or panic("temp dir")
-    let port = free_port()
-    let command = start_sshd(dir, port)
-    using daemon = process.start(command) or panic("start sshd")
-    testing.require(t, testing.is_true(t, wait_for_port(port)))
+    let sshd = start_sshd(dir)
+    using daemon = process.adopt(sshd.handle)
+    let port = sshd.port
     let kexes = ["mlkem768x25519-sha256", "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512"]
     for name in kexes {
         testing.sub(t, name, fn(t) {
@@ -476,10 +488,9 @@ fn test_low_client_checks_the_openssh_host_key(t: *testing.T) {
         testing.skip(t, "{absent} is not installed")
     }
     let dir = file.temp_dir("interop-hostkey") or panic("temp dir")
-    let port = free_port()
-    let command = start_sshd(dir, port)
-    using daemon = process.start(command) or panic("start sshd")
-    testing.require(t, testing.is_true(t, wait_for_port(port)))
+    let sshd = start_sshd(dir)
+    using daemon = process.adopt(sshd.handle)
+    let port = sshd.port
     let expected = host_key_of(dir, "host_ed25519")
     var config = low_client_config(dir, ssh.Algorithms { host_keys: ["ssh-ed25519"] })
     config.verify_host_key = fn(k) { key.equal(k, expected) }
@@ -496,10 +507,9 @@ fn test_low_client_transfers_files_through_openssh_sftp(t: *testing.T) {
         testing.skip(t, "sshd, ssh-keygen, sha256sum or sftp-server is not installed")
     }
     let dir = file.temp_dir("interop-transfer") or panic("temp dir")
-    let port = free_port()
-    let command = start_sshd(dir, port)
-    using daemon = process.start(command) or panic("start sshd")
-    testing.require(t, testing.is_true(t, wait_for_port(port)))
+    let sshd = start_sshd(dir)
+    using daemon = process.adopt(sshd.handle)
+    let port = sshd.port
     using conn = ssh.dial("127.0.0.1", port, low_client_config(dir, ssh.Algorithms {})) or panic("dial")
     using client = open(conn) or panic("open sftp")
     let c = client.handle
@@ -530,10 +540,9 @@ fn test_low_client_forwards_through_openssh_sshd(t: *testing.T) {
         testing.skip(t, "{absent} is not installed")
     }
     let dir = file.temp_dir("interop-local-forward") or panic("temp dir")
-    let port = free_port()
-    let command = start_sshd(dir, port)
-    using daemon = process.start(command) or panic("start sshd")
-    testing.require(t, testing.is_true(t, wait_for_port(port)))
+    let sshd = start_sshd(dir)
+    using daemon = process.adopt(sshd.handle)
+    let port = sshd.port
     using echo = net.listen("127.0.0.1", 0) or panic("echo listen")
     spawn echo_connections(echo.handle)
     using conn = ssh.dial("127.0.0.1", port, low_client_config(dir, ssh.Algorithms {})) or panic("dial")
@@ -553,10 +562,9 @@ fn test_low_client_reaches_a_low_server_through_openssh(t: *testing.T) {
         testing.skip(t, "{absent} is not installed")
     }
     let dir = file.temp_dir("interop-jump") or panic("temp dir")
-    let port = free_port()
-    let command = start_sshd(dir, port)
-    using daemon = process.start(command) or panic("start sshd")
-    testing.require(t, testing.is_true(t, wait_for_port(port)))
+    let sshd = start_sshd(dir)
+    using daemon = process.adopt(sshd.handle)
+    let port = sshd.port
     let authorized = load_authorized(dir)
     using target = net.listen("127.0.0.1", 0) or panic("target listen")
     spawn ssh.serve_on(target.handle, low_server_config(authorized, dir))
