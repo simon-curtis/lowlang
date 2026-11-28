@@ -3758,7 +3758,7 @@ HTTP/2 covers:
 
 A reader green thread feeds frames to the connection, each request's handler runs on its own green thread, and the connection selects over frames and finished responses, so every write happens on one green thread.
 
-The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request.
+The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request. The `h2spec` workflow runs the h2spec release named in `.github/h2spec/h2spec.txt` against `.github/h2spec/server.low` every night, and `.github/h2spec/run.sh` fails on any result other than 145 of 146 tests passing with that one failure.
 
 #### Response trailers
 
