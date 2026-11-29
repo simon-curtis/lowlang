@@ -1,0 +1,196 @@
+import jsonrpc
+import std/cancel
+import std/io
+import std/json
+import std/slices
+
+enum Inbound {
+    Line([]u8)
+    Closed
+    Failed(io.Error)
+}
+
+struct Call {
+    id: str
+    tool: Tool
+    arguments: json.Value
+}
+
+struct Running {
+    id: str
+    stop: *cancel.Token
+}
+
+struct Finished {
+    result: str
+}
+
+struct Server {
+    host: Host
+    out: io.Stream
+    finished: chan[Finished]
+    waiting: []Call = []
+    running: *Running? = none
+    open: bool = true
+}
+
+/// Serves the Model Context Protocol, one JSON-RPC message per line, until `input` ends and every call it sent has been answered. Tool calls run one at a time, in the order they arrive.
+pub fn serve(host: Host, input: io.Stream, out: io.Stream) ! io.Error {
+    let s = new(Server { host, out, finished: chan[Finished]() })
+    let inbox = chan[Inbound]()
+    spawn receive(new(Lines { input }), inbox)
+    for s.open || s.running != none {
+        select {
+            got = <-inbox => s.on_inbound(got ?? Inbound.Closed)?
+            done = <-s.finished => {
+                let finished = done ?? return
+                s.finish(finished)?
+            }
+        }
+    }
+}
+
+fn receive(lines: *Lines, inbox: chan[Inbound]) {
+    for {
+        let read = lines.next_line() catch {
+            e => {
+                inbox <- Inbound.Failed(e)
+                return
+            }
+        }
+        let line = read ?? break
+        inbox <- Inbound.Line(line)
+    }
+    inbox <- Inbound.Closed
+}
+
+fn on_inbound(s: *Server, inbound: Inbound) ! io.Error {
+    match inbound {
+        Line(line) => s.on_line(line)?
+        Closed => {
+            s.open = false
+        }
+        Failed(e) => fail e
+    }
+}
+
+fn blank(line: []u8) -> bool {
+    line.all(fn(c) c == ' ' || c == '\t')
+}
+
+fn on_line(s: *Server, line: []u8) ! io.Error {
+    if blank(line) {
+        return
+    }
+    let request = jsonrpc.parse(line) catch {
+        Syntax(detail) => {
+            s.refuse(none, jsonrpc.parse_error, "parse error: {detail}")?
+            return
+        }
+        NotObject(kind) => {
+            s.refuse(none, jsonrpc.invalid_request, "a message must be an object, not {kind}")?
+            return
+        }
+        MethodKind(kind) => {
+            s.refuse(jsonrpc.find_id(line), jsonrpc.invalid_request, "method must be a string, not {kind}")?
+            return
+        }
+    }
+    let id = request.id ?? {
+        s.on_notification(request)
+        return
+    }
+    match request.method {
+        "" => s.refuse(id, jsonrpc.invalid_request, "a request needs a method")?
+        "initialize" => s.reply(id, initialize_result(request.params, s.host.version))?
+        "ping" => s.reply(id, "{{}}")?
+        "tools/list" => s.reply(id, tools_result(tools()))?
+        "tools/call" => s.on_call(id, request.params)?
+        _ => s.refuse(id, jsonrpc.method_not_found, "method {request.method} not supported")?
+    }
+}
+
+fn id_of(v: json.Value) -> str {
+    match v {
+        Str(held) => jsonrpc.quote_json(held)
+        _ => json.stringify(v, 0)
+    }
+}
+
+fn on_notification(s: *Server, request: jsonrpc.Request) {
+    if request.method != "notifications/cancelled" {
+        return
+    }
+    let id = id_of(json.field(request.params, "requestId"))
+    match s.running {
+        some(running) => {
+            if running.id == id {
+                cancel.cancel(running.stop)
+                return
+            }
+        }
+        none => {}
+    }
+    s.waiting = s.waiting.filter(fn(call) call.id != id)
+}
+
+fn on_call(s: *Server, id: str, params: json.Value) ! io.Error {
+    let name = json.field_text(params, "name") ?? {
+        s.refuse(id, jsonrpc.invalid_params, "tools/call needs the name of a tool")?
+        return
+    }
+    let tool = find_tool(name) ?? {
+        s.refuse(id, jsonrpc.invalid_params, "unknown tool {name}")?
+        return
+    }
+    s.waiting.push(Call { id, tool, arguments: json.field(params, "arguments") })
+    s.start_next()
+}
+
+fn start_next(s: *Server) {
+    if s.running != none || s.waiting.len == 0 {
+        return
+    }
+    let call = s.waiting[0]
+    s.waiting = s.waiting[1..]
+    let stop = cancel.token()
+    s.running = new(Running { id: call.id, stop })
+    spawn run_call(s.finished, s.host, call, stop)
+}
+
+fn run_call(finished: chan[Finished], host: Host, call: Call, stop: *cancel.Token) {
+    finished <- Finished { result: outcome(host, call, stop) }
+}
+
+fn outcome(host: Host, call: Call, stop: *cancel.Token) -> str {
+    let before = Counted { checked: host.checks.checked, reused: host.checks.reused }
+    call.tool.input.validate(call.arguments) catch {
+        Failed(message) => return error_result(message)
+    }
+    let run = call.tool.run
+    let structured = run(host, call.arguments, stop) catch {
+        Failed(message) => return error_result(message)
+    }
+    structured_result(structured, Counted { checked: host.checks.checked - before.checked, reused: host.checks.reused - before.reused })
+}
+
+fn finish(s: *Server, finished: Finished) ! io.Error {
+    let running = s.running ?? return
+    s.running = none
+    if !cancel.cancelled(running.stop) {
+        s.reply(running.id, finished.result)?
+    }
+    s.start_next()
+}
+
+fn reply(s: *Server, id: str, result: str) ! io.Error {
+    s.write(jsonrpc.response_body(id, result))?
+}
+
+fn refuse(s: *Server, id: str?, code: i64, message: str) ! io.Error {
+    s.write(jsonrpc.error_body(id, code, message))?
+}
+
+fn write(s: *Server, body: str) ! io.Error {
+    io.write_str(s.out, "{body}\n")?
+}
