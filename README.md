@@ -92,6 +92,7 @@ Each `bench/<name>/` holds one program as `main.low` and, for most, `main.ts`. T
 | jsonpar | JSON parsing and tree walking |
 | blur | two kernels over a 4K image, on the CPU through `std/parallel` and on every Vulkan device |
 | channels | unbuffered ping-pong and a buffered worker pool |
+| fork | `fork` against the sequential program, and the cost of a fork of two trivial branches |
 
 `low abbench` compares two programs running the same command, such as two compilers building one project:
 
