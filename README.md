@@ -146,7 +146,7 @@ The source at release N builds with release N-1, so the compiler uses a language
 |---|---|
 | `fixture` | a `feat` or `fix` commit changes `compiler/lexer`, `compiler/parser` or `compiler/check`, and nothing under `testdata/` or `compiler/tests/`, or a `_test.low` file, changes |
 | `docs` | a `feat` commit changes `compiler/lexer`, `compiler/parser` or `compiler/check/builtins.low`, and `docs/design.md` does not change |
-| `std-module` | a new `std/` module has no `examples/` program or no row in the `docs/design.md` module table |
+| `std-module` | a new `std/` module has no `examples/` program, no row in the `docs/design.md` module table or no category in `site/content/categories.txt` |
 | `example-readme` | a new program under `docs/examples/` is not linked from the `README.md` in its folder |
 
 A commit's type is the word before `(` or `:` in its subject. A `Waive: <rule>` trailer in any commit message of the range skips that rule. The `changes` workflow runs it on every pull request to `main`, from the pull request's base to its head. The `pre-push` hook in `.githooks/` runs it for each pushed branch from `<remote>/main`, or from the remote `main` when `main` itself is pushed, and blocks the push when it fails; `bootstrap.sh` sets `core.hooksPath` to `.githooks` unless the repository already sets one.
@@ -206,7 +206,7 @@ A snippet that has a `main` (declared, or made from its loose statements), embed
 
 ### Checked snippets
 
-`low names` checks each Low snippet as a program: every `low` fence in the docs and in a std doc comment, and every `data-lang="low"` block in `site/content/`. Declarations and loose statements stay at the top level, where the statements form `main` as `### Top-level statements` describes; in a snippet that declares `fn main` the statements go inside `fn snippet()`. `///` lines stay with the declaration below them. A `...` standing for elided code checks as a diverging loop. A std example that does not import its own module checks with that import added. The build lists every snippet that fails to check and then fails. It fails when a prefix in `site/gen/categories.low` names no module, and when a std module has no category.
+`low names` checks each Low snippet as a program: every `low` fence in the docs and in a std doc comment, and every `data-lang="low"` block in `site/content/`. Declarations and loose statements stay at the top level, where the statements form `main` as `### Top-level statements` describes; in a snippet that declares `fn main` the statements go inside `fn snippet()`. `///` lines stay with the declaration below them. A `...` standing for elided code checks as a diverging loop. A std example that does not import its own module checks with that import added. The build lists every snippet that fails to check and then fails. It fails when a prefix in `site/content/categories.txt` names no module, and when a std module has no category.
 
 HTML comments directly above a `low` fence in `docs/design.md` or `editors/README.md` supply context readers do not see. Blocks in `site/content/` do not read them.
 
