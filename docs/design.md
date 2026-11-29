@@ -3174,7 +3174,7 @@ Every compile error and warning carries a code, printed after the message in bra
 
 ## Builtins
 
-Every module sees these names without an import. A function or a type in a module named `launch` takes precedence there over the builtin of that kind. A function in the program named `pop`, `truncate`, `close`, `sleep`, `wait_readable` or `wait_writable` takes precedence over the builtin. `compiler/check/builtins.low` is the only table of builtin names, parameters, `mut` markers, receivers and handlers. `compiler/tests/check` requires an entry here for each public one.
+Every module sees these names without an import. A function or a type in a module named `launch` takes precedence there over the builtin of that kind. A function in the program named `pop`, `truncate`, `close`, `sleep`, `wait_readable` or `wait_writable` takes precedence over the builtin. `compiler/check/builtins.low` is the only table of builtin names, parameters, `mut` markers, receivers, argument and result types and handlers. `compiler/tests/check` requires an entry here for each public one.
 
 ### `bytes`
 
