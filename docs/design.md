@@ -1339,7 +1339,7 @@ Reading such memory behaves as follows.
 
 #### Regions, threads and the collector
 
-`spawn` inside a region starts a green thread whose allocations go to the garbage-collected heap. The call's arguments are copied to the heap, and the checker rejects an argument that points into the region (see Memory that outlives a region).
+`spawn` inside a region starts a green thread whose allocations go to the garbage-collected heap. The call's arguments are copied to the heap, and the checker rejects an argument that points into the region (see Memory that outlives a region). The receiver of `spawn x.f(args)` is the call's first argument, and a field of `x` that holds a function is checked as an argument is.
 
 An allocation in a region does not count toward the collector's trigger, so allocation in regions alone does not start a collection.
 
