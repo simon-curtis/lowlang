@@ -1280,6 +1280,7 @@ The checker rejects the stores it can see with `region-escape`. Each region has 
 | Declared from a place, such as `let alias = h`, `let first = h.items[0]`, a `for` binding over a place or a `match` binding of a place | The depth of the variable that place starts from. |
 | Declared from `a ?? b` | The shallowest and the deepest of both sides. A side that leaves, such as `continue`, counts for nothing. |
 | Assigned again | The shallowest and the deepest of everything assigned to it. Storing through it uses the shallowest and storing it elsewhere uses the deepest. |
+| A closure with no captures, or a named function | No depth, since it holds no memory. |
 
 A store names a place. The place has the depth of its variable's declaration when the store changes the variable itself, and the depth of the variable's memory when the store goes through a pointer, a slice, a map or a channel. A place is outside the region when its depth is less than the region's, and a store is rejected when the value's depth is greater than the place's.
 
@@ -1290,8 +1291,14 @@ A store names a place. The place has the depth of its variable's declaration whe
 | Assigning any other value to an outside place | Rejected. |
 | `+=` on an outside string, a store into an outside map, and passing an outside place that holds memory as `mut`, which includes `push`, `pop`, `truncate` and `delete` | Rejected, since the callee may store or grow it. |
 | Sending a value that holds memory on an outside channel, unless the value is one of the allowed ones above | Rejected. |
+| Passing `spawn` an argument whose type holds no pointer, string, slice, map, channel or function | Allowed. |
+| Passing `spawn` a vector, an extern struct or a struct that holds an extern struct | Rejected, since the call keeps such a value in the region's memory. |
+| Passing `spawn` an outside place, `none`, a string literal, `[]`, a named function or a closure with no captures | Allowed. |
+| Passing `spawn` any other value, such as one made in the region or a closure written in the region that captures a variable | Rejected, since the green thread outlives every region around it and a closure keeps its captures in the region. |
 
 A closure written in the region is checked as the region is. A nested region treats the variables of the region around it as outside, and a value made in that outer region cannot be stored in a place outside both.
+
+A store is checked where it is written and again when code that can run before it ends. A store in a loop is checked against every assignment in that loop, so a `var` cannot be pointed at outside memory after a store through it, and cannot take a value made in the region after it was stored outside. From the first closure or `defer` in a region that stores a value that holds memory, assigns one, or declares a variable from a place, every store up to the end of the region is checked against every assignment in that span, because the closure or the deferred statement can run after any of them. A store followed by an assignment outside a loop, with no such closure or `defer` before it, is allowed.
 
 ```low
 var total = 0
@@ -1306,7 +1313,13 @@ let n = region {
 print("{n} {total} {longest}")
 ```
 
-The checker does not follow calls, and it reads the depth of a value only from a place. A function called in the region that stores its argument through a pointer it was given, an outside pointer that reaches the region as a call's result or through a field of a variable declared in the region, a `var` that a loop points at outside memory after a store through it, a `spawn` in the region and C code can still keep region memory, and reading it behaves as follows.
+The checker does not follow calls, and it reads the depth of a value only from a place. These can still keep region memory:
+
+- a function called in the region that stores its argument through a pointer it was given, or passes it to `spawn`;
+- an outside pointer that reaches the region as a call's result, or through a field of a variable declared in the region, since storing through either counts as storing into the region;
+- C code.
+
+Reading such memory behaves as follows.
 
 | Build | Reading the dangling value |
 | --- | --- |
@@ -1315,7 +1328,7 @@ The checker does not follow calls, and it reads the depth of a value only from a
 
 #### Regions, threads and the collector
 
-`spawn` inside a region starts a green thread whose allocations go to the garbage-collected heap. The call's closure environment is copied to the heap, but the values it holds that point into the region are freed with the region.
+`spawn` inside a region starts a green thread whose allocations go to the garbage-collected heap. The call's arguments are copied to the heap, and the checker rejects an argument that points into the region (see Memory that outlives a region).
 
 An allocation in a region does not count toward the collector's trigger, so allocation in regions alone does not start a collection.
 
@@ -3130,7 +3143,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
 | `redeclared` | error | A name is declared twice in one scope: a type, function, constant, field, variant, parameter or drop. | `fn f() {}` then `fn f() {}` |
 | `regex` | error | A generated regex call is not given one valid pattern literal. | `import std/regex` then `let re = regex.generated("(a")` |
-| `region-escape` | error | Code in a region stores a value made there in memory from outside it, or grows such memory. | `var kept: i64[] = []` then `region { kept.push(1) }` |
+| `region-escape` | error | Code in a region stores a value made there in memory from outside it, grows such memory, or passes such a value to `spawn`. | `var kept: i64[] = []` then `region { kept.push(1) }` |
 | `region-exit` | error | `return`, `break`, `continue` or `?` leaves a region. | `region { return 1 }` |
 | `region-result` | error | A region returns a value that holds region memory it cannot copy out. | `let f = region { fn() -> i64 { 1 } }` |
 | `reserved-name` | error | A name starts with `__`. | `fn __f() {}` |

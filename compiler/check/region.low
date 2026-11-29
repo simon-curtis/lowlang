@@ -21,6 +21,12 @@ fn region(c: *Checker, e: *ast.Region, want: *types.Type?) ! diag.Error {
 
 fn region_body(c: *Checker, body: *ast.Block, want: *types.Type?) -> *types.Type ! diag.Error {
     let outer = c.ctx.region_loops
+    let flows = c.flows
+    let replayed = c.replayed
+    if c.ctx.region_depth == 0 {
+        c.flows = []
+        c.replayed = none
+    }
     c.ctx.regions += 1
     c.ctx.region_depth += 1
     bind_reach(c, here(c))
@@ -30,19 +36,42 @@ fn region_body(c: *Checker, body: *ast.Block, want: *types.Type?) -> *types.Type
         c.ctx.region_depth -= 1
         bind_reach(c, here(c))
         c.ctx.region_loops = outer
+        if c.ctx.region_depth == 0 {
+            c.flows = flows
+            c.replayed = replayed
+        }
     }
-    block(c, body, want)?
+    let t = block(c, body, want)?
+    if c.ctx.region_depth == 1 {
+        replay(c, c.replayed ?? c.flows.len)?
+    }
+    t
 }
 
 struct Reach {
-    low: i64
-    high: i64
+    low: i64 = 0
+    high: i64 = 0
+    from: []*ast.Local = []
 }
 
 struct Stored {
     local: *ast.Local
-    depth: i64
     through: bool
+}
+
+enum FlowKind {
+    Feeds
+    Stores
+    Grows
+    Spawns
+}
+
+struct Flow {
+    kind: FlowKind
+    value: Reach
+    local: *ast.Local? = none
+    through: bool = false
+    pos: diag.Pos
 }
 
 fn base(e: ast.Expr) -> *ast.Local? {
@@ -64,7 +93,10 @@ fn base(e: ast.Expr) -> *ast.Local? {
 
 fn unallocated(e: ast.Expr) -> bool {
     match e {
-        Ident(n) => n.name == "none" && n.ident_local() == none
+        Ident(n) => n.name == "none" && n.ident_local() == none || n.ident_func() != none
+        Selector(n) => n.selector_func() != none
+        Instance(n) => unallocated(n.x)
+        Closure(n) => n.captures.len == 0
         StrLit(n) => true
         SliceLit(n) => n.elems.len == 0
         _ => false
@@ -75,7 +107,7 @@ fn reach(c: *Checker, e: ast.Expr) -> Reach {
     if c.ctx.region_depth == 0 {
         return here(c)
     }
-    var r = Reach { low: c.ctx.region_depth, high: 0 }
+    var r = unmade(c)
     var rest = e
     for {
         let n = unwrapping(rest) ?? break
@@ -99,10 +131,10 @@ fn unwrapping(e: ast.Expr) -> *ast.Binary? {
 
 fn operand_reach(c: *Checker, e: ast.Expr) -> Reach {
     if unallocated(e) || leaves(e) {
-        return Reach { low: c.ctx.region_depth, high: 0 }
+        return unmade(c)
     }
     let l = base(e) ?? return here(c)
-    Reach { low: l.shallowest, high: l.deepest }
+    Reach { low: l.shallowest, high: l.deepest, from: [l] }
 }
 
 fn leaves(e: ast.Expr) -> bool {
@@ -118,6 +150,17 @@ fn widened(r: Reach, with: Reach) -> Reach {
     if with.high > out.high {
         out.high = with.high
     }
+    for l in with.from {
+        out.from.push(l)
+    }
+    out
+}
+
+fn settled(r: Reach) -> Reach {
+    var out = Reach { low: r.low, high: r.high }
+    for l in r.from {
+        out = widened(out, Reach { low: l.shallowest, high: l.deepest })
+    }
     out
 }
 
@@ -130,10 +173,7 @@ fn stored(e: ast.Expr, through: bool) -> Stored? {
     match e {
         Ident(n) => {
             let l = n.ident_local() ?? return none
-            if through {
-                return Stored { local: l, depth: l.shallowest, through }
-            }
-            Stored { local: l, depth: l.regions, through }
+            Stored { local: l, through }
         }
         Selector(n) => stored(n.x, through || points(n.x))
         Index(n) => stored(n.x, true)
@@ -153,9 +193,79 @@ fn here(c: *Checker) -> Reach {
     Reach { low: c.ctx.region_depth, high: c.ctx.region_depth }
 }
 
+fn unmade(c: *Checker) -> Reach {
+    Reach { low: c.ctx.region_depth, high: 0 }
+}
+
 fn bind_reach(c: *Checker, r: Reach) {
-    c.ctx.source_low = r.low
-    c.ctx.source_high = r.high
+    c.ctx.source = r
+}
+
+fn fed(c: *Checker, l: *ast.Local) -> *ast.Local {
+    if c.ctx.region_depth > 0 && c.ctx.source.from.len > 0 {
+        c.flows.push(Flow { kind: FlowKind.Feeds, value: c.ctx.source, local: l, pos: diag.nowhere() })
+    }
+    l
+}
+
+fn limit(f: Flow) -> i64 {
+    let l = f.local ?? return 0
+    if f.through {
+        return l.shallowest
+    }
+    l.regions
+}
+
+fn escape(f: Flow) -> str {
+    let l = f.local ?? return "spawn starts a green thread that outlives the region, so it cannot take a value made in the region; make the value before the region"
+    if f.kind == FlowKind.Grows {
+        return "{l.name} holds memory from outside the region, so the region cannot change it; make the value the region's result"
+    }
+    "{l.name} holds memory from outside the region, so a value made in the region cannot be stored in it; make the value the region's result"
+}
+
+fn feed(f: Flow) -> bool {
+    let l = f.local ?? panic("a flow feeds no variable")
+    let now = widened(Reach { low: l.shallowest, high: l.deepest }, settled(f.value))
+    if now.low == l.shallowest && now.high == l.deepest {
+        return false
+    }
+    l.shallowest = now.low
+    l.deepest = now.high
+    true
+}
+
+fn apply(f: Flow) -> bool ! diag.Error {
+    if f.kind == FlowKind.Feeds {
+        return feed(f)
+    }
+    if settled(f.value).high > limit(f) {
+        fail At(f.pos, "region-escape", escape(f))
+    }
+    false
+}
+
+fn follow(c: *Checker, f: Flow) ! diag.Error {
+    let _ = apply(f)?
+    c.flows.push(f)
+}
+
+fn replay(c: *Checker, start: i64) ! diag.Error {
+    var moved = c.ctx.region_depth > 0 && start < c.flows.len
+    for moved {
+        moved = false
+        for f in c.flows[start..] {
+            if apply(f)? {
+                moved = true
+            }
+        }
+    }
+}
+
+fn replay_after(c: *Checker, start: i64) {
+    if c.ctx.region_depth > 0 && start < c.flows.len && c.replayed == none {
+        c.replayed = start
+    }
 }
 
 fn region_store(c: *Checker, target: ast.Expr, value: ast.Expr, t: *types.Type, shared: bool) ! diag.Error {
@@ -164,15 +274,11 @@ fn region_store(c: *Checker, target: ast.Expr, value: ast.Expr, t: *types.Type, 
     }
     let h = stored(target, shared) ?? return
     let r = reach(c, value)
-    if r.high > h.depth {
-        fail At(ast.position(value), "region-escape", "{h.local.name} holds memory from outside the region, so a value made in the region cannot be stored in it; make the value the region's result")
+    let pos = ast.position(value)
+    follow(c, Flow { kind: FlowKind.Stores, value: r, local: h.local, through: h.through, pos })?
+    if !h.through {
+        follow(c, Flow { kind: FlowKind.Feeds, value: r, local: h.local, pos })?
     }
-    if h.through {
-        return
-    }
-    let now = widened(Reach { low: h.local.shallowest, high: h.local.deepest }, r)
-    h.local.shallowest = now.low
-    h.local.deepest = now.high
 }
 
 fn region_grow(c: *Checker, target: ast.Expr, t: *types.Type, pos: diag.Pos) ! diag.Error {
@@ -180,9 +286,48 @@ fn region_grow(c: *Checker, target: ast.Expr, t: *types.Type, pos: diag.Pos) ! d
         return
     }
     let h = stored(target, t.kind == MapKind || t.kind == SliceKind) ?? return
-    if h.depth < c.ctx.region_depth {
-        fail At(pos, "region-escape", "{h.local.name} holds memory from outside the region, so the region cannot change it; make the value the region's result")
+    follow(c, Flow { kind: FlowKind.Grows, value: here(c), local: h.local, through: h.through, pos })?
+}
+
+fn region_spawn(c: *Checker, value: ast.Expr, t: *types.Type) ! diag.Error {
+    if c.ctx.region_depth == 0 || types.abstract(t) {
+        return
     }
+    let pos = ast.position(value)
+    if boxed_whole(t) {
+        fail At(pos, "region-escape", "spawn starts a green thread that outlives the region, so it cannot take {t.text()}, which the region keeps in its memory; pass its fields or start the green thread outside the region")
+    }
+    if !t.has_pointers() {
+        return
+    }
+    match value {
+        Closure(n) => {
+            if n.captures.len > 0 {
+                fail At(pos, "region-escape", "spawn starts a green thread that outlives the region, so it cannot take a closure written in the region that captures {n.captures[0].name}; pass the value as an argument")
+            }
+        }
+        _ => {}
+    }
+    follow(c, Flow { kind: FlowKind.Spawns, value: reach(c, value), pos })?
+}
+
+fn boxed_whole(t: *types.Type) -> bool {
+    is_vector(t) || holds_extern(t)
+}
+
+fn holds_extern(t: *types.Type) -> bool {
+    if types.c_struct(t) {
+        return true
+    }
+    if t.kind != StructKind {
+        return false
+    }
+    for f in t.fields {
+        if holds_extern(f.type) {
+            return true
+        }
+    }
+    false
 }
 
 fn copy_blocker(c: *Checker, t: *types.Type, seen: [*types.Type: bool]) -> str {
