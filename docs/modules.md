@@ -1002,6 +1002,7 @@ A `Session` holds the busy, cancelled and closed state and the notice function. 
 | `report`, `setting`, `listener` | `report` passes a diagnostic and `setting` a session setting to the notice function, and `listener` makes the `on_notice` that replaces it. |
 | `dial` | Opens the socket at the dialect's default port. |
 | `traced` | Wraps a handle with `otel.instrument_sql`. |
+| `fatal`, `abandon`, `terminate` | `fatal` says whether an error leaves the connection unusable, `abandon` closes the session and stream after a failed read or write, and `terminate` closes them after the driver's goodbye. |
 | `call` | Runs an operation that is not part of the handle, such as a ping, as a call on the session. |
 | `connection` | Guards, traces and adopts a driver's handle, and passes `cancel` to the driver only while a call runs and once per call, so `std/sql/postgres`, `std/sql/sqlserver`, `std/sql/mysql` and `std/sql/sqlite` do not import `std/otel`. |
 
