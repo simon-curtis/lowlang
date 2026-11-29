@@ -1918,11 +1918,15 @@ A `Manual` clock moves with `advance` and `set`, and its sleep records the wait 
 
 ## std/time/zone
 
-`Zone` is a shared value decoded once, from `named` (the host database, honouring `ZONEINFO`), `load_from` (any `fn(str) -> u8[]?`), `local` (`TZ`, `/etc/localtime`, `/etc/timezone`, then UTC), `from_posix`, `decode`, `utc` or `fixed`. `fixed_offset` returns the offset of a zone `fixed` made. Queries: `info_at`, `candidates` (`One`, `Overlap`, `Gap` for a civil time), `next_transition`, `previous_transition` and `transitions`.
+`Zone` is a shared value decoded once, from `named` (the host database, honouring `ZONEINFO`, or the embedded `std/time/tzdata` on a system without `/usr/share/zoneinfo`), `load_from` (any `fn(str) -> u8[]?`), `local` (`TZ`, then `/etc/localtime` and `/etc/timezone` on Linux or the system zone on Windows, then UTC), `from_posix`, `decode`, `utc` or `fixed`. `fixed_offset` returns the offset of a zone `fixed` made. Queries: `info_at`, `candidates` (`One`, `Overlap`, `Gap` for a civil time), `next_transition`, `previous_transition` and `transitions`.
+
+`named` reads a zone file from the directory in `ZONEINFO`, then from `/usr/share/zoneinfo`. A system without that directory reads `std/time/tzdata`: Windows, a container without the database, and `browser/wasm32`, which has no files. Where `/usr/share/zoneinfo` exists the embedded database is not read, so a name neither directory has is `UnknownZone`.
+
+On Windows `local` reads the system zone's key name with `GetDynamicTimeZoneInformation` and maps it to an IANA name through `windows_zones.txt`, the territory `001` rows of CLDR 48.0 `common/supplemental/windowsZones.xml`. `compiler/tablegen windowszones <cldr common> std/time/zone` writes the table, and `windows_zones_name_embedded_zones` in `compiler/tests/tablegen` fails when it names a zone `std/time/tzdata` lacks. A key name the table lacks gives UTC. The switch that turns daylight saving adjustment off is not read. On `browser/wasm32` `local` is UTC.
 
 ## std/time/tzdata
 
-The data is linked only when `source` or `names` is reachable.
+The data is linked only when `source`, `names` or `zone.named` is reachable. `zoned.parse`, `zoned.parse_with_options` and `zone.local` reach `zone.named`, so a program that calls one of them carries the database, about 220 KB.
 
 ## std/time/zoned
 
