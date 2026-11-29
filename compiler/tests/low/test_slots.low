@@ -1,3 +1,4 @@
+import testdir
 import std/file
 import std/os
 import std/path
@@ -6,11 +7,57 @@ import std/testing
 import std/time
 import std/time/duration
 
-const held_ms = 1500
+const gated_probe = "import std/file\nimport std/os\nimport std/testing\nimport std/time\nimport std/time/duration\n\nfn test_gated(t: *testing.T) {{\n    let gate = os.env(\"SLOT_GATE\") ?? \"\"\n    file.write_text(\"{{gate}}/started\", \"\") or {{}}\n    for !file.exists(\"{{gate}}/go\") {{\n        time.sleep_for(duration.milliseconds(5))\n    }}\n}}\n"
+const gated_passed = "ok   probe 1 passed\n"
+const start_polls = 4000
+const start_poll_ms = 5
 
-struct Slotted {
-    output: str
-    ended: i64
+struct Gated {
+    low: str
+    project: str
+    cache: str
+    gate: str
+}
+
+fn new_gated(t: *testing.T, low: str, dir: str, name: str) -> Gated {
+    let g = Gated { low, project: file.child_path(dir, "project"), cache: file.child_path(dir, "{name}-cache"), gate: file.child_path(dir, "{name}-gate") }
+    file.mkdir_all(g.gate) catch {
+        e => t.fatal("create {g.gate}: {e}")
+    }
+    g
+}
+
+fn started(g: Gated) -> bool {
+    file.exists(file.child_path(g.gate, "started"))
+}
+
+fn starts(g: Gated) -> bool {
+    for _ in 0..start_polls {
+        if started(g) {
+            return true
+        }
+        time.sleep_for(duration.milliseconds(start_poll_ms))
+    }
+    false
+}
+
+fn let_go(t: *testing.T, g: Gated) {
+    write_fixture(t, file.child_path(g.gate, "go"), "")
+}
+
+fn gated_run(g: Gated) -> str {
+    let env = os.environment()
+    env["LOW_CACHE"] = g.cache
+    env["SLOT_GATE"] = g.gate
+    var command = process.command(g.low, ["test", "probe", "--nocache", "--notime"])
+    command.env = env
+    command.dir = g.project
+    let result = process.run(command, []) or return "could not run {g.low}"
+    "{str(result.stdout)}{str(result.stderr)}"
+}
+
+fn gated_run_to(g: Gated, finished: chan[str]) {
+    finished <- gated_run(g)
 }
 
 fn hold_test_slots(t: *testing.T, dir: str, at: i64, count: i64, inner: fn()) {
@@ -29,36 +76,59 @@ fn hold_test_slots(t: *testing.T, dir: str, at: i64, count: i64, inner: fn()) {
     hold_test_slots(t, dir, at + 1, count, inner)
 }
 
-fn slotted_run(r: Reused, finished: chan[Slotted]) {
-    let env = os.environment()
-    env["LOW_CACHE"] = r.cache
-    var command = process.command(r.low, ["test", "probe", "--nocache", "--notime", "--run", "word"])
-    command.env = env
-    command.dir = r.project
-    let result = process.run(command, []) or {
-        finished <- Slotted { output: "could not run {r.low}", ended: time.monotonic() }
-        return
+fn is_free(t: *testing.T, dir: str, at: i64) -> bool {
+    using slot = file.update(path.join([dir, "{at}"])) catch {
+        e => {
+            t.fatal("open slot {at}: {e}")
+            return false
+        }
     }
-    finished <- Slotted { output: "{str(result.stdout)}{str(result.stderr)}", ended: time.monotonic() }
+    file.try_lock(slot, true) or false
+}
+
+fn free_slots(t: *testing.T, dir: str, count: i64) -> i64 {
+    var free = 0
+    for at in 0..count {
+        if is_free(t, dir, at) {
+            free += 1
+        }
+    }
+    free
 }
 
 fn test_test_processes_wait_for_a_machine_slot(t: *testing.T, shared: *SharedLow) {
-    let r = new_reused(t, shared)
-    defer file.remove_all(r.dir) or {}
+    let dir = testdir.create(t, "test-slots-")
+    defer file.remove_all(dir) or {}
+    let low = shared_low(t, shared)
     if t.failed() {
         return
     }
-    let slots = path.join([r.cache, "slots", "test"])
+    let waiting = new_gated(t, low, dir, "waiting")
+    let unheld = new_gated(t, low, dir, "unheld")
+    write_fixture(t, file.child_path(waiting.project, "low.mod"), "")
+    write_fixture(t, file.child_path(waiting.project, "probe/probe_test.low"), gated_probe)
+    let slots = path.join([waiting.cache, "slots", "test"])
     file.mkdir_all(slots) catch {
         e => t.fatal("create {slots}: {e}")
     }
-    let finished = chan[Slotted](1)
-    hold_test_slots(t, slots, 0, os.cpu_count(), fn() {
-        spawn slotted_run(r, finished)
-        time.sleep_for(duration.milliseconds(held_ms))
+    let_go(t, unheld)
+    let finished = chan[str](1)
+    let count = os.cpu_count()
+    hold_test_slots(t, slots, 0, count, fn() {
+        spawn gated_run_to(waiting, finished)
+        let _ = t.contains(gated_run(unheld), gated_passed)
+        if started(waiting) {
+            t.error("a test started while this process held every slot, and a run with free slots had time to finish")
+        }
     })
-    let released = time.monotonic()
-    let run = (<-finished) ?? Slotted { output: "", ended: 0 }
-    let _ = t.contains(run.output, "ok   probe 1 passed\n")
-    t.is_true(run.ended >= released)
+    if !starts(waiting) {
+        t.error("no test started within {start_polls * start_poll_ms} ms of the slots being released")
+    }
+    let free = free_slots(t, slots, count)
+    if free != count - 1 {
+        t.error("{free} of {count} slots are free while one test runs; the run holds one")
+    }
+    let_go(t, waiting)
+    let output = (<-finished) ?? ""
+    let _ = t.contains(output, gated_passed)
 }
