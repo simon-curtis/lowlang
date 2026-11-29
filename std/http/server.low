@@ -443,6 +443,18 @@ struct Pace {
     sent: i64
     earlier: i64
     slot: i64
+    lock: i64 = 0
+}
+
+struct Stamp {
+    phase: i64
+    since: i64
+}
+
+enum Lapse {
+    Timely
+    Overdue
+    Overrun
 }
 
 struct Watchdog {
@@ -470,7 +482,9 @@ fn watchdog(o: Limits) -> *Watchdog {
 }
 
 fn stop(w: *Watchdog) {
+    w.lock <- true
     w.stopped = true
+    <-w.lock
 }
 
 fn overdue(p: *Pace, now: i64) -> bool {
@@ -481,26 +495,45 @@ fn overrun(p: *Pace, now: i64) -> bool {
     p.phase == phase_working && p.token != none && p.limits.handler_timeout > 0 && now - p.since >= p.limits.handler_timeout
 }
 
+fn lapse(p: *Pace, now: i64) -> Lapse {
+    __lock(mut p.lock)
+    var found = Lapse.Timely
+    if overdue(p, now) {
+        found = Overdue
+    } else if overrun(p, now) {
+        p.phase = phase_overtime
+        found = Overrun
+    }
+    __unlock(mut p.lock)
+    found
+}
+
 fn call_off(p: *Pace) {
-    match p.token {
-        some(token) => cancel.cancel(token)
+    __lock(mut p.lock)
+    let token = p.token
+    __unlock(mut p.lock)
+    match token {
+        some(found) => cancel.cancel(found)
         none => {}
     }
 }
 
 fn patrol(w: *Watchdog) {
-    for !w.stopped {
+    for {
         sleep(w.interval)
         let now = time.monotonic_millis()
         var late: *Pace[] = []
         var slow: *Pace[] = []
         w.lock <- true
+        if w.stopped {
+            <-w.lock
+            return
+        }
         for _, p in w.paces {
-            if overdue(p, now) {
-                late.push(p)
-            } else if overrun(p, now) {
-                p.phase = phase_overtime
-                slow.push(p)
+            match lapse(p, now) {
+                Timely => {}
+                Overdue => late.push(p)
+                Overrun => slow.push(p)
             }
         }
         <-w.lock
@@ -531,13 +564,21 @@ fn within(p: *Pace, address: str) -> bool {
     address.len == 0 || p.address == address
 }
 
+fn stamp(p: *Pace) -> Stamp {
+    __lock(mut p.lock)
+    let seen = Stamp { phase: p.phase, since: p.since }
+    __unlock(mut p.lock)
+    seen
+}
+
 fn longest(w: *Watchdog, phase: i64, address: str) -> *Pace? {
     var found: *Pace? = none
     var since = 0
     for _, p in w.paces {
-        if p.phase == phase && within(p, address) && (found == none || p.since < since) {
+        let seen = stamp(p)
+        if seen.phase == phase && within(p, address) && (found == none || seen.since < since) {
             found = some(p)
-            since = p.since
+            since = seen.since
         }
     }
     found
@@ -545,12 +586,40 @@ fn longest(w: *Watchdog, phase: i64, address: str) -> *Pace? {
 
 fn tally(p: *Pace, n: i64) {
     let slot = time.monotonic_millis() / rate_window_ms
+    __lock(mut p.lock)
+    count(p, slot, n)
+    __unlock(mut p.lock)
+}
+
+fn wrote(p: *Pace, n: i64) {
+    let slot = time.monotonic_millis() / rate_window_ms
+    __lock(mut p.lock)
+    p.busy = 0
+    count(p, slot, n)
+    __unlock(mut p.lock)
+}
+
+fn count(p: *Pace, slot: i64, n: i64) {
     if slot != p.slot {
         p.earlier = if slot == p.slot + 1 { p.sent } else { 0 }
         p.sent = 0
         p.slot = slot
     }
     p.sent += n
+}
+
+fn sending_rate(p: *Pace, now: i64) -> i64? {
+    __lock(mut p.lock)
+    let rate: i64? = if p.phase == phase_sending { some(send_rate(p, now)) } else { none }
+    __unlock(mut p.lock)
+    rate
+}
+
+fn handlers_of(p: *Pace) -> i64 {
+    __lock(mut p.lock)
+    let handlers = p.handlers
+    __unlock(mut p.lock)
+    handlers
 }
 
 fn send_rate(p: *Pace, now: i64) -> i64 {
@@ -573,10 +642,10 @@ fn slowest(w: *Watchdog, address: str) -> *Pace? {
     var found: *Pace? = none
     var least = 0
     for _, p in w.paces {
-        if p.phase != phase_sending || !within(p, address) {
+        if !within(p, address) {
             continue
         }
-        let rate = send_rate(p, now)
+        let rate = sending_rate(p, now) ?? continue
         if found == none || rate < least {
             found = some(p)
             least = rate
@@ -609,11 +678,12 @@ fn displaced(w: *Watchdog, address: str) -> *Pace? {
         none => {}
     }
     let old = oldest(w, [phase_upgraded, phase_overtime], address) ?? return none
-    if w.abandoned > 0 && w.abandoned + old.handlers > w.spare {
+    let handlers = handlers_of(old)
+    if w.abandoned > 0 && w.abandoned + handlers > w.spare {
         return none
     }
-    old.abandoned = old.handlers
-    w.abandoned += old.handlers
+    old.abandoned = handlers
+    w.abandoned += handlers
     old
 }
 
@@ -735,9 +805,26 @@ fn progress(pace: *Pace?, n: i64) {
     let share = quota(p.limits)
     if p.fresh >= share {
         p.fresh %= share
-        p.since = time.monotonic_millis()
-        p.at = due(p.limits.body_timeout)
+        let now = time.monotonic_millis()
+        let at = due(p.limits.body_timeout)
+        __lock(mut p.lock)
+        p.since = now
+        p.at = at
+        __unlock(mut p.lock)
     }
+}
+
+fn renew(p: *Pace) {
+    let now = time.monotonic_millis()
+    __lock(mut p.lock)
+    p.since = now
+    __unlock(mut p.lock)
+}
+
+fn occupy_until(p: *Pace, busy: i64) {
+    __lock(mut p.lock)
+    p.busy = busy
+    __unlock(mut p.lock)
 }
 
 fn paced(s: io.Stream, pace: *Pace) -> io.Stream {
@@ -746,15 +833,14 @@ fn paced(s: io.Stream, pace: *Pace) -> io.Stream {
             s.read(buf)
         }
         write: fn(data) {
-            pace.busy = due(pace.limits.write_timeout)
+            occupy_until(pace, due(pace.limits.write_timeout))
             let n = s.write(if data.len > write_piece { data[..write_piece] } else { data }) catch {
                 e => {
-                    pace.busy = 0
+                    occupy_until(pace, 0)
                     fail e
                 }
             }
-            pace.busy = 0
-            tally(pace, n)
+            wrote(pace, n)
             n
         }
         close: s.close
@@ -762,13 +848,17 @@ fn paced(s: io.Stream, pace: *Pace) -> io.Stream {
 }
 
 fn enter(p: *Pace, phase: i64, limit: i64) {
+    let now = time.monotonic_millis()
+    let at = due(limit)
+    __lock(mut p.lock)
     if p.phase != phase {
         p.phase = phase
-        p.since = time.monotonic_millis()
+        p.since = now
         p.sent = 0
         p.earlier = 0
     }
-    p.at = due(limit)
+    p.at = at
+    __unlock(mut p.lock)
 }
 
 fn heading(pace: *Pace?) {
@@ -812,7 +902,9 @@ fn flowing(pace: *Pace?) {
 fn lagging(pace: *Pace?, handlers: i64) {
     match pace {
         some(p) => {
+            __lock(mut p.lock)
             p.handlers = handlers
+            __unlock(mut p.lock)
             enter(p, phase_overtime, 0)
         }
         none => {}
@@ -822,7 +914,9 @@ fn lagging(pace: *Pace?, handlers: i64) {
 fn working(pace: *Pace?, token: *cancel.Token) {
     match pace {
         some(p) => {
+            __lock(mut p.lock)
             p.token = some(token)
+            __unlock(mut p.lock)
             enter(p, phase_working, 0)
         }
         none => {}
@@ -838,7 +932,7 @@ fn unbound(pace: *Pace?) {
 
 fn repose(pace: *Pace?, phase: i64, again: bool) {
     match pace {
-        some(p) => if again || p.phase != phase {
+        some(p) => if again || stamp(p).phase != phase {
             enter(p, phase, if phase == phase_heading { p.limits.head_timeout } else { p.limits.idle_timeout })
         }
         none => {}
