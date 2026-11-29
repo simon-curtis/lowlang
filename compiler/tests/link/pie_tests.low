@@ -1,0 +1,160 @@
+import asm
+import oracletool
+import std/io
+import std/testing
+
+const fixed_base = 0x400000
+const dt_needed = 1
+
+fn tag_value(t: *testing.T, file: oracletool.ElfFile, tag: i64) -> i64? {
+    let tags = oracletool.elf_tags(file) catch {
+        e => {
+            t.fatal("read .dynamic: {oracletool.message(e)}")
+            return none
+        }
+    }
+    for entry in tags {
+        if entry.tag == tag {
+            return entry.value
+        }
+    }
+    none
+}
+
+fn program_header(file: oracletool.ElfFile, kind: i64) -> oracletool.ElfProg? {
+    for prog in file.progs {
+        if prog.kind == kind {
+            return prog
+        }
+    }
+    none
+}
+
+fn image_start(file: oracletool.ElfFile) -> i64 {
+    for prog in file.progs {
+        if prog.kind == oracletool.pt_load {
+            return prog.vaddr
+        }
+    }
+    -1
+}
+
+fn covers(prog: oracletool.ElfProg, section: oracletool.ElfSection) -> bool {
+    section.addr >= prog.vaddr && section.addr + section.size <= prog.vaddr + prog.memsz
+}
+
+fn check_no_writable_code(t: *testing.T, file: oracletool.ElfFile) {
+    let writable_code = oracletool.pf_w | oracletool.pf_x
+    for i, prog in file.progs {
+        if prog.flags & writable_code == writable_code {
+            t.error("program header {i} is writable and executable")
+        }
+    }
+}
+
+fn check_relro(t: *testing.T, file: oracletool.ElfFile, names: []str) {
+    let relro = program_header(file, oracletool.pt_gnu_relro) ?? {
+        t.error("no PT_GNU_RELRO segment")
+        return
+    }
+    for name in names {
+        if !covers(relro, section_of(t, file, name)) {
+            t.error("PT_GNU_RELRO leaves {name} writable")
+        }
+    }
+    let end = relro.vaddr + relro.memsz
+    if end % page_size != 0 {
+        t.error("PT_GNU_RELRO ends at {oracletool.hex_text(end)}, which is not a page boundary")
+    }
+    if covers(relro, section_of(t, file, ".data")) {
+        t.error("PT_GNU_RELRO covers .data")
+    }
+}
+
+fn check_position_independent(t: *testing.T, file: oracletool.ElfFile) {
+    expect_equal(t, "image type", file.kind, et_dyn)
+    expect_equal(t, "image start", image_start(file), 0)
+    let dynamic = program_header(file, oracletool.pt_dynamic) ?? {
+        t.error("no PT_DYNAMIC segment")
+        return
+    }
+    expect_equal(t, "PT_DYNAMIC address", dynamic.vaddr, section_of(t, file, ".dynamic").addr)
+    let flags = tag_value(t, file, oracletool.dt_flags_1) ?? 0
+    if flags & oracletool.df_1_pie == 0 {
+        t.error("DT_FLAGS_1 is {oracletool.hex_text(flags)}, want DF_1_PIE")
+    }
+    check_no_writable_code(t, file)
+}
+
+fn check_binds_at_start(t: *testing.T, file: oracletool.ElfFile) {
+    let flags = tag_value(t, file, oracletool.dt_flags) ?? 0
+    if flags & oracletool.df_bind_now == 0 {
+        t.error("DT_FLAGS is {oracletool.hex_text(flags)}, want DF_BIND_NOW")
+    }
+    let flags_1 = tag_value(t, file, oracletool.dt_flags_1) ?? 0
+    if flags_1 & oracletool.df_1_now == 0 {
+        t.error("DT_FLAGS_1 is {oracletool.hex_text(flags_1)}, want DF_1_NOW")
+    }
+}
+
+fn imports_object(data_fixups: []asm.Fixup) -> asm.Object {
+    fixture_object(FixtureOptions {
+        symbols: imported_symbols(["malloc", "qsort"])
+        text_fixups: [
+            fixup(8, asm.rex_gotpcrelx, "malloc", -4)
+            fixup(32, asm.gotpcrel, "text_label", -4)
+            fixup(40, asm.plt32, "qsort", -4)
+        ]
+        data_fixups
+    })
+}
+
+fn test_dynamic_image_is_position_independent(t: *testing.T) {
+    let file = must_link_dynamic(t, imports_object([]))
+    check_position_independent(t, file)
+    check_binds_at_start(t, file)
+    check_relro(t, file, [".dynamic", ".got"])
+    if has_section(file, ".got.plt") {
+        t.error("a .got.plt section stays writable after start")
+    }
+}
+
+fn test_static_image_is_position_independent(t: *testing.T) {
+    let file = must_link(t, fixture_object(FixtureOptions {}))
+    check_position_independent(t, file)
+    check_relro(t, file, [".dynamic"])
+    if has_section(file, ".interp") {
+        t.error("a static image asks for a loader")
+    }
+    if (tag_value(t, file, dt_needed) ?? -1) != -1 {
+        t.error("a static image names a library")
+    }
+}
+
+fn check_fixed(t: *testing.T, file: oracletool.ElfFile) {
+    expect_equal(t, "image type", file.kind, et_exec)
+    expect_equal(t, "image start", image_start(file), fixed_base)
+    let flags = tag_value(t, file, oracletool.dt_flags_1) ?? 0
+    if flags & oracletool.df_1_pie != 0 {
+        t.error("a fixed image is marked DF_1_PIE")
+    }
+    for r in relocations(t, file, ".rela.dyn") {
+        if r.kind == oracletool.r_x86_64_relative {
+            t.error("a fixed image holds a RELATIVE relocation at {oracletool.hex_text(r.offset)}")
+        }
+    }
+    check_binds_at_start(t, file)
+    check_relro(t, file, [".dynamic", ".got"])
+    check_no_writable_code(t, file)
+}
+
+fn test_dynamic_fixed_image_keeps_its_base(t: *testing.T) {
+    check_fixed(t, must_link_dynamic_fixed(t, imports_object([])))
+}
+
+fn test_dynamic_image_that_holds_an_address_keeps_its_base(t: *testing.T) {
+    let file = must_link_dynamic(t, imports_object([fixup(0, asm.abs64, "text_label", 0)]))
+    check_fixed(t, file)
+    let data = section_data(t, file, ".data")
+    expect_equal(t, "Abs64 against a label", io.le64(data, 0), symbol_address(t, file, "text_label"))
+}
