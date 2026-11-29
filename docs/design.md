@@ -6648,7 +6648,7 @@ During that restart, before the answer, RTP and data channel messages reach the 
 - Five SRTP packets come back on pion's track.
 - Then Low adds a video track and offers it, and five VP8 packets on the new source come back.
 - Pion adds a video track and offers it, and its packets arrive on the `RemoteTrack` that announces it.
-- The side that made the first offer restarts ICE, with a data channel echo while Low's restart offer awaits its answer, or, because pion stops sending until its own restart finds a pair, as soon as Low has answered pion's, new credentials in both descriptions, a new `Event.Selected`, and echoes of text and RTP after it.
+- The side that made the first offer restarts ICE, with a data channel echo once the restart's answer is applied, new credentials in both descriptions, a new `Event.Selected`, and echoes of text and RTP after it.
 
 ##### Pion interoperability third run
 
@@ -8526,7 +8526,7 @@ Each call has a `..._call` function that returns its `dbus.Message` without send
 
 - `std/portal/portal_test.low` compares the marshalled bodies of those calls with `testdata/portal/*.hex`.
 - `testdata/portal/generate.py` writes those files with `jeepney`.
-- `portal_test_linux.low` runs a Low `FileChooser` service on a private `dbus-daemon`. It tests the request pattern, dismissal, failure and cancellation without a dialog. It reads the colour scheme from the session's portal when one runs. Each skips when its tool or portal is missing.
+- `portal_test_linux.low` runs a Low `FileChooser` service on a private `dbus-daemon`. It tests the request pattern, dismissal, failure and cancellation without a dialog. The same service answers `Settings.Read`, so the colour scheme test reads `Dark` from it. Each skips when its tool is missing.
 
 ### Accessibility
 
@@ -10106,7 +10106,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - `.args` lists extra arguments for `low test`, one per line, after the path and `--notime`.
   - `.out` and `.err` are the expected stdout and stderr, empty when absent, with the absolute path of the directory removed. Module names are paths from the repository root. The repository root is the working directory of `lowtest`.
   - `.status` is the expected exit status, `0` when absent.
-- `bench/<name>/main.low` are the benchmark programs. The compile benchmark and the determinism test use them. `bench/blur` blurs a 3840 by 2160 image of `u32` pixels with two kernels, on the CPU and on every device, prints the time of the first round and the fastest later one for copied slices and for held buffers, and exits with status 1 when a device's pixels differ from the CPU's.
+- `bench/<name>/main.low` are the benchmark programs. The determinism test uses them. `bench/blur` blurs a 3840 by 2160 image of `u32` pixels with two kernels, on the CPU and on every device, prints the time of the first round and the fastest later one for copied slices and for held buffers, and exits with status 1 when a device's pixels differ from the CPU's.
 
 ### Checks
 
