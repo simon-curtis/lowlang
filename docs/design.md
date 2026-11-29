@@ -3381,7 +3381,7 @@ One sentence per module. Each name links to the module's page, which holds the r
 | Module | Contents |
 |---|---|
 | `std/sys` | The operating system layer: Linux system calls, and kernel32, ws2_32 and the other Win32 libraries on Windows. |
-| `std/io` | `Error`, the error type shared by the I/O, codec and protocol modules. |
+| `std/io` | `Error`, the error type shared by the I/O, codec and protocol modules, with streams, a buffered reader, a `Cursor` over a buffer and the integer codec. |
 | `std/file` | Opening: `open`, `create`, `append` and `update` return a droppable `File` whose `handle` is a copyable `FileHandle`. |
 | `std/file/watch` | inotify. |
 | `std/net` | Addresses: IPv4 and IPv6 `Addr`, `parse_ip`, `format_ip`, `unmap` (the IPv4 bytes of an IPv4-mapped IPv6 address), `parse_addr`, `format`, `in_network` (tests an address against a CIDR prefix) and `is_global` (false for addresses the IANA special-purpose registries mark as not globally reachable, and for multicast). |
@@ -3575,7 +3575,7 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/cdp` | The Chrome DevTools Protocol. |
 | `std/filepath` | The operating system's paths, as `std/path` handles slash-separated ones: `clean`, `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`, plus `volume` and `is_separator`. |
 | `std/path` | Slash-separated path manipulation for module paths, URLs and other paths that are not the operating system's: `clean` (lexical, resolving `.` and `..`), `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`. |
-| `std/sync` | `Mutex` with `lock`, `try_lock`, `unlock` and `locked`. |
+| `std/sync` | `Mutex` with `lock`, `try_lock`, `unlock` and `locked`, and `send_unless` and `ask` for a request to a green thread that may end. |
 | `std/retry` | `Policy` with attempts, base, multiplier, maximum delay, `Jitter` (`None`, `Full`, `Equal`, `Decorrelated`), a deadline, a seeded `Rng` and a cancel token. |
 | `std/ratelimit` | `Bucket` (token bucket in exact nanosecond units) with `allow`, `allow_n`, `reserve`, `wait` and `set_rate`. |
 | `std/singleflight` | `Group[K, V]` with `do`, `do_shared`, `forget` and `in_flight`, which run one call per key while the others wait for its result. |

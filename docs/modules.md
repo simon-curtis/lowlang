@@ -123,6 +123,7 @@ On Windows they fail with `Unsupported` and `child_usage` is `none`.
 - `Guard` and `Lease` (`guard`, `enter`, `retire`), the shared state that makes a closed descriptor fail with `NotConnected` instead of reaching a reused descriptor.
 - A buffered `Reader` over a stream or, with `bytes_reader`, over a buffer, with `read_line`, `read_exact`, `read_up_to`, `read_some`, `read_byte`, `buffered` and `fill`.
 - `write_all`, `read_all`, `buffer(n)`, `copy`, and the fixed-width integer codec in both byte orders.
+- A `Cursor` over a buffer (`cursor`, `take`, `take_u8`, `take_be16`, `take_prefixed`, `left`, `position`, `remaining`, `finish`), which fails with `Error` on a short read, and `put_prefixed`, which appends bytes behind a big-endian length of `width` bytes.
 
 | Operation | Functions |
 | --- | --- |
@@ -878,7 +879,7 @@ A visitor who has never held a value in `Session.values` adds no session entry t
 
 ## std/tls
 
-`client`, `server` and `dial` return a droppable `Session` that sends `close_notify` and closes the stream beneath it when released. Its `handle` is the shared `*SessionHandle` holding `protocol`, `version`, `group`, `suite`, `cipher_suite` and `peer_certificates`. `client_handle` and `server_handle` return the view alone, and `read_on`, `write_on`, `close_on` and `stream_on` operate on it.
+`client`, `server` and `dial` return a droppable `Session` that sends `close_notify` and closes the stream beneath it when released. Its `handle` is the shared `*SessionHandle` holding `protocol`, `version`, `group`, `suite`, `cipher_suite` and `peer_certificates`. `client_handle` and `server_handle` return the view alone, `client_for` is `client_handle` with `server_name` defaulting to a host through `for_host`, and `read_on`, `write_on`, `close_on` and `stream_on` operate on it.
 
 `quic_client` and `quic_server` run the TLS 1.3 handshake of RFC 9001 and return a `QuicResult`. They work through a `QuicTransport` of callbacks. The callbacks send and receive handshake bytes per `Level` and install each `QuicSecret`. `suite_hash`, `key_size`, `cipher` and `expand_label` derive keys for a `Suite`.
 
@@ -2333,6 +2334,8 @@ The volume rules are the private `volume_length` in `volume_windows.low`. `volum
 | `Barrier` | `wait_barrier` | |
 | `OnceValue[T]` | | |
 | `ErrorGroup[E]` | | Its `go` blocks while `limit` tasks run, and its `join` returns the first error. |
+
+`send_unless` sends on a channel unless a `gone` channel closes first, and `ask` sends a command and waits for its reply the same way. Both reach a green thread that owns the channel and closes `gone` when it ends.
 
 All are built on channels, so a waiting green thread parks instead of spinning.
 
