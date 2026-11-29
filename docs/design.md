@@ -1896,7 +1896,7 @@ An `examples` directory is never a module. Importing a path with an `examples` s
 
 A file whose name, after removing `.low` or its operating system or architecture suffix, ends in `_test` is a test file: `split_test.low`, `split_test_linux.low` and `split_test_wasm32.low`.
 
-A test file belongs to its module only in a test build of that module. Every other build leaves it out, so `low build`, `low run`, `low dev`, `low asm`, `low ir`, `low lint`, `low doc` and `low names`, and every module that a tested module imports, never read it. The language server reads a test file only for its own analysis of that file.
+A test file belongs to its module only in a test build of that module. Every other build leaves it out, so `low build`, `low run`, `low dev`, `low asm`, `low ir`, `low lint`, `low doc` and `low names` of another file, and every module that a tested module imports, never read it. The language server and `low names` read a test file only for their own analysis of that file.
 
 A test is a top-level `fn test_<name>(t: *testing.T)` in a test file. Here `testing` is the name the file imports `std/testing` under. Inside `std/testing` the parameter type is `*T`.
 
@@ -2286,7 +2286,9 @@ A module's `path` is the path it is imported by: the source for the modules dire
 
 #### low names output
 
-`low names file.low` type-checks the program and prints one JSON array of every name the file mentions. The website build highlights and links every snippet from it.
+`low names file.low` type-checks the file with what it belongs to and prints one JSON array of every name the file mentions. The website build highlights and links every snippet from it.
+
+A test file is checked with its module's tests. A file below its project root that declares `main`, or no function, constant, struct or enum, is checked alone, unless its directory is a program its project's `build.low` declares. Any other file is checked with the program at its project root when that root holds sources, and with its module otherwise. A file outside any project is checked alone. The language server checks a file it opens the same way.
 
 | Key | Holds |
 | --- | --- |
@@ -2312,7 +2314,7 @@ A program that does not check prints the error and exits with status 1. `--targe
 | `module.Type.member` | A field of a struct or a variant of an enum. |
 | `file.low:line:col` | The definition of the name at that place. With no column, or with a column that is on no name, it is the definition around the line. |
 
-A module is a directory such as `compiler/check`, `std/name`, or an import path of the project of the current directory, such as a dependency's module. The module and its imports are type-checked, so the command does not need a `main`.
+A module is a directory such as `compiler/check`, `std/name`, or an import path of the project of the current directory, such as a dependency's module. The module and its imports are type-checked, so the command does not need a `main`. On Windows a path may separate its parts with `\` and write its drive letter in either case.
 
 The text output has these sections, in this order.
 
