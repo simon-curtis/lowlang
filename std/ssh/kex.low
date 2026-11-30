@@ -3,6 +3,7 @@ import std/crypto/ecdsa
 import std/crypto/hash
 import std/crypto/mlkem
 import std/crypto/rsa
+import std/crypto/sntrup761
 import std/crypto/x25519
 import std/io
 import std/ssh/wire
@@ -12,7 +13,12 @@ enum KexKind {
     Curve25519
     Ecdh(curve: ecdsa.Curve)
     Dh(bits: i64)
-    Hybrid
+    Hybrid(kem: Kem)
+}
+
+enum Kem {
+    MlKem768
+    Sntrup761
 }
 
 struct KexSpec {
@@ -23,7 +29,9 @@ struct KexSpec {
 
 fn kex_spec(name: str) -> KexSpec? {
     match name {
-        "mlkem768x25519-sha256" => KexSpec { name, kind: KexKind.Hybrid, hash: hash.sha256() }
+        "mlkem768x25519-sha256" => KexSpec { name, kind: KexKind.Hybrid(Kem.MlKem768), hash: hash.sha256() }
+        "sntrup761x25519-sha512" => KexSpec { name, kind: KexKind.Hybrid(Kem.Sntrup761), hash: hash.sha512() }
+        "sntrup761x25519-sha512@openssh.com" => KexSpec { name, kind: KexKind.Hybrid(Kem.Sntrup761), hash: hash.sha512() }
         "curve25519-sha256" => KexSpec { name, kind: KexKind.Curve25519, hash: hash.sha256() }
         "curve25519-sha256@libssh.org" => KexSpec { name, kind: KexKind.Curve25519, hash: hash.sha256() }
         "ecdh-sha2-nistp256" => KexSpec { name, kind: KexKind.Ecdh(ecdsa.Curve.P256), hash: hash.sha256() }
@@ -52,6 +60,63 @@ struct ServerKex {
 
 struct Shared {
     k: u8[]
+}
+
+struct KemKeys {
+    encapsulation: u8[]
+    decapsulation: u8[]
+}
+
+struct KemSent {
+    ciphertext: u8[]
+    shared: u8[]
+}
+
+fn encapsulation_len(kem: Kem) -> i64 {
+    match kem {
+        MlKem768 => 1184
+        Sntrup761 => 1158
+    }
+}
+
+fn ciphertext_len(kem: Kem) -> i64 {
+    match kem {
+        MlKem768 => 1088
+        Sntrup761 => 1039
+    }
+}
+
+fn kem_generate(kem: Kem) -> KemKeys {
+    match kem {
+        MlKem768 => {
+            let keys = mlkem.generate(mlkem.Level.Kem768)
+            KemKeys { encapsulation: keys.encapsulation, decapsulation: keys.decapsulation }
+        }
+        Sntrup761 => {
+            let keys = sntrup761.generate()
+            KemKeys { encapsulation: keys.encapsulation, decapsulation: keys.decapsulation }
+        }
+    }
+}
+
+fn kem_encapsulate(kem: Kem, encapsulation: u8[]) -> KemSent ! Error {
+    match kem {
+        MlKem768 => {
+            let sent = mlkem.encapsulate(mlkem.Level.Kem768, encapsulation) or fail KeyExchange
+            KemSent { ciphertext: sent.ciphertext, shared: sent.shared }
+        }
+        Sntrup761 => {
+            let sent = sntrup761.encapsulate(encapsulation) or fail KeyExchange
+            KemSent { ciphertext: sent.ciphertext, shared: sent.shared }
+        }
+    }
+}
+
+fn kem_decapsulate(kem: Kem, decapsulation: u8[], ciphertext: u8[]) -> u8[] ! Error {
+    match kem {
+        MlKem768 => mlkem.decapsulate(mlkem.Level.Kem768, decapsulation, ciphertext) or fail KeyExchange
+        Sntrup761 => sntrup761.decapsulate(decapsulation, ciphertext) or fail KeyExchange
+    }
 }
 
 fn dh_prime(bits: i64) -> u8[] {
@@ -121,8 +186,8 @@ fn client_start(spec: KexSpec) -> ClientKex ! Error {
             let field = rsa.mod_pow([2], secret, prime) catch Io
             ClientKex { spec, field: trimmed(field), secret, kem_secret: [] }
         }
-        Hybrid => {
-            let keys = mlkem.generate(mlkem.Level.Kem768)
+        Hybrid(kem) => {
+            let keys = kem_generate(kem)
             let secret = x25519.generate()
             var field: u8[] = []
             io.append(mut field, keys.encapsulation)
@@ -166,13 +231,14 @@ fn client_finish(c: ClientKex, server_field: u8[]) -> Shared ! Error {
             let secret = rsa.mod_pow(server_field, c.secret, prime) or fail KeyExchange
             Shared { k: mpint_bytes(secret) }
         }
-        Hybrid => {
-            if server_field.len != 1088 + 32 {
+        Hybrid(kem) => {
+            let split = ciphertext_len(kem)
+            if server_field.len != split + 32 {
                 fail KeyExchange
             }
-            let kem = mlkem.decapsulate(mlkem.Level.Kem768, c.kem_secret, server_field[..1088]) or fail KeyExchange
-            let classic = x25519.shared(c.secret, server_field[1088..]) or fail KeyExchange
-            Shared { k: hybrid_secret(kem, classic, c.spec.hash) }
+            let quantum = kem_decapsulate(kem, c.kem_secret, server_field[..split])?
+            let classic = x25519.shared(c.secret, server_field[split..]) or fail KeyExchange
+            Shared { k: hybrid_secret(quantum, classic, c.spec.hash) }
         }
     }
 }
@@ -200,13 +266,14 @@ fn server_respond(spec: KexSpec, client_field: u8[]) -> ServerKex ! Error {
             let shared = rsa.mod_pow(client_field, secret, prime) or fail KeyExchange
             ServerKex { field: trimmed(field), shared: mpint_bytes(shared) }
         }
-        Hybrid => {
-            if client_field.len != 1184 + 32 {
+        Hybrid(kem) => {
+            let split = encapsulation_len(kem)
+            if client_field.len != split + 32 {
                 fail KeyExchange
             }
-            let encapsulated = mlkem.encapsulate(mlkem.Level.Kem768, client_field[..1184]) or fail KeyExchange
+            let encapsulated = kem_encapsulate(kem, client_field[..split])?
             let secret = x25519.generate()
-            let classic = x25519.shared(secret, client_field[1184..]) or fail KeyExchange
+            let classic = x25519.shared(secret, client_field[split..]) or fail KeyExchange
             var field: u8[] = []
             io.append(mut field, encapsulated.ciphertext)
             io.append(mut field, x25519.public_key(secret))
