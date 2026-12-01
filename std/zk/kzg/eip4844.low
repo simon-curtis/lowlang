@@ -1,0 +1,359 @@
+import std/crypto/bls12381
+import std/crypto/hash
+import std/crypto/limb
+import std/crypto/nistec
+import std/crypto/pairing
+import std/io
+import std/text
+
+/// The trusted setup and evaluation domain of EIP-4844 blobs: 4096 elements of the scalar field of BLS12-381.
+///
+/// A `BlobSetup` holds its curve, which holds scratch space, so it is not safe for concurrent use.
+pub struct BlobSetup {
+    /// The curve, BLS12-381.
+    pub curve: *pairing.Curve
+    /// The part of the setup that verification uses.
+    pub verifier: Verifier
+    lagrange: pairing.Point[]
+    roots: u64[][]
+    width_inverse: u64[]
+}
+
+/// The proof of a blob at a point, with the value of the blob's polynomial there.
+pub struct BlobOpening {
+    /// The 48-byte compressed proof.
+    pub proof: u8[]
+    /// The 32-byte big-endian value `y`.
+    pub value: u8[]
+}
+
+/// The number of field elements of a blob.
+pub const field_elements_per_blob: i64 = 4096
+
+/// The number of bytes of a blob.
+pub const bytes_per_blob: i64 = 131072
+
+const domain_bits: i64 = 12
+
+fn reverse_bits(value: i64) -> i64 {
+    var out = 0
+    for k in 0..domain_bits {
+        out |= ((value >> k) & 1) << (domain_bits - 1 - k)
+    }
+    out
+}
+
+fn decode_line(line: str) -> u8[] ! Error {
+    text.decode_hex(text.trim(line)) or fail Malformed
+}
+
+fn decode_g1(c: *pairing.Curve, data: u8[]) -> pairing.Point ! Error {
+    if data.len != 48 {
+        fail Size
+    }
+    bls12381.decode_g1(c, data) or fail Point
+}
+
+fn decode_g2(c: *pairing.Curve, data: u8[]) -> pairing.Point ! Error {
+    if data.len != 96 {
+        fail Size
+    }
+    bls12381.decode_g2(c, data) or fail Point
+}
+
+fn small(f: *nistec.Field, value: u64) -> u64[] {
+    let out = nistec.element(f)
+    out[0] = value
+    nistec.to_mont(f, out, out)
+    out
+}
+
+fn root_of_unity(f: *nistec.Field) -> u64[] {
+    let exponent = nistec.element(f)
+    __memmove(exponent, f.m)
+    exponent[0] -= 1
+    for i in 0..exponent.len {
+        exponent[i] = exponent[i] >> u64(domain_bits)
+        if i + 1 < exponent.len {
+            exponent[i] |= exponent[i + 1] << u64(64 - domain_bits)
+        }
+    }
+    let out = nistec.element(f)
+    nistec.power(f, out, small(f, 7), exponent)
+    out
+}
+
+/// Returns the setup of the file `contents` in the format of `trusted_setup.txt` of the Ethereum consensus specification and c-kzg-4844.
+///
+/// The file starts with the number of `G1` points (4096) and the number of `G2` points, then holds the `G1` points of the Lagrange basis in the natural order of the roots of unity, then the `G2` points `tau^i H`, as hex of the 48-byte and 96-byte compressed encodings, one per line. Lines after the second `G2` point are not read. Every `G1` point and `tau H` are checked to lie on the curve and in the subgroup, and the first `G2` point must be the generator. Fails with `Truncated`, `Malformed`, `Size` for a line of the wrong length and `Point`.
+pub fn blob_setup_from_text(contents: str) -> BlobSetup ! Error {
+    let c = pairing.bls12_381()
+    let lines = text.lines(contents)
+    if lines.len < 2 {
+        fail Truncated
+    }
+    let g1_count = text.parse_int(text.trim(lines[0])) or fail Malformed
+    let g2_count = text.parse_int(text.trim(lines[1])) or fail Malformed
+    if g1_count != field_elements_per_blob || g2_count < 2 {
+        fail Malformed
+    }
+    if lines.len < 4 + g1_count {
+        fail Truncated
+    }
+    var natural: pairing.Point[] = []
+    for i in 0..g1_count {
+        natural.push(decode_g1(c, decode_line(lines[2 + i])?)?)
+    }
+    let first = decode_g2(c, decode_line(lines[2 + g1_count])?)?
+    if !pairing.equal(c, first, c.g2) {
+        fail Malformed
+    }
+    let tau_g2 = decode_g2(c, decode_line(lines[3 + g1_count])?)?
+
+    let f = c.fr
+    let omega = root_of_unity(f)
+    var powers: u64[][] = []
+    let power = nistec.element(f)
+    __memmove(power, f.one)
+    for _ in 0..field_elements_per_blob {
+        let next = nistec.element(f)
+        __memmove(next, power)
+        powers.push(next)
+        nistec.mul(f, power, power, omega)
+    }
+    var lagrange: pairing.Point[] = []
+    var roots: u64[][] = []
+    for i in 0..field_elements_per_blob {
+        lagrange.push(natural[reverse_bits(i)])
+        roots.push(powers[reverse_bits(i)])
+    }
+    let width_inverse = nistec.element(f)
+    nistec.invert(f, width_inverse, small(f, u64(field_elements_per_blob)))
+    BlobSetup { curve: c, verifier: Verifier { tau_g2 }, lagrange, roots, width_inverse }
+}
+
+fn field_element(f: *nistec.Field, data: u8[]) -> u64[] ! Error {
+    if data.len != 32 {
+        fail Size
+    }
+    montgomery(f, limb.from_bytes(data, f.m.len))
+}
+
+fn field_bytes(f: *nistec.Field, a: u64[]) -> u8[] {
+    nistec.encode(plain(f, a))
+}
+
+fn blob_polynomial(s: BlobSetup, blob: u8[]) -> u64[][] ! Error {
+    if blob.len != bytes_per_blob {
+        fail Size
+    }
+    var out: u64[][] = []
+    for i in 0..field_elements_per_blob {
+        out.push(field_element(s.curve.fr, blob[i * 32..(i + 1) * 32])?)
+    }
+    out
+}
+
+fn batch_inverse(f: *nistec.Field, values: u64[][]) -> u64[][] {
+    var prefix: u64[][] = []
+    let product = nistec.element(f)
+    __memmove(product, f.one)
+    for v in values {
+        let copy = nistec.element(f)
+        __memmove(copy, product)
+        prefix.push(copy)
+        nistec.mul(f, product, product, v)
+    }
+    let inverse = nistec.element(f)
+    nistec.invert(f, inverse, product)
+    let out: u64[][] = __make(values.len)
+    var i = values.len - 1
+    for i >= 0 {
+        let entry = nistec.element(f)
+        nistec.mul(f, entry, inverse, prefix[i])
+        out[i] = entry
+        nistec.mul(f, inverse, inverse, values[i])
+        i -= 1
+    }
+    out
+}
+
+fn evaluate_polynomial(s: BlobSetup, polynomial: u64[][], z: u64[]) -> u64[] {
+    let f = s.curve.fr
+    var differences: u64[][] = []
+    for i in 0..polynomial.len {
+        let difference = nistec.element(f)
+        nistec.sub(f, difference, z, s.roots[i])
+        if limb.is_zero(difference) {
+            return polynomial[i]
+        }
+        differences.push(difference)
+    }
+    let inverses = batch_inverse(f, differences)
+    let sum = nistec.element(f)
+    let t = nistec.element(f)
+    for i in 0..polynomial.len {
+        nistec.mul(f, t, polynomial[i], s.roots[i])
+        nistec.mul(f, t, t, inverses[i])
+        nistec.add(f, sum, sum, t)
+    }
+    nistec.power(f, t, z, [u64(field_elements_per_blob)])
+    nistec.sub(f, t, t, f.one)
+    nistec.mul(f, sum, sum, t)
+    nistec.mul(f, sum, sum, s.width_inverse)
+    sum
+}
+
+fn quotient_polynomial(s: BlobSetup, polynomial: u64[][], z: u64[], y: u64[]) -> u64[][] {
+    let f = s.curve.fr
+    let n = polynomial.len
+    var inside = -1
+    var denominators: u64[][] = []
+    for i in 0..n {
+        let d = nistec.element(f)
+        nistec.sub(f, d, s.roots[i], z)
+        if limb.is_zero(d) {
+            inside = i
+            __memmove(d, f.one)
+        }
+        denominators.push(d)
+    }
+    let inverses = batch_inverse(f, denominators)
+    var out: u64[][] = []
+    let weighted = nistec.element(f)
+    let t = nistec.element(f)
+    for i in 0..n {
+        let q = nistec.element(f)
+        if i != inside {
+            nistec.sub(f, t, polynomial[i], y)
+            nistec.mul(f, q, t, inverses[i])
+            nistec.mul(f, t, q, s.roots[i])
+            nistec.add(f, weighted, weighted, t)
+        }
+        out.push(q)
+    }
+    if inside >= 0 {
+        nistec.invert(f, t, z)
+        nistec.mul(f, t, weighted, t)
+        nistec.sub(f, out[inside], out[inside], t)
+    }
+    out
+}
+
+fn lincomb(s: BlobSetup, values: u64[][]) -> pairing.Point {
+    pairing.msm(s.curve, s.lagrange, plains(s.curve.fr, values))
+}
+
+fn big_endian(value: i64, width: i64) -> u8[] {
+    let out: u8[] = __make(width)
+    for k in 0..8 {
+        out[width - 1 - k] = u8((value >> (8 * k)) & 255)
+    }
+    out
+}
+
+fn hash_to_field(f: *nistec.Field, data: u8[]) -> u64[] {
+    nistec.reduce_mont(f, hash.sum(hash.sha256(), data))
+}
+
+fn evaluation_challenge(f: *nistec.Field, blob: u8[], commitment: u8[]) -> u64[] {
+    var data = bytes("FSBLOBVERIFY_V1_")
+    io.append(mut data, big_endian(field_elements_per_blob, 16))
+    io.append(mut data, blob)
+    io.append(mut data, commitment)
+    hash_to_field(f, data)
+}
+
+fn batch_challenge(f: *nistec.Field, commitments: u8[][], zs: u8[][], ys: u8[][], proofs: u8[][]) -> u64[] {
+    var data = bytes("RCKZGBATCH___V1_")
+    io.append(mut data, big_endian(field_elements_per_blob, 8))
+    io.append(mut data, big_endian(commitments.len, 8))
+    for i in 0..commitments.len {
+        io.append(mut data, commitments[i])
+        io.append(mut data, zs[i])
+        io.append(mut data, ys[i])
+        io.append(mut data, proofs[i])
+    }
+    hash_to_field(f, data)
+}
+
+fn opening_at(s: BlobSetup, polynomial: u64[][], z: u64[]) -> BlobOpening {
+    let y = evaluate_polynomial(s, polynomial, z)
+    let proof = lincomb(s, quotient_polynomial(s, polynomial, z, y))
+    BlobOpening { proof: bls12381.compress_g1(s.curve, proof), value: field_bytes(s.curve.fr, y) }
+}
+
+fn verified(s: BlobSetup, commitment: pairing.Point, z: u64[], y: u64[], proof: pairing.Point) -> bool {
+    let f = s.curve.fr
+    verify(s.curve, s.verifier, commitment, plain(f, z), plain(f, y), proof)
+}
+
+/// Returns the 48-byte commitment to the polynomial whose values at the evaluation domain are the 4096 elements of `blob`, as `blob_to_kzg_commitment` of the specification.
+///
+/// Each 32 bytes of the blob are a big-endian element below `r`. Fails with `Size` for a blob of another length and `Scalar` for an element not below `r`.
+pub fn blob_to_commitment(s: BlobSetup, blob: u8[]) -> u8[] ! Error {
+    let polynomial = blob_polynomial(s, blob)?
+    bls12381.compress_g1(s.curve, lincomb(s, polynomial))
+}
+
+/// Returns the proof of the blob's polynomial at the 32-byte big-endian point `z`, with the value there, as `compute_kzg_proof` of the specification. Fails as `blob_to_commitment` does, and with `Size` or `Scalar` for `z`.
+pub fn compute_proof(s: BlobSetup, blob: u8[], z: u8[]) -> BlobOpening ! Error {
+    let polynomial = blob_polynomial(s, blob)?
+    opening_at(s, polynomial, field_element(s.curve.fr, z)?)
+}
+
+/// Returns the proof for `blob` and its 48-byte `commitment` at the challenge derived from both, as `compute_blob_kzg_proof` of the specification. Fails as `blob_to_commitment` does, and with `Size` or `Point` for a commitment that does not decode.
+pub fn compute_blob_proof(s: BlobSetup, blob: u8[], commitment: u8[]) -> u8[] ! Error {
+    let polynomial = blob_polynomial(s, blob)?
+    decode_g1(s.curve, commitment)?
+    let challenge = evaluation_challenge(s.curve.fr, blob, commitment)
+    opening_at(s, polynomial, challenge).proof
+}
+
+/// Returns whether `proof` shows that the polynomial committed to by `commitment` has the value `y` at `z`, as `verify_kzg_proof` of the specification.
+///
+/// The commitment and proof are 48-byte compressed points and `z` and `y` 32-byte big-endian elements; an input that does not decode fails with `Size`, `Point` or `Scalar`, which is distinct from a proof that does not verify. The running time depends on the inputs, which are public.
+pub fn verify_proof(s: BlobSetup, commitment: u8[], z: u8[], y: u8[], proof: u8[]) -> bool ! Error {
+    let commitment_point = decode_g1(s.curve, commitment)?
+    let proof_point = decode_g1(s.curve, proof)?
+    let point = field_element(s.curve.fr, z)?
+    let value = field_element(s.curve.fr, y)?
+    verified(s, commitment_point, point, value, proof_point)
+}
+
+/// Returns whether `proof` is a proof for `blob` and `commitment` at the challenge derived from both, as `verify_blob_kzg_proof` of the specification. Fails as `verify_proof` and `blob_to_commitment` do.
+pub fn verify_blob_proof(s: BlobSetup, blob: u8[], commitment: u8[], proof: u8[]) -> bool ! Error {
+    let polynomial = blob_polynomial(s, blob)?
+    let commitment_point = decode_g1(s.curve, commitment)?
+    let proof_point = decode_g1(s.curve, proof)?
+    let challenge = evaluation_challenge(s.curve.fr, blob, commitment)
+    verified(s, commitment_point, challenge, evaluate_polynomial(s, polynomial, challenge), proof_point)
+}
+
+/// Returns whether every `proofs[i]` is a proof for `blobs[i]` and `commitments[i]`, as `verify_blob_kzg_proof_batch` of the specification, with the random combination derived by hashing the inputs. Fails with `Length` when the lists differ in length and as `verify_blob_proof` does. An empty batch is valid.
+pub fn verify_blob_proof_batch(s: BlobSetup, blobs: u8[][], commitments: u8[][], proofs: u8[][]) -> bool ! Error {
+    let n = blobs.len
+    if commitments.len != n || proofs.len != n {
+        fail Length
+    }
+    let f = s.curve.fr
+    var commitment_points: pairing.Point[] = []
+    var proof_points: pairing.Point[] = []
+    var zs: u64[][] = []
+    var ys: u64[][] = []
+    var z_bytes: u8[][] = []
+    var y_bytes: u8[][] = []
+    for i in 0..n {
+        let polynomial = blob_polynomial(s, blobs[i])?
+        commitment_points.push(decode_g1(s.curve, commitments[i])?)
+        proof_points.push(decode_g1(s.curve, proofs[i])?)
+        let z = evaluation_challenge(f, blobs[i], commitments[i])
+        let y = evaluate_polynomial(s, polynomial, z)
+        zs.push(plain(f, z))
+        ys.push(plain(f, y))
+        z_bytes.push(field_bytes(f, z))
+        y_bytes.push(field_bytes(f, y))
+    }
+    let combination = batch_challenge(f, commitments, z_bytes, y_bytes, proofs)
+    verify_batch(s.curve, s.verifier, commitment_points, zs, ys, proof_points, plain(f, combination))
+}

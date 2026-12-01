@@ -1,0 +1,223 @@
+import std/crypto/limb
+import std/crypto/nistec
+import std/crypto/pairing
+
+/// The ways a commitment operation, setup file or blob is rejected.
+pub enum Error {
+    /// A file ends before its declared contents.
+    Truncated
+    /// A file does not start with the magic bytes of its format.
+    Magic
+    /// A file has a version or section this module does not read.
+    Unsupported
+    /// A file or setup is inconsistent: a section is missing, a count is wrong, a number is malformed or the prime is not the curve's.
+    Malformed
+    /// A polynomial, blob or encoding does not fit its size.
+    Size
+    /// The lists of a batch have different lengths.
+    Length
+    /// A point is not on its curve or not in the subgroup of order `r`, or its encoding is not canonical.
+    Point
+    /// A scalar is not below the group order `r`.
+    Scalar
+}
+
+/// What a verifier needs of a setup: `tau H` for the generator `H` of `G2`.
+pub struct Verifier {
+    /// `tau H`.
+    pub tau_g2: pairing.Point
+}
+
+/// A structured reference string in the monomial basis: `tau^i G` for `i` below `g1.len`, with `G` the generator of `G1`.
+pub struct Srs {
+    /// `tau^i G` for `i = 0, 1, ...`.
+    pub g1: pairing.Point[]
+    /// The part of the setup a verifier uses.
+    pub verifier: Verifier
+}
+
+/// The value of a committed polynomial at a point, with the proof of it.
+pub struct Opening {
+    /// The value `p(z)`, a plain integer below `r`, least significant limb first.
+    pub value: u64[]
+    /// The proof, `(p(tau) - p(z)) / (tau - z) G`.
+    pub proof: pairing.Point
+}
+
+fn montgomery(f: *nistec.Field, value: u64[]) -> u64[] ! Error {
+    if value.len > f.m.len {
+        fail Scalar
+    }
+    let out = nistec.element(f)
+    __memmove(out, value)
+    if !nistec.below(out, f.m) {
+        fail Scalar
+    }
+    nistec.to_mont(f, out, out)
+    out
+}
+
+fn montgomeries(f: *nistec.Field, values: u64[][]) -> u64[][] ! Error {
+    var out: u64[][] = []
+    for v in values {
+        out.push(montgomery(f, v)?)
+    }
+    out
+}
+
+fn plain(f: *nistec.Field, a: u64[]) -> u64[] {
+    let out = nistec.element(f)
+    nistec.from_mont(f, out, a)
+    out
+}
+
+fn plains(f: *nistec.Field, values: u64[][]) -> u64[][] {
+    var out: u64[][] = []
+    for v in values {
+        out.push(plain(f, v))
+    }
+    out
+}
+
+/// Returns the setup for the secret `tau`, a plain integer below `r`, with `size` powers in `G1`. Whoever knows `tau` can open a commitment to any value, so it is for tests and for parties that trust one another.
+///
+/// Fails with `Scalar` when `tau` is not below `r`. Every multiplication goes through the constant-time `pairing.mul`.
+pub fn srs_from_tau(c: *pairing.Curve, size: i64, tau: u64[]) -> Srs ! Error {
+    let f = c.fr
+    let t = montgomery(f, tau)?
+    var points: pairing.Point[] = []
+    let power = nistec.element(f)
+    __memmove(power, f.one)
+    for _ in 0..size {
+        let k = plain(f, power)
+        points.push(pairing.mul(c, c.g1, k))
+        limb.clear(k)
+        nistec.mul(f, power, power, t)
+    }
+    limb.clear(power)
+    limb.clear(t)
+    Srs { g1: points, verifier: Verifier { tau_g2: pairing.mul(c, c.g2, tau) } }
+}
+
+fn committed(c: *pairing.Curve, srs: Srs, coefficients: u64[][], secret: bool) -> pairing.Point ! Error {
+    if coefficients.len > srs.g1.len {
+        fail Size
+    }
+    var scalars: u64[][] = []
+    for v in coefficients {
+        let m = montgomery(c.fr, v)?
+        scalars.push(plain(c.fr, m))
+        limb.clear(m)
+    }
+    let points = srs.g1[..coefficients.len]
+    if !secret {
+        return pairing.msm(c, points, scalars)
+    }
+    let out = pairing.msm_secret(c, points, scalars)
+    clear_all(scalars)
+    out
+}
+
+fn clear_all(values: u64[][]) {
+    for v in values {
+        limb.clear(v)
+    }
+}
+
+/// Returns the commitment `p(tau) G` to the polynomial whose coefficients, lowest degree first, are plain integers below `r`.
+///
+/// The running time depends on the coefficients, so it is for public polynomials. Fails with `Size` when there are more coefficients than the setup has powers and with `Scalar` for a coefficient not below `r`.
+pub fn commit(c: *pairing.Curve, srs: Srs, coefficients: u64[][]) -> pairing.Point ! Error {
+    committed(c, srs, coefficients, false)
+}
+
+/// Returns the commitment that `commit` returns, with a running time and memory accesses that depend only on the number of coefficients. Fails as `commit` does.
+pub fn commit_secret(c: *pairing.Curve, srs: Srs, coefficients: u64[][]) -> pairing.Point ! Error {
+    committed(c, srs, coefficients, true)
+}
+
+fn opened(c: *pairing.Curve, srs: Srs, coefficients: u64[][], z: u64[], secret: bool) -> Opening ! Error {
+    let f = c.fr
+    let a = montgomeries(f, coefficients)?
+    let point = montgomery(f, z)?
+    let quotient: u64[][] = __make(if a.len > 0 { a.len - 1 } else { 0 })
+    let carry = nistec.element(f)
+    var i = a.len - 1
+    for i >= 0 {
+        if i < a.len - 1 {
+            quotient[i] = plain(f, carry)
+            nistec.mul(f, carry, carry, point)
+        }
+        nistec.add(f, carry, carry, a[i])
+        i -= 1
+    }
+    let proof = committed(c, srs, quotient, secret)?
+    let value = plain(f, carry)
+    for values in [a, quotient, [carry, point]] {
+        clear_all(values)
+    }
+    Opening { value, proof }
+}
+
+/// Returns the value of the polynomial at `z`, a plain integer below `r`, and the proof of it: the commitment to the quotient `(p(x) - p(z)) / (x - z)`, found by synthetic division.
+///
+/// The running time depends on the coefficients, so it is for public polynomials. Fails as `commit` does, and with `Scalar` when `z` is not below `r`.
+pub fn open(c: *pairing.Curve, srs: Srs, coefficients: u64[][], z: u64[]) -> Opening ! Error {
+    opened(c, srs, coefficients, z, false)
+}
+
+/// Returns the opening that `open` returns, with a running time and memory accesses that depend only on the number of coefficients. Fails as `open` does.
+pub fn open_secret(c: *pairing.Curve, srs: Srs, coefficients: u64[][], z: u64[]) -> Opening ! Error {
+    opened(c, srs, coefficients, z, true)
+}
+
+/// Returns whether `proof` shows that the polynomial committed to by `commitment` has the value `y` at `z`, both plain integers.
+///
+/// It checks `e(C - y G + z proof, H) = e(proof, tau H)` as one product of two pairings. It is false when `z` or `y` is not below `r` or a point is not on its curve and in the subgroup of order `r`. Everything it reads is public, and its running time depends on it.
+pub fn verify(c: *pairing.Curve, v: Verifier, commitment: pairing.Point, z: u64[], y: u64[], proof: pairing.Point) -> bool {
+    let f = c.fr
+    montgomery(f, z) or return false
+    montgomery(f, y) or return false
+    if !pairing.in_subgroup(c, commitment) || !pairing.in_subgroup(c, proof) {
+        return false
+    }
+    let shifted = pairing.add(c, commitment, pairing.neg(c, pairing.mul_public(c, c.g1, y)))
+    let left = pairing.add(c, shifted, pairing.mul_public(c, proof, z))
+    pairing.check(c, [left, pairing.neg(c, proof)], [c.g2, v.tau_g2])
+}
+
+/// Returns whether every `proofs[i]` shows that the polynomial committed to by `commitments[i]` has the value `ys[i]` at `zs[i]`, with one product of two pairings for the whole list.
+///
+/// The openings are combined with the powers of `challenge`, a plain integer below `r` that the proofs' author must not be able to choose: derive it by hashing every commitment, point, value and proof, as `verify_blob_proof_batch` does. Fails with `Length` when the lists differ in length and with `Scalar` for a scalar not below `r`. An empty batch is valid.
+pub fn verify_batch(c: *pairing.Curve, v: Verifier, commitments: pairing.Point[], zs: u64[][], ys: u64[][], proofs: pairing.Point[], challenge: u64[]) -> bool ! Error {
+    let n = commitments.len
+    if zs.len != n || ys.len != n || proofs.len != n {
+        fail Length
+    }
+    let f = c.fr
+    let r = montgomery(f, challenge)?
+    let z = montgomeries(f, zs)?
+    let y = montgomeries(f, ys)?
+    for i in 0..n {
+        if !pairing.in_subgroup(c, commitments[i]) || !pairing.in_subgroup(c, proofs[i]) {
+            return false
+        }
+    }
+    var powers: u64[][] = []
+    var scaled: u64[][] = []
+    let power = nistec.element(f)
+    __memmove(power, f.one)
+    let y_sum = nistec.element(f)
+    let t = nistec.element(f)
+    for i in 0..n {
+        powers.push(plain(f, power))
+        nistec.mul(f, t, power, z[i])
+        scaled.push(plain(f, t))
+        nistec.mul(f, t, power, y[i])
+        nistec.add(f, y_sum, y_sum, t)
+        nistec.mul(f, power, power, r)
+    }
+    let shifted = pairing.add(c, pairing.msm(c, commitments, powers), pairing.neg(c, pairing.mul_public(c, c.g1, plain(f, y_sum))))
+    let left = pairing.add(c, shifted, pairing.msm(c, proofs, scaled))
+    pairing.check(c, [left, pairing.neg(c, pairing.msm(c, proofs, powers))], [c.g2, v.tau_g2])
+}
