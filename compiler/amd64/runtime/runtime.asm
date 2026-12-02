@@ -1431,6 +1431,11 @@ rt_alloc_small:
 	TLS_GET rax, TLS_G
 	cmp qword ptr [rax+G_REGION], 0
 	jne rt_region_alloc
+	cmp byte ptr [rip+rt_gc_mode], GC_EVERY
+	jne 8f
+	lea rdi, [rdx-1]
+	jmp rt_alloc_large
+8:
 	push rdx
 	push rsi
 	mov rdi, rdx

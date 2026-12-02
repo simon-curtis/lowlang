@@ -76,6 +76,9 @@ rt_gc_env:
 	cmp eax, 115
 	mov edx, GC_STRESS
 	cmove ecx, edx
+	cmp eax, 101
+	mov edx, GC_EVERY
+	cmove ecx, edx
 	mov byte ptr [rip+rt_gc_mode], cl
 	ret
 
@@ -90,8 +93,13 @@ rt_gc_set_threshold:
 	jmp 2f
 1:
 	cmp ecx, GC_STRESS
-	jne 2f
+	jne 3f
 	mov eax, STRESS_WORDS
+	jmp 2f
+3:
+	cmp ecx, GC_EVERY
+	jne 2f
+	xor eax, eax
 2:
 	mov [rip+rt_gc_threshold], rax
 	ret
