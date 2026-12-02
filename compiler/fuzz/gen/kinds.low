@@ -1,0 +1,723 @@
+import fuzz/choice
+import fuzz/model
+import std/slices
+
+struct Path {
+    expr: model.Expr
+    ty: *model.Type
+    root: str
+    key: str
+    writable: bool
+    aliased: bool
+}
+
+fn declare_types(g: *Generator) {
+    let struct_count = choice.range(g.src, 1, 3)
+    for i in 0..struct_count {
+        var fields: []model.Field = []
+        let count = choice.range(g.src, 1, 4)
+        for j in 0..count {
+            fields.push(model.Field { name: "m{j}", ty: field_type(g) })
+        }
+        let ty = new(model.Type { shape: model.Shape.Struct, name: "S{i}", fields })
+        g.structs.push(ty)
+        g.types.push(ty)
+    }
+    let enum_count = choice.range(g.src, 1, 2)
+    for i in 0..enum_count {
+        var variants: []model.Variant = []
+        let count = choice.range(g.src, 2, 4)
+        for j in 0..count {
+            variants.push(model.Variant { name: "K{i}{j}", fields: payload(g, j) })
+        }
+        let ty = new(model.Type { shape: model.Shape.Enum, name: "E{i}", variants })
+        g.enums.push(ty)
+        g.types.push(ty)
+    }
+    let favoured = choice.range(g.src, 2, 4)
+    for _ in 0..favoured {
+        g.favourites.push(composite(g))
+    }
+}
+
+fn payload(g: *Generator, variant: i64) -> []model.Field {
+    var fields: []model.Field = []
+    if variant == 0 {
+        return fields
+    }
+    let count = choice.intn(g.src, 3)
+    for k in 0..count {
+        fields.push(model.Field { name: "m{k}", ty: simple(g) })
+    }
+    fields
+}
+
+fn field_type(g: *Generator) -> *model.Type {
+    let n = choice.intn(g.src, 100)
+    if g.structs.len > 0 && n < 12 {
+        return choice.pick(g.src, g.structs)
+    }
+    if g.structs.len > 0 && n < 22 {
+        return model.pointer_to(choice.pick(g.src, g.structs))
+    }
+    match n {
+        < 55 => model.scalar(pick_kind(g, true))
+        < 70 => model.text_type()
+        < 88 => model.slice_of(model.scalar(pick_kind(g, true)))
+        _ => model.optional_of(model.scalar(pick_int(g)))
+    }
+}
+
+fn simple(g: *Generator) -> *model.Type {
+    let n = choice.intn(g.src, 100)
+    match n {
+        < 40 => model.scalar(pick_kind(g, true))
+        < 65 => model.text_type()
+        _ => choice.pick(g.src, g.structs)
+    }
+}
+
+fn key(g: *Generator) -> *model.Type {
+    if choice.chance(g.src, 30) {
+        return model.text_type()
+    }
+    model.scalar(choice.pick(g.src, [model.Kind.I64, model.Kind.U8, model.Kind.I32, model.Kind.U64]))
+}
+
+fn entry(g: *Generator) -> *model.Type {
+    let n = choice.intn(g.src, 100)
+    match n {
+        < 40 => model.scalar(pick_kind(g, true))
+        < 60 => model.text_type()
+        < 80 => choice.pick(g.src, g.structs)
+        _ => model.slice_of(model.scalar(pick_int(g)))
+    }
+}
+
+fn composite(g: *Generator) -> *model.Type {
+    let n = choice.intn(g.src, 100)
+    match n {
+        < 18 => model.text_type()
+        < 38 => choice.pick(g.src, g.structs)
+        < 50 => model.pointer_to(choice.pick(g.src, g.structs))
+        < 62 => choice.pick(g.src, g.enums)
+        < 74 => model.optional_of(simple(g))
+        < 90 => model.map_of(key(g), entry(g))
+        _ => model.slice_of(simple(g))
+    }
+}
+
+fn bears(ty: *model.Type) -> bool {
+    match ty.shape {
+        Scalar => false
+        Str => false
+        Slice => true
+        Pointer => true
+        Map => true
+        Optional => bears(model.element(ty))
+        Struct => ty.fields.any(fn(f) bears(f.ty))
+        Enum => ty.variants.any(fn(v) v.fields.any(fn(f) bears(f.ty)))
+    }
+}
+
+fn owned(e: model.Expr) -> bool {
+    match e {
+        SliceLit(_) => true
+        Reslice(_) => true
+        MapLit(_) => true
+        Construct(_) => true
+        Present(_) => true
+        Region(_) => true
+        StructLit(n) => n.values.all(fn(v) owned(v))
+        New(n) => owned(n.value)
+        _ => !bears(model.type_of(e))
+    }
+}
+
+fn paths(g: *Generator) -> []Path {
+    var out: []Path = []
+    for v in g.vars {
+        let root = Path { expr: read(v), ty: v.ty, root: v.name, key: v.name, writable: v.mutable && !v.locked, aliased: v.aliased }
+        out.push(root)
+        members(root, !v.locked, 2, mut out)
+    }
+    out
+}
+
+fn members(base: Path, unlocked: bool, depth: i64, mut out: []Path) {
+    let through = base.ty.shape == model.Shape.Pointer
+    if depth == 0 || (!through && base.ty.shape != model.Shape.Struct) {
+        return
+    }
+    for i, field in model.record(base.ty).fields {
+        let expr = model.Expr.Member(new(model.Member { base: base.expr, index: i }))
+        let p = Path { expr, ty: field.ty, root: base.root, key: "", writable: (base.writable || through) && unlocked, aliased: base.aliased }
+        out.push(p)
+        members(p, unlocked, depth - 1, mut out)
+    }
+}
+
+fn sources(g: *Generator, ty: *model.Type) -> []Path {
+    slices.filter(paths(g), fn(p: Path) -> bool { model.same_type(p.ty, ty) })
+}
+
+fn shaped(g: *Generator, shape: model.Shape) -> []Path {
+    slices.filter(paths(g), fn(p: Path) -> bool { p.ty.shape == shape })
+}
+
+fn writable(g: *Generator) -> []Path {
+    slices.filter(paths(g), fn(p: Path) -> bool { p.writable })
+}
+
+fn growable(g: *Generator) -> []Path {
+    slices.filter(paths(g), fn(p: Path) -> bool { model.is_slice(p.ty) && p.writable })
+}
+
+fn pushable(g: *Generator) -> []Path {
+    slices.filter(growable(g), fn(p: Path) -> bool { !p.aliased })
+}
+
+fn iterable(g: *Generator) -> []Path {
+    slices.filter(paths(g), fn(p: Path) -> bool {
+        model.is_slice(p.ty) || p.ty.shape == model.Shape.Str || p.ty.shape == model.Shape.Map
+    })
+}
+
+fn subjects(g: *Generator) -> []Path {
+    slices.filter(paths(g), fn(p: Path) -> bool { p.ty.shape == model.Shape.Enum || p.ty.shape == model.Shape.Optional })
+}
+
+fn open_maps(g: *Generator) -> []Path {
+    slices.filter(shaped(g, model.Shape.Map), fn(p: Path) -> bool { !locked(g, p.root) })
+}
+
+fn composites(g: *Generator) -> []Path {
+    slices.filter(paths(g), fn(p: Path) -> bool { !model.is_scalar(p.ty) })
+}
+
+fn use(p: Path) -> model.Expr {
+    model.clone_expr(p.expr)
+}
+
+fn take(g: *Generator, p: Path) -> model.Expr {
+    if bears(p.ty) {
+        set_aliased(g, p.root)
+    }
+    use(p)
+}
+
+fn texts() -> []str {
+    ["", "a", "ab", "low", "x y", "0", "Zz9"]
+}
+
+fn text_lit(g: *Generator) -> model.Expr {
+    model.Expr.StrLit(new(model.StrLit { text: choice.pick(g.src, texts()) }))
+}
+
+fn value_expr(g: *Generator, ty: *model.Type, depth: i64, typed: bool) -> model.Expr {
+    match ty.shape {
+        Scalar => expr(g, ty.kind, depth)
+        Slice => slice_expr(g, ty, depth, typed)
+        _ => composite_expr(g, ty, depth, typed)
+    }
+}
+
+fn any_expr(g: *Generator, ty: *model.Type, depth: i64) -> model.Expr {
+    value_expr(g, ty, depth, true)
+}
+
+fn composite_expr(g: *Generator, ty: *model.Type, depth: i64, typed: bool) -> model.Expr {
+    let found = sources(g, ty)
+    if found.len > 0 && choice.chance(g.src, 45) {
+        return take(g, choice.pick(g.src, found))
+    }
+    if depth <= 0 {
+        return built(g, ty, 0, typed)
+    }
+    let n = choice.intn(g.src, 10)
+    match n {
+        < 4 => built(g, ty, depth - 1, typed)
+        < 6 => {
+            let cond = expr(g, model.Kind.Bool, depth - 1)
+            let then = value_expr(g, ty, depth - 1, false)
+            let otherwise = value_expr(g, ty, depth - 1, false)
+            conditional(cond, then, otherwise)
+        }
+        < 7 => call(g, ty, depth - 1) ?? built(g, ty, depth - 1, typed)
+        _ => derived(g, ty, depth - 1) ?? built(g, ty, depth - 1, typed)
+    }
+}
+
+fn field_values(g: *Generator, fields: []model.Field, depth: i64) -> []model.Expr {
+    var values: []model.Expr = []
+    for field in fields {
+        values.push(value_expr(g, field.ty, depth, true))
+    }
+    values
+}
+
+fn built(g: *Generator, ty: *model.Type, depth: i64, typed: bool) -> model.Expr {
+    match ty.shape {
+        Str => text_expr(g, depth)
+        Struct => model.Expr.StructLit(new(model.StructLit { ty, values: field_values(g, ty.fields, depth) }))
+        Enum => {
+            let variant = choice.intn(g.src, ty.variants.len)
+            let args = field_values(g, ty.variants[variant].fields, depth)
+            model.Expr.Construct(new(model.Construct { ty, variant, args }))
+        }
+        Optional => {
+            if typed && choice.chance(g.src, 30) {
+                return model.Expr.Absent(new(model.Absent { ty }))
+            }
+            model.Expr.Present(new(model.Present { value: value_expr(g, model.element(ty), depth, false) }))
+        }
+        Pointer => model.Expr.New(new(model.New { value: value_expr(g, model.element(ty), depth, false) }))
+        Map => map_lit(g, ty, depth, typed)
+        _ => value_expr(g, ty, depth, typed)
+    }
+}
+
+fn text_expr(g: *Generator, depth: i64) -> model.Expr {
+    let n = choice.intn(g.src, 10)
+    if depth <= 0 || n < 4 {
+        return text_lit(g)
+    }
+    let found = sources(g, model.text_type())
+    if n < 8 || found.len == 0 {
+        return concat(g, depth)
+    }
+    reslice(g, take(g, choice.pick(g.src, found)))
+}
+
+fn concat(g: *Generator, depth: i64) -> model.Expr {
+    g.inline += 1
+    var parts: []model.Expr = []
+    let count = choice.range(g.src, 1, 3)
+    for _ in 0..count {
+        parts.push(part(g, depth - 1))
+    }
+    g.inline -= 1
+    model.Expr.Concat(new(model.Concat { parts }))
+}
+
+fn part(g: *Generator, depth: i64) -> model.Expr {
+    let n = choice.intn(g.src, 10)
+    match n {
+        < 3 => text_lit(g)
+        < 6 => value_expr(g, model.text_type(), depth, false)
+        < 9 => expr(g, pick_int(g), depth)
+        _ => expr(g, model.Kind.Bool, depth)
+    }
+}
+
+fn fixed_key(ty: *model.Type, n: i64) -> model.Expr {
+    if ty.shape == model.Shape.Str {
+        let known = texts()
+        return model.Expr.StrLit(new(model.StrLit { text: known[n % known.len] }))
+    }
+    lit_expr(ty.kind, u64(n))
+}
+
+fn key_expr(g: *Generator, ty: *model.Type) -> model.Expr {
+    if choice.chance(g.src, 75) {
+        return fixed_key(ty, choice.intn(g.src, 12))
+    }
+    value_expr(g, ty, 1, false)
+}
+
+fn map_lit(g: *Generator, ty: *model.Type, depth: i64, typed: bool) -> model.Expr {
+    var count = choice.range(g.src, 1, 4)
+    if typed && choice.chance(g.src, 15) {
+        count = 0
+    }
+    let first = choice.intn(g.src, 3)
+    var keys: []model.Expr = []
+    var values: []model.Expr = []
+    for i in 0..count {
+        keys.push(fixed_key(model.key_type(ty), first + i))
+        values.push(value_expr(g, model.element(ty), depth, typed))
+    }
+    model.Expr.MapLit(new(model.MapLit { ty, keys, values }))
+}
+
+fn derived(g: *Generator, ty: *model.Type, depth: i64) -> model.Expr? {
+    let first = choice.intn(g.src, 4)
+    for i in 0..4 {
+        let made = match (first + i) % 4 {
+            0 => unwrapped(g, ty, depth)
+            1 => looked_up(g, ty, depth)
+            2 => matched(g, ty, depth)
+            _ => dereferenced(g, ty)
+        }
+        if made != none {
+            return made
+        }
+    }
+    none
+}
+
+fn unwrapped(g: *Generator, ty: *model.Type, depth: i64) -> model.Expr? {
+    let found = sources(g, model.optional_of(ty))
+    if found.len == 0 {
+        return none
+    }
+    let base = take(g, choice.pick(g.src, found))
+    let fallback = value_expr(g, ty, depth, false)
+    model.Expr.Unwrap(new(model.Unwrap { base, fallback }))
+}
+
+fn looked_up(g: *Generator, ty: *model.Type, depth: i64) -> model.Expr? {
+    let found = slices.filter(shaped(g, model.Shape.Map), fn(p: Path) -> bool { model.same_type(model.element(p.ty), ty) })
+    if found.len == 0 {
+        return none
+    }
+    let p = choice.pick(g.src, found)
+    let lookup_key = key_expr(g, model.key_type(p.ty))
+    let fallback = value_expr(g, ty, depth, false)
+    model.Expr.Lookup(new(model.Lookup { base: use(p), key: lookup_key, fallback }))
+}
+
+fn dereferenced(g: *Generator, ty: *model.Type) -> model.Expr? {
+    if ty.shape != model.Shape.Struct {
+        return none
+    }
+    let found = sources(g, model.pointer_to(ty))
+    if found.len == 0 {
+        return none
+    }
+    model.Expr.Deref(new(model.Deref { base: take(g, choice.pick(g.src, found)) }))
+}
+
+fn arm_count(ty: *model.Type) -> i64 {
+    if ty.shape == model.Shape.Optional {
+        return 2
+    }
+    ty.variants.len
+}
+
+fn arm_fields(ty: *model.Type, arm: i64) -> []model.Field {
+    if ty.shape != model.Shape.Optional {
+        return ty.variants[arm].fields
+    }
+    var fields: []model.Field = []
+    if arm == 0 {
+        fields.push(model.Field { name: "", ty: model.element(ty) })
+    }
+    fields
+}
+
+fn bind_arm(g: *Generator, ty: *model.Type, arm: i64) -> []str {
+    var names: []str = []
+    for field in arm_fields(ty, arm) {
+        let name = fresh(g, "b")
+        g.vars.push(Variable { name, ty: field.ty, mutable: false, aliased: true })
+        names.push(name)
+    }
+    names
+}
+
+fn matched(g: *Generator, ty: *model.Type, depth: i64) -> model.Expr? {
+    let found = subjects(g)
+    if g.inline > 0 || found.len == 0 {
+        return none
+    }
+    let p = choice.pick(g.src, found)
+    var arms: []model.Arm = []
+    for arm in 0..arm_count(p.ty) {
+        let saved = g.vars.len
+        let names = bind_arm(g, p.ty, arm)
+        let value = value_expr(g, ty, depth, false)
+        g.vars.truncate(saved)
+        arms.push(model.Arm { names, value })
+    }
+    model.Expr.Match(new(model.Match { subject: use(p), arms }))
+}
+
+fn scalar_read(g: *Generator, kind: model.Kind) -> model.Expr? {
+    let ty = model.scalar(kind)
+    if choice.boolean(g.src) {
+        let made = derived(g, ty, 0)
+        if made != none {
+            return made
+        }
+    }
+    let made = record_read(g, kind)
+    if made != none && choice.boolean(g.src) {
+        return made
+    }
+    match kind {
+        U8 => text_byte(g)
+        I64 => extent_of(g)
+        Bool => text_test(g)
+        _ => made
+    }
+}
+
+fn record_read(g: *Generator, kind: model.Kind) -> model.Expr? {
+    let found = slices.filter(shaped(g, model.Shape.Slice), fn(p: Path) -> bool {
+        let elem = model.element(p.ty)
+        elem.shape == model.Shape.Struct && elem.fields.any(fn(f) model.is_scalar(f.ty) && f.ty.kind == kind)
+    })
+    if found.len == 0 {
+        return none
+    }
+    let p = choice.pick(g.src, found)
+    let fields = model.element(p.ty).fields
+    var index = choice.intn(g.src, fields.len)
+    for !model.is_scalar(fields[index].ty) || fields[index].ty.kind != kind {
+        index = (index + 1) % fields.len
+    }
+    let site = site_for(g, use(p), p.key)
+    let access = model.Expr.Member(new(model.Member { base: element_at(use(p), site.index), index }))
+    guarded(g, site.cond, access, kind)
+}
+
+fn text_byte(g: *Generator) -> model.Expr? {
+    let found = sources(g, model.text_type())
+    if found.len == 0 {
+        return none
+    }
+    let p = choice.pick(g.src, found)
+    let site = site_for(g, use(p), p.key)
+    guarded(g, site.cond, element_at(use(p), site.index), model.Kind.U8)
+}
+
+fn extent_of(g: *Generator) -> model.Expr? {
+    let found = slices.filter(paths(g), fn(p: Path) -> bool { p.ty.shape == model.Shape.Str || p.ty.shape == model.Shape.Map })
+    if found.len == 0 {
+        return none
+    }
+    length(use(choice.pick(g.src, found)))
+}
+
+fn text_test(g: *Generator) -> model.Expr? {
+    let optionals = shaped(g, model.Shape.Optional)
+    if optionals.len > 0 && choice.boolean(g.src) {
+        return model.Expr.Missing(new(model.Missing { base: use(choice.pick(g.src, optionals)) }))
+    }
+    let found = sources(g, model.text_type())
+    if found.len == 0 {
+        return none
+    }
+    let op = choice.pick(g.src, compare_ops())
+    binary_expr(op, use(choice.pick(g.src, found)), value_expr(g, model.text_type(), 0, false))
+}
+
+fn is_path(e: model.Expr) -> bool {
+    match e {
+        Var(_) => true
+        Member(n) => is_path(n.base)
+        _ => false
+    }
+}
+
+fn shown(value: model.Expr) -> model.Stmt {
+    model.Stmt.Print(new(model.Print { value }))
+}
+
+fn observe(g: *Generator, value: model.Expr) -> []model.Stmt {
+    let ty = model.type_of(value)
+    if ty.shape == model.Shape.Scalar {
+        return observe_scalar(g, value)
+    }
+    if ty.shape == model.Shape.Str {
+        return [shown(value)]
+    }
+    if is_path(value) {
+        return observe_path(g, value, ty)
+    }
+    let name = fresh(g, "r")
+    var stmts = [model.Stmt.Let(new(model.Let { name, ty, mutable: false, init: value }))]
+    for s in observe_path(g, variable_expr(name, ty), ty) {
+        stmts.push(s)
+    }
+    stmts
+}
+
+fn observe_scalar(g: *Generator, value: model.Expr) -> []model.Stmt {
+    if !model.is_float(model.expr_type(value)) {
+        return [shown(value)]
+    }
+    let clamped = clamp(g, value, model.Kind.I64)
+    let nan_check = binary_expr(model.Op.Ne, model.clone_expr(value), model.clone_expr(value))
+    [shown(clamped), shown(nan_check)]
+}
+
+fn observe_fields(g: *Generator, held: model.Expr, fields: []model.Field) -> []model.Stmt {
+    var stmts: []model.Stmt = []
+    for i in 0..fields.len {
+        let member = model.Expr.Member(new(model.Member { base: model.clone_expr(held), index: i }))
+        for s in observe(g, member) {
+            stmts.push(s)
+        }
+    }
+    stmts
+}
+
+fn observe_arm(g: *Generator, ty: *model.Type, arm: i64) -> model.BranchArm {
+    var names: []str = []
+    var body = [shown(lit_expr(model.Kind.I64, u64(arm)))]
+    for field in arm_fields(ty, arm) {
+        let name = fresh(g, "b")
+        names.push(name)
+        for s in observe(g, variable_expr(name, field.ty)) {
+            body.push(s)
+        }
+    }
+    model.BranchArm { names, body }
+}
+
+fn observe_path(g: *Generator, held: model.Expr, ty: *model.Type) -> []model.Stmt {
+    match ty.shape {
+        Struct => observe_fields(g, held, ty.fields)
+        Pointer => observe_fields(g, held, model.record(ty).fields)
+        Slice => {
+            let item = fresh(g, "e")
+            let body = observe(g, variable_expr(item, model.element(ty)))
+            [shown(length(model.clone_expr(held))), model.Stmt.Each(new(model.Each { id: loop_id(g), variable: item, base: held, body }))]
+        }
+        Map => {
+            let item = fresh(g, "e")
+            let position = fresh(g, "k")
+            var body = observe(g, variable_expr(position, model.key_type(ty)))
+            let fallback = value_expr(g, model.element(ty), 0, false)
+            let found = model.Expr.Lookup(new(model.Lookup { base: model.clone_expr(held), key: variable_expr(position, model.key_type(ty)), fallback }))
+            for s in observe(g, found) {
+                body.push(s)
+            }
+            [shown(length(model.clone_expr(held))), model.Stmt.Each(new(model.Each { id: loop_id(g), variable: item, position, base: held, body }))]
+        }
+        _ => {
+            var arms: []model.BranchArm = []
+            for arm in 0..arm_count(ty) {
+                arms.push(observe_arm(g, ty, arm))
+            }
+            [model.Stmt.Branch(new(model.Branch { subject: held, arms }))]
+        }
+    }
+}
+
+fn observe_stmt(g: *Generator) -> []model.Stmt {
+    observe(g, use(choice.pick(g.src, composites(g))))
+}
+
+fn branch_stmt(g: *Generator, nest: i64) -> model.Stmt {
+    let p = choice.pick(g.src, subjects(g))
+    var arms: []model.BranchArm = []
+    for arm in 0..arm_count(p.ty) {
+        let saved = g.vars.len
+        let names = bind_arm(g, p.ty, arm)
+        let body = block(g, nest + 1, choice.range(g.src, 1, 3))
+        g.vars.truncate(saved)
+        arms.push(model.BranchArm { names, body })
+    }
+    model.Stmt.Branch(new(model.Branch { subject: use(p), arms }))
+}
+
+fn map_op(g: *Generator, p: Path, entry_key: model.Expr) -> []model.Stmt {
+    let n = choice.intn(g.src, 10)
+    if p.writable && n < 4 {
+        return [model.Stmt.Delete(new(model.Delete { target: use(p), key: entry_key }))]
+    }
+    let ty = model.element(p.ty)
+    if n < 6 {
+        let fallback = value_expr(g, ty, 0, false)
+        return observe(g, model.Expr.Lookup(new(model.Lookup { base: use(p), key: entry_key, fallback })))
+    }
+    let value = value_expr(g, ty, 2, true)
+    [model.Stmt.Assign(new(model.Assign { target: element_at(use(p), entry_key), op: model.Op.Set, value }))]
+}
+
+fn spread_key(ty: *model.Type, counter: model.Expr, step: i64, offset: i64, cycle: i64) -> model.Expr {
+    let scaled = binary_expr(model.Op.Mul, counter, lit_expr(model.Kind.I64, u64(step)))
+    let shifted = binary_expr(model.Op.Add, scaled, lit_expr(model.Kind.I64, u64(offset)))
+    let moved = binary_expr(model.Op.Rem, shifted, lit_expr(model.Kind.I64, u64(cycle)))
+    if ty.shape == model.Shape.Str {
+        return model.Expr.Concat(new(model.Concat { parts: [moved] }))
+    }
+    if ty.kind == model.Kind.I64 {
+        return moved
+    }
+    convert_expr(ty.kind, moved)
+}
+
+fn counted(g: *Generator, variable: str, count: i64, body: []model.Stmt) -> model.Stmt {
+    let zero = lit_expr(model.Kind.I64, 0)
+    let hi = lit_expr(model.Kind.I64, u64(count))
+    model.Stmt.Range(new(model.Range { id: loop_id(g), variable, kind: model.Kind.I64, lo: zero, hi, body }))
+}
+
+fn map_probe(g: *Generator, p: Path, cycle: i64) -> model.Stmt {
+    let variable = fresh(g, "i")
+    let counter = variable_expr(variable, model.scalar(model.Kind.I64))
+    let fallback = value_expr(g, model.element(p.ty), 0, false)
+    let found = model.Expr.Lookup(new(model.Lookup { base: use(p), key: spread_key(model.key_type(p.ty), counter, 1, 0, cycle), fallback }))
+    counted(g, variable, cycle, observe(g, found))
+}
+
+fn map_fill(g: *Generator, p: Path) -> []model.Stmt {
+    let variable = fresh(g, "i")
+    let at = model.scalar(model.Kind.I64)
+    let counter = variable_expr(variable, at)
+    let key_ty = model.key_type(p.ty)
+    let saved = g.vars.len
+    g.vars.push(Variable { name: variable, ty: at, mutable: false })
+    let value = value_expr(g, model.element(p.ty), 1, true)
+    g.vars.truncate(saved)
+    let step = choice.range(g.src, 1, 3)
+    let cycle = choice.range(g.src, 3, 13)
+    let store = model.Stmt.Assign(new(model.Assign { target: element_at(use(p), spread_key(key_ty, counter, step, 0, cycle)), op: model.Op.Set, value }))
+    var body = [store]
+    if p.writable && choice.chance(g.src, 60) {
+        let stale = spread_key(key_ty, model.clone_expr(counter), choice.range(g.src, 1, 2), choice.intn(g.src, 3), cycle)
+        let every = binary_expr(model.Op.And, model.clone_expr(counter), lit_expr(model.Kind.I64, u64(choice.range(g.src, 1, 3))))
+        let cond = binary_expr(model.Op.Eq, every, lit_expr(model.Kind.I64, 0))
+        body.push(model.Stmt.IfStmt(new(model.IfStmt { cond, then: [model.Stmt.Delete(new(model.Delete { target: use(p), key: stale }))] })))
+    }
+    let fill = counted(g, variable, choice.range(g.src, 4, 28), body)
+    [fill, map_probe(g, p, cycle)]
+}
+
+fn map_stmt(g: *Generator) -> []model.Stmt {
+    let p = choice.pick(g.src, open_maps(g))
+    if choice.chance(g.src, 30) {
+        return map_fill(g, p)
+    }
+    var stmts: []model.Stmt = []
+    let count = choice.range(g.src, 1, 3)
+    for _ in 0..count {
+        for s in map_op(g, p, key_expr(g, model.key_type(p.ty))) {
+            stmts.push(s)
+        }
+    }
+    stmts
+}
+
+fn window_stmt(g: *Generator) -> []model.Stmt {
+    let q = choice.pick(g.src, writable(g))
+    var p = q
+    if choice.boolean(g.src) {
+        p = choice.pick(g.src, sources(g, q.ty))
+    }
+    let before = fresh(g, "t")
+    let after = fresh(g, "t")
+    var stmts = [model.Stmt.Let(new(model.Let { name: before, ty: p.ty, mutable: false, init: take(g, p) }))]
+    if model.is_scalar(q.ty) {
+        let op = assign_op(g, q.ty.kind)
+        stmts.push(model.Stmt.Assign(new(model.Assign { target: use(q), op, value: operand(g, op, q.ty.kind, 1) })))
+    } else {
+        let value = value_expr(g, q.ty, 1, true)
+        if !owned(value) {
+            set_aliased(g, q.root)
+        }
+        stmts.push(model.Stmt.Assign(new(model.Assign { target: use(q), op: model.Op.Set, value })))
+    }
+    stmts.push(model.Stmt.Let(new(model.Let { name: after, ty: p.ty, mutable: false, init: take(g, p) })))
+    for name in [before, after] {
+        g.vars.push(Variable { name, ty: p.ty, mutable: false, aliased: true })
+        for s in observe(g, variable_expr(name, p.ty)) {
+            stmts.push(s)
+        }
+    }
+    stmts
+}

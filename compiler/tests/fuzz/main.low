@@ -34,7 +34,7 @@ fn float_literal(kind: model.Kind, value: f64) -> model.Expr {
 }
 
 fn variable(name: str, kind: model.Kind) -> model.Expr {
-    model.Expr.Var(new(model.Var { name, kind }))
+    model.Expr.Var(new(model.Var { name, ty: model.scalar(kind) }))
 }
 
 fn binary(op: model.Op, l: model.Expr, r: model.Expr) -> model.Expr {
@@ -112,6 +112,10 @@ fn test_generated_programs_terminate_within_budget(t: *testing.T) {
                 skipped += 1
                 continue
             }
+            Ambiguous => {
+                skipped += 1
+                continue
+            }
             Undefined => {
                 t.fatal("seed {seed}: {model.failure_message(model.Failure.Undefined)}")
                 return
@@ -122,7 +126,7 @@ fn test_generated_programs_terminate_within_budget(t: *testing.T) {
         }
     }
     if skipped > 15 {
-        t.error("{skipped} of 300 programs exceeded the step budget")
+        t.error("{skipped} of 300 programs were skipped")
     }
 }
 
@@ -212,6 +216,135 @@ fn test_run_divide_by_zero_panics(t: *testing.T) {
     t.equal(model.stderr(outcome), "panic: integer divide by zero\n")
 }
 
+fn trapping() -> gen.Config {
+    var cfg = gen.default_config()
+    cfg.panics = true
+    cfg
+}
+
+fn bounds_panic(p: *model.Program) -> bool {
+    let outcome = model.run(p, 2000000) or return false
+    outcome.panic_message == "index out of range"
+}
+
+fn test_compiler_agrees_with_model(t: *testing.T) {
+    let ctx = cancel.token()
+    var bounds = 0
+    var regions = 0
+    for seed in 0..40 {
+        let program = gen.generate(choice.from_seed(seed), trapping())
+        let outcome = model.run(program, 2000000) or continue
+        if outcome.panic_message == "index out of range" {
+            bounds += 1
+        }
+        let source = model.to_string(program)
+        if text.contains(source, "region {{") {
+            regions += 1
+        }
+        for f in oracle.check(runner(), ctx, source, outcome) {
+            t.error("seed {seed}: {f.class}: {f.detail}")
+        }
+    }
+    if bounds == 0 || regions == 0 {
+        t.error("{bounds} programs expected the bounds panic and {regions} held a region")
+    }
+}
+
+fn test_run_push_onto_shared_elements_is_ambiguous(t: *testing.T) {
+    let ty = model.slice_of(model.scalar(model.Kind.I64))
+    let xs = model.Expr.Var(new(model.Var { name: "xs", ty }))
+    let made = model.Expr.SliceLit(new(model.SliceLit { ty, items: [literal(model.Kind.I64, 1)] }))
+    let declare = model.Stmt.Let(new(model.Let { name: "xs", ty, mutable: true, init: made }))
+    let alias = model.Stmt.Let(new(model.Let { name: "ys", ty, mutable: false, init: xs }))
+    let grow = model.Stmt.Push(new(model.Push { target: xs, value: literal(model.Kind.I64, 2) }))
+    let alone = new(model.Program { funcs: [], main: [declare, grow] })
+    t.equal(failure_text(alone, 100), "no failure")
+    let shared = new(model.Program { funcs: [], main: [declare, alias, grow] })
+    t.equal(failure_text(shared, 100), model.failure_message(model.Failure.Ambiguous))
+}
+
+fn test_run_map_changed_while_walked_is_ambiguous(t: *testing.T) {
+    let ty = model.map_of(model.scalar(model.Kind.I64), model.scalar(model.Kind.I64))
+    let m = model.Expr.Var(new(model.Var { name: "m", ty }))
+    let one = literal(model.Kind.I64, 1)
+    let made = model.Expr.MapLit(new(model.MapLit { ty, keys: [one], values: [one] }))
+    let declare = model.Stmt.Let(new(model.Let { name: "m", ty, mutable: true, init: made }))
+    let entry = model.Expr.Index(new(model.Index { base: m, index: literal(model.Kind.I64, 2) }))
+    let store = model.Stmt.Assign(new(model.Assign { target: entry, op: model.Op.Set, value: one }))
+    let walk = model.Stmt.Each(new(model.Each { id: 1, variable: "v", position: "k", base: m, body: [store] }))
+    t.equal(failure_text(new(model.Program { funcs: [], main: [declare, store] }), 100), "no failure")
+    let walked = new(model.Program { funcs: [], main: [declare, walk] })
+    t.equal(failure_text(walked, 100), model.failure_message(model.Failure.Ambiguous))
+}
+
+fn test_reduce_shrinks_a_bounds_panic(t: *testing.T) {
+    var seed = 0
+    var program = gen.generate(choice.from_seed(seed), trapping())
+    for !bounds_panic(program) {
+        seed += 1
+        program = gen.generate(choice.from_seed(seed), trapping())
+    }
+    let keep = fn(ctx: *cancel.Token, p: *model.Program) -> bool { bounds_panic(p) }
+    let reduced = reduce.reduce(reduce.new_reducer(keep, 4, 0), cancel.token(), program)
+    let lines = text.split(model.to_string(reduced), 10).len
+    if !bounds_panic(reduced) || lines > 16 {
+        t.error("seed {seed} reduced to {lines} lines:\n{model.to_string(reduced)}")
+    }
+}
+
+fn cell_type() -> *model.Type {
+    let fields = [model.Field { name: "m0", ty: model.scalar(model.Kind.I64) }]
+    new(model.Type { shape: model.Shape.Struct, name: "S0", fields })
+}
+
+fn shared_pointers() -> *model.Program {
+    let cell = cell_type()
+    let ptr = model.pointer_to(cell)
+    let pair = model.slice_of(ptr)
+    let p = model.Expr.Var(new(model.Var { name: "p", ty: ptr }))
+    let made = model.Expr.New(new(model.New { value: model.Expr.StructLit(new(model.StructLit { ty: cell, values: [literal(model.Kind.I64, 1)] })) }))
+    let body = [model.Stmt.Let(new(model.Let { name: "p", ty: ptr, mutable: false, init: made }))]
+    let value = model.Expr.SliceLit(new(model.SliceLit { ty: pair, items: [p, p] }))
+    let copied = model.Expr.Region(new(model.Region { body, value }))
+    let g = model.Expr.Var(new(model.Var { name: "g", ty: pair }))
+    let first = model.Expr.Member(new(model.Member { base: model.Expr.Index(new(model.Index { base: g, index: literal(model.Kind.I64, 0) })), index: 0 }))
+    let second = model.Expr.Member(new(model.Member { base: model.Expr.Index(new(model.Index { base: g, index: literal(model.Kind.I64, 1) })), index: 0 }))
+    let main = [
+        model.Stmt.Let(new(model.Let { name: "g", ty: pair, mutable: false, init: copied }))
+        model.Stmt.Assign(new(model.Assign { target: first, op: model.Op.Set, value: literal(model.Kind.I64, 7) }))
+        print_stmt(model.clone_expr(first))
+        print_stmt(second)
+    ]
+    new(model.Program { types: [cell], funcs: [], main })
+}
+
+fn test_region_copies_each_pointer_apart(t: *testing.T) {
+    let program = shared_pointers()
+    let outcome = model.run(program, 1000) catch {
+        f => {
+            t.fatal(model.failure_message(f))
+            return
+        }
+    }
+    t.equal(outcome.stdout, "7\n1\n")
+    for f in oracle.check(runner(), cancel.token(), model.to_string(program), outcome) {
+        t.error("{f.class}: {f.detail}")
+    }
+}
+
+fn printed_by(p: *model.Program) -> str {
+    let outcome = model.run(p, 1000) or return ""
+    outcome.stdout
+}
+
+fn test_reduce_removes_a_region_the_output_does_not_need(t: *testing.T) {
+    let keep = fn(ctx: *cancel.Token, p: *model.Program) -> bool { text.starts_with(printed_by(p), "7\n") }
+    let reduced = model.to_string(reduce.reduce(reduce.new_reducer(keep, 1, 0), cancel.token(), shared_pointers()))
+    if text.contains(reduced, "region") {
+        t.error("the region stayed:\n{reduced}")
+    }
+}
+
 fn test_run_labelled_jump(t: *testing.T) {
     let counter = variable("n", model.Kind.I64)
     let zero = literal(model.Kind.I64, 0)
@@ -219,10 +352,10 @@ fn test_run_labelled_jump(t: *testing.T) {
     let skip_second = binary(model.Op.Eq, variable("j", model.Kind.I64), literal(model.Kind.I64, 1))
     let leave = model.Stmt.Jump(new(model.Jump { target: 1, is_continue: true }))
     let guard = model.Stmt.IfStmt(new(model.IfStmt { cond: skip_second, then: [leave] }))
-    let bump = model.Stmt.Assign(new(model.Assign { name: "n", kind: model.Kind.I64, op: model.Op.Add, value: literal(model.Kind.I64, 1) }))
+    let bump = model.Stmt.Assign(new(model.Assign { target: variable("n", model.Kind.I64), op: model.Op.Add, value: literal(model.Kind.I64, 1) }))
     let inner = model.Stmt.Range(new(model.Range { id: 2, variable: "j", kind: model.Kind.I64, lo: zero, hi: three, body: [guard, bump] }))
     let outer = model.Stmt.Range(new(model.Range { id: 1, variable: "i", kind: model.Kind.I64, lo: zero, hi: three, body: [inner] }))
-    let declare = model.Stmt.Let(new(model.Let { name: "n", kind: model.Kind.I64, mutable: true, init: zero }))
+    let declare = model.Stmt.Let(new(model.Let { name: "n", ty: model.scalar(model.Kind.I64), mutable: true, init: zero }))
     let program = new(model.Program { funcs: [], main: [declare, outer, print_stmt(counter)] })
     let outcome = model.run(program, 1000) catch {
         e => {
@@ -314,7 +447,7 @@ fn test_print_labels(t: *testing.T) {
     let zero = literal(model.Kind.I64, 0)
     let two = literal(model.Kind.I64, 2)
     let outer = model.Stmt.Range(new(model.Range { id: 1, variable: "i_1", kind: model.Kind.I64, lo: zero, hi: two, body: [inner] }))
-    let f = new(model.Func { name: "f", params: [], result: model.Kind.I64, body: [outer], tail: zero })
+    let f = new(model.Func { name: "f", params: [], result: model.scalar(model.Kind.I64), body: [outer], tail: zero })
     let source = model.to_string(new(model.Program { funcs: [f], main: [] }))
     for want in ["L1: for i_1 in (0)..(2) {{", "continue L1", "for w_2 < 3 {{"] {
         if !text.contains(source, want) {
@@ -469,8 +602,8 @@ fn test_check_reports_reference_mismatch(t: *testing.T) {
     let expected = model.Outcome { stdout: "6\n", panic_message: "integer divide by zero" }
     let ctx = cancel.token()
     let findings = oracle.check(runner(), ctx, divide_program, expected)
-    if findings.len != 2 {
-        t.fatal("got {findings.len} findings, want one per mode")
+    if findings.len != 3 {
+        t.fatal("got {findings.len} findings, want one per run")
     }
     for f in findings {
         if f.class != oracle.class_reference || !text.contains(f.detail, "want \"6\"") {
@@ -519,10 +652,11 @@ fn test_check_reports_runaway_program(t: *testing.T) {
     defer file.remove_all(path.dir(stub.executable)) or {}
     let ctx = cancel.token()
     let findings = oracle.check(stub, ctx, divide_program, model.Outcome {})
-    if findings.len != 2 || findings[0].class != oracle.class_timeout {
+    if findings.len != 3 || findings[0].class != oracle.class_timeout {
         t.fatal("findings {findings.len}")
     }
     t.equal(findings[0].detail, "release: no exit within 200ms")
+    t.equal(findings[1].detail, "collect: no exit within 200ms")
 }
 
 fn test_signature_ignores_numbers(t: *testing.T) {
@@ -531,6 +665,13 @@ fn test_signature_ignores_numbers(t: *testing.T) {
     t.equal(oracle.signature(a), oracle.signature(b))
     let c = oracle.Finding { class: oracle.class_reject, detail: "release: main.low:3:4: 300 overflows u16", source: "" }
     t.not_equal(oracle.signature(a), oracle.signature(c))
+    let low = oracle.Finding { class: oracle.class_reference, detail: "dev: stderr \"fault: address 0x0000000000000000 pc 0x0000000000406c72\"", source: "" }
+    let high = oracle.Finding { class: oracle.class_reference, detail: "dev: stderr \"fault: address 0xffffffffffffffff pc 0x00007f984dba4b5b\"", source: "" }
+    t.equal(oracle.signature(low), oracle.signature(high))
+    let freed = oracle.Finding { class: oracle.class_reference, detail: "release: stdout line 3 is \"\\xa5\\xa5\", want \"low\"", source: "" }
+    let reused = oracle.Finding { class: oracle.class_reference, detail: "release: stdout line 9 is \"ab\", want \"x y\"", source: "" }
+    t.equal(oracle.signature(freed), oracle.signature(reused))
+    t.equal(oracle.signature(freed), "reference-mismatch:release: stdout")
 }
 
 fn single_print(value: u64) -> *model.Program {
@@ -634,10 +775,16 @@ fn main() {
         testing.Test { name: "generate_is_deterministic", run: test_generate_is_deterministic }
         testing.Test { name: "generated_programs_terminate_within_budget", run: test_generated_programs_terminate_within_budget }
         testing.Test { name: "panics_disabled_avoids_raw_divisors", run: test_panics_disabled_avoids_raw_divisors }
+        testing.Test { name: "region_copies_each_pointer_apart", run: test_region_copies_each_pointer_apart }
+        testing.Test { name: "reduce_removes_a_region_the_output_does_not_need", run: test_reduce_removes_a_region_the_output_does_not_need }
         testing.Test { name: "run_arithmetic", run: test_run_arithmetic }
         testing.Test { name: "run_float", run: test_run_float }
         testing.Test { name: "run_divide_by_zero_panics", run: test_run_divide_by_zero_panics }
         testing.Test { name: "run_labelled_jump", run: test_run_labelled_jump }
+        testing.Test { name: "compiler_agrees_with_model", run: test_compiler_agrees_with_model }
+        testing.Test { name: "run_push_onto_shared_elements_is_ambiguous", run: test_run_push_onto_shared_elements_is_ambiguous }
+        testing.Test { name: "run_map_changed_while_walked_is_ambiguous", run: test_run_map_changed_while_walked_is_ambiguous }
+        testing.Test { name: "reduce_shrinks_a_bounds_panic", run: test_reduce_shrinks_a_bounds_panic }
         testing.Test { name: "run_budget", run: test_run_budget }
         testing.Test { name: "run_undefined_float_conversion", run: test_run_undefined_float_conversion }
         testing.Test { name: "print_literals", run: test_print_literals }
