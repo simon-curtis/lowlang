@@ -2599,7 +2599,7 @@ Protocol version 2 is asked for and version 0 is spoken when the server offers o
 
 ## std/testing
 
-Assertions `equal`, `not_equal`, `equal_slice`, `is_true`, `is_false`, `is_some`, `is_none`, `contains`, `contains_item`, `close_to`, `unexpected`, `must` and `expect_error` render values of any type. `table` and `table_of`.
+Assertions `equal`, `not_equal`, `equal_slice`, `is_true`, `is_false`, `is_some`, `is_none`, `contains`, `contains_item`, `close_to`, `unexpected`, `must` and `expect_error` render values of any type. The ten checks, `equal` to `close_to`, record a failure and return nothing, so each is written as a statement. `table` and `table_of`.
 
 `run` and `run_with` run each test on its own green thread with a timeout, filter with `-run`, print with `-v` and exit with status 1 on failure. `Settings.timeout_ms` of `0` sets no limit, for a parent process that enforces the timeout. `Test` carries the `file` and `line` of its function, which a generated list fills.
 
