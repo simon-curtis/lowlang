@@ -541,10 +541,47 @@ struct Probe {
     peak: i64
     called_off: i64
     ended: chan[str]
+    release: chan[bool]
 }
 
 fn probe() -> *Probe {
-    new(Probe { lock: chan[bool](1), live: 0, peak: 0, called_off: 0, ended: chan[str](64) })
+    new(Probe { lock: chan[bool](1), live: 0, peak: 0, called_off: 0, ended: chan[str](64), release: chan[bool]() })
+}
+
+fn live_of(p: *Probe) -> i64 {
+    p.lock <- true
+    let live = p.live
+    <-p.lock
+    live
+}
+
+fn peak_of(p: *Probe) -> i64 {
+    p.lock <- true
+    let peak = p.peak
+    <-p.lock
+    peak
+}
+
+fn reaches(p: *Probe, peak: i64) -> i64 {
+    let started = time.monotonic()
+    for peak_of(p) < peak && (time.monotonic() - started) / 1000000 < 10000 {
+        sleep(10)
+    }
+    sleep(200)
+    peak_of(p)
+}
+
+fn until_live(p: *Probe, n: i64) {
+    for live_of(p) < n {
+        sleep(10)
+    }
+}
+
+fn release_all(p: *Probe) {
+    close(p.release)
+    for live_of(p) > 0 {
+        sleep(10)
+    }
 }
 
 fn tick_until_cancelled(chunks: chan[u8[]], token: *cancel.Token, p: *Probe) {
@@ -578,7 +615,7 @@ fn deaf(req: Request, p: *Probe) -> Response {
         p.peak = p.live
     }
     <-p.lock
-    sleep(1500)
+    let _ = <-p.release
     p.lock <- true
     p.live -= 1
     if cancel.cancelled(req.token) {
@@ -670,6 +707,16 @@ fn fetched(a: net.Addr, path: str) -> str {
     until_closed(c, time.monotonic()).text
 }
 
+fn fetched_within(a: net.Addr, path: str, millis: i64) -> str {
+    let started = time.monotonic()
+    var got = fetched(a, path)
+    for !text.contains(got, "200 OK") && (time.monotonic() - started) / 1000000 < millis {
+        sleep(50)
+        got = fetched(a, path)
+    }
+    got
+}
+
 fn closed_soon(c: net.ConnHandle) -> bool {
     let buf = io.buffer(65536)
     let started = time.monotonic()
@@ -749,12 +796,11 @@ fn test_handlers_that_ignore_their_token_stay_within_the_cap_and_its_eighth(t: *
         held.push(asking(l.handle.addr, "GET /deaf HTTP/1.1\r\n\r\n"))
         sleep(20)
     }
-    sleep(1800)
+    testing.equal(t, reaches(p, 5), 5)
+    release_all(p)
     p.lock <- true
-    let peak = p.peak
     let called_off = p.called_off
     <-p.lock
-    testing.equal(t, peak, 5)
     testing.error_if(t, called_off < 4, "{called_off} handlers saw their token cancelled")
     for c in held {
         net.close_on(c)
@@ -790,6 +836,19 @@ fn asking_http2(a: net.Addr, paths: str[]) -> net.ConnHandle {
     c
 }
 
+fn streaming_http2(a: net.Addr) -> net.ConnHandle {
+    let c = asking_http2(a, ["/events"])
+    let r = io.reader(net.stream_on(c))
+    var ticks = 0
+    for ticks < 2 {
+        let f = read_frame(r) or panic("the stream ended before it ticked")
+        if f.kind == frame_data {
+            ticks += 1
+        }
+    }
+    c
+}
+
 fn test_an_http2_connection_that_only_streams_makes_way_before_a_taken_over_one(t: *testing.T) {
     var limits = patient_limits()
     limits.max_connections = 2
@@ -799,8 +858,7 @@ fn test_an_http2_connection_that_only_streams_makes_way_before_a_taken_over_one(
     let a = l.handle.addr
     let socket = taken_over(a)
     sleep(30)
-    let stream = asking_http2(a, ["/events"])
-    sleep(100)
+    let stream = streaming_http2(a)
     testing.contains(t, fetched(a, "/"), "200 OK")
     testing.equal(t, last_ended(p), "stream")
     testing.error_if(t, !closed_soon(stream), "the streaming connection stayed open at the cap")
@@ -820,10 +878,10 @@ fn test_an_http2_connection_makes_way_once_every_handler_is_past_its_limit(t: *t
     let c = asking_http2(a, ["/deaf"])
     sleep(400)
     net.write_all_on(c, get_of(3, "/deaf")) or panic("write")
-    sleep(100)
+    until_live(p, 2)
     testing.equal(t, fetched(a, "/"), "")
-    sleep(400)
-    testing.contains(t, fetched(a, "/"), "200 OK")
+    testing.contains(t, fetched_within(a, "/", 10000), "200 OK")
+    release_all(p)
     net.close_on(c)
 }
 
@@ -843,10 +901,8 @@ fn test_http2_handlers_that_ignore_their_token_stay_within_an_eighth_of_the_cap(
         held.push(asking_http2(l.handle.addr, ["/slow", "/deaf", "/deaf"]))
         sleep(20)
     }
-    p.lock <- true
-    let peak = p.peak
-    <-p.lock
-    testing.equal(t, peak, 34)
+    testing.equal(t, reaches(p, 34), 34)
+    release_all(p)
     for c in held {
         net.close_on(c)
     }
@@ -879,18 +935,20 @@ fn test_an_address_past_its_own_limit_displaces_only_its_own_connections(t: *tes
     var limits = patient_limits()
     limits.max_connections = 10
     limits.max_connections_per_address = 2
+    let p = probe()
     using l = net.listen("127.0.0.1", 0) or panic("listen")
-    spawn serving_tiers(l.handle, limits, probe())
+    spawn serving_tiers(l.handle, limits, p)
     let a = l.handle.addr
     let silent = quiet(a)
     sleep(30)
-    let slow = asking(a, "GET /slow HTTP/1.1\r\nconnection: close\r\n\r\n")
-    sleep(30)
+    let slow = asking(a, "GET /deaf HTTP/1.1\r\nconnection: close\r\n\r\n")
+    until_live(p, 1)
     testing.contains(t, fetched(a, "/"), "200 OK")
     testing.error_if(t, !closed_soon(silent), "the address kept three connections")
-    let busy = asking(a, "GET /slow HTTP/1.1\r\nconnection: close\r\n\r\n")
-    sleep(30)
+    let busy = asking(a, "GET /deaf HTTP/1.1\r\nconnection: close\r\n\r\n")
+    until_live(p, 2)
     testing.equal(t, fetched(a, "/"), "")
+    release_all(p)
     using first = net.adopt(slow)
     using second = net.adopt(busy)
     testing.contains(t, until_closed(first, time.monotonic()).text, "200 OK")

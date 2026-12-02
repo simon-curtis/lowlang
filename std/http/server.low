@@ -261,7 +261,9 @@ fn serve_from(s: io.Stream, remote: str, duplex: chan[bool]?, pace: *Pace?, hand
             NoSpace => return reject(s, 503)
             _ => return
         }
-        working(pace, req.token)
+        if !working(pace, some(req.token)) {
+            return
+        }
         free_body(pace, req.body.len)
         req.remote = remote
         let closing = !keep_alive(req.http10, req.headers)
@@ -363,7 +365,7 @@ pub struct Limits {
     pub max_body: i64 = 67108864
     /// The memory the request bodies being received hold together, across the connections of one call, not counting the first 64 KiB of each connection. A body past it is answered with `503` and the connection closed on HTTP/1, and reset with `REFUSED_STREAM` on HTTP/2. A body leaves the count when its handler is called. Defaults to 256 MiB.
     pub max_bodies: i64 = 268435456
-    /// The connections one call serves at once. At the limit, each new connection takes the place of the connection that has waited longest for its next request, or else the one longest in a request's line and headers, or else the one whose request body last met `body_rate` longest ago, or else, among the connections whose handlers have all returned and that only send their responses, the one that has sent the fewest bytes a second over the last 4 to 8 seconds, which is closed. After those come the connection that has sent a response's `stream` longest with no handler running, then the one taken over through `upgrade` longest ago, then the one whose handler has run longest past `handler_timeout`. Displacing a connection cancels the token of its requests and closes it. A handler that runs on after its connection is displaced still holds memory and a thread, so connections of the last two kinds are displaced only while the handlers still running on displaced ones number at most an eighth of the limit, and at least one, or belong to a single connection. A connection with a handler running inside `handler_timeout`, an HTTP/3 connection with a handler running and a connection served through `serve_duplex_conn_with` with a response in progress inside `handler_timeout` are never displaced; when nothing can be displaced, the new connection is closed. Below the limit no connection is displaced. 0, the default, is seven eighths of the descriptors the process may open, halved, between 16 and 4096, and 4096 where the process has no such limit.
+    /// The connections one call serves at once. At the limit, each new connection takes the place of the connection that has waited longest for its next request, or else the one longest in a request's line and headers, or else the one whose request body last met `body_rate` longest ago, or else, among the connections whose handlers have all returned and that only send their responses, the one that has sent the fewest bytes a second over the last 4 to 8 seconds, which is closed. After those come the connection that has sent a response's `stream` longest with no handler running, then the one taken over through `upgrade` longest ago, then the one whose handler has run longest past `handler_timeout`. Displacing a connection cancels the token of its requests and closes it, and a request it has already read never reaches the handler. A handler that runs on after its connection is displaced still holds memory and a thread, so connections of the last two kinds are displaced only while the handlers still running on displaced ones number at most an eighth of the limit, and at least one, or belong to a single connection. A connection with a handler running inside `handler_timeout`, an HTTP/3 connection with a handler running and a connection served through `serve_duplex_conn_with` with a response in progress inside `handler_timeout` are never displaced; when nothing can be displaced, the new connection is closed. Below the limit no connection is displaced. 0, the default, is seven eighths of the descriptors the process may open, halved, between 16 and 4096, and 4096 where the process has no such limit.
     pub max_connections: i64 = 0
     /// The connections one call serves at once from one peer address, which is the address of the socket and never a header. Past it a new connection from that address takes the place of one of that address's own connections, chosen as `max_connections` chooses, or is closed when none of them can be displaced. Leave it off behind a proxy, where every client shares one address. 0, the default, is off.
     pub max_connections_per_address: i64 = 0
@@ -443,7 +445,13 @@ struct Pace {
     sent: i64
     earlier: i64
     slot: i64
+    gone: bool = false
     lock: i64 = 0
+}
+
+struct Displacing {
+    pace: *Pace
+    handlers: i64
 }
 
 struct Stamp {
@@ -664,17 +672,17 @@ fn oldest(w: *Watchdog, phases: i64[], address: str) -> *Pace? {
     none
 }
 
-fn displaced(w: *Watchdog, address: str) -> *Pace? {
+fn displaced(w: *Watchdog, address: str) -> Displacing? {
     match oldest(w, [phase_resting, phase_heading, phase_receiving], address) {
-        some(p) => return some(p)
+        some(p) => return some(Displacing { pace: p, handlers: 0 })
         none => {}
     }
     match slowest(w, address) {
-        some(p) => return some(p)
+        some(p) => return some(Displacing { pace: p, handlers: 0 })
         none => {}
     }
     match longest(w, phase_streaming, address) {
-        some(p) => return some(p)
+        some(p) => return some(Displacing { pace: p, handlers: 0 })
         none => {}
     }
     let old = oldest(w, [phase_upgraded, phase_overtime], address) ?? return none
@@ -682,9 +690,15 @@ fn displaced(w: *Watchdog, address: str) -> *Pace? {
     if w.abandoned > 0 && w.abandoned + handlers > w.spare {
         return none
     }
-    old.abandoned = handlers
-    w.abandoned += handlers
-    old
+    some(Displacing { pace: old, handlers })
+}
+
+fn retire(p: *Pace) -> bool {
+    __lock(mut p.lock)
+    p.gone = p.phase != phase_working
+    let gone = p.gone
+    __unlock(mut p.lock)
+    gone
 }
 
 fn crowded(w: *Watchdog, address: str) -> bool {
@@ -710,9 +724,15 @@ fn make_room(w: *Watchdog, address: str) -> *Pace? {
     } else if w.paces.len < w.capacity {
         return none
     }
-    let old = displaced(w, scope) ?? return none
-    w.paces.delete(old.id)
-    old
+    for {
+        let next = displaced(w, scope) ?? return none
+        if retire(next.pace) {
+            next.pace.abandoned = next.handlers
+            w.abandoned += next.handlers
+            w.paces.delete(next.pace.id)
+            return some(next.pace)
+        }
+    }
 }
 
 fn admit(w: *Watchdog, address: str, cut: fn()) -> *Pace? {
@@ -851,6 +871,11 @@ fn enter(p: *Pace, phase: i64, limit: i64) {
     let now = time.monotonic_millis()
     let at = due(limit)
     __lock(mut p.lock)
+    shift(p, phase, now, at)
+    __unlock(mut p.lock)
+}
+
+fn shift(p: *Pace, phase: i64, now: i64, at: i64) {
     if p.phase != phase {
         p.phase = phase
         p.since = now
@@ -858,7 +883,6 @@ fn enter(p: *Pace, phase: i64, limit: i64) {
         p.earlier = 0
     }
     p.at = at
-    __unlock(mut p.lock)
 }
 
 fn heading(pace: *Pace?) {
@@ -911,16 +935,19 @@ fn lagging(pace: *Pace?, handlers: i64) {
     }
 }
 
-fn working(pace: *Pace?, token: *cancel.Token) {
-    match pace {
-        some(p) => {
-            __lock(mut p.lock)
-            p.token = some(token)
-            __unlock(mut p.lock)
-            enter(p, phase_working, 0)
+fn working(pace: *Pace?, token: *cancel.Token?) -> bool {
+    let p = pace ?? return true
+    let now = time.monotonic_millis()
+    __lock(mut p.lock)
+    let open = !p.gone
+    if open {
+        if token != none {
+            p.token = token
         }
-        none => {}
+        shift(p, phase_working, now, 0)
     }
+    __unlock(mut p.lock)
+    open
 }
 
 fn unbound(pace: *Pace?) {
