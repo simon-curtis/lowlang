@@ -1,0 +1,247 @@
+import compiler
+import context
+import diag
+import exec
+import target
+import std/cancel
+import std/json
+import std/process
+import std/text
+
+/// What the server takes from its root: the overlay whose `checks` keeps the checked programs, the path of the `low` executable that runs tests, the version it reports, and the encoders of the `doc` and `names` commands.
+pub struct Host {
+    pub docs: *compiler.Overlay
+    pub checks: *compiler.Checks
+    pub low: str
+    pub version: str
+    pub doc: fn(*compiler.Overlay, str, target.OS) -> str ! ToolError
+    pub names: fn(*compiler.Overlay, str, target.OS) -> str ! ToolError
+}
+
+struct Tool {
+    name: str
+    title: str
+    description: str
+    input: Input
+    reads_only: bool = true
+    run: fn(Host, json.Value, *cancel.Token) -> str ! ToolError
+}
+
+const definition_about = "The definition, as module.name, module.Type.member or file.low:line[:col]. A module is a directory, std/name or an import path of the project."
+
+fn tools() -> []Tool {
+    [
+        Tool {
+            name: "context"
+            title: "Context of a definition"
+            description: "Returns what an edit to one definition needs as records: its source, then the signature, doc comment and place of everything it names in the order of first reference, the imports of its file, and with callers every place that names it."
+            input: Input {
+                arguments: [
+                    Argument { name: "definition", kind: Kind.Text, about: definition_about, required: true }
+                    Argument { name: "depth", kind: Kind.Whole, about: "Levels of references to follow from the definition. 1 when left out.", least: 1 }
+                    Argument { name: "budget", kind: Kind.Whole, about: "Drop uses from the deepest level up until the records fit this many tokens, and list what was cut.", least: 1 }
+                    Argument { name: "callers", kind: Kind.Flag, about: "Also list every place in the project that names the definition." }
+                    target_argument()
+                ]
+            }
+            run: run_context
+        }
+        Tool {
+            name: "refs"
+            title: "References to a definition"
+            description: "Returns every place in the project that names a definition, with its file, line, column, the line's text and the definition around it, sorted by file and position."
+            input: Input { arguments: [Argument { name: "definition", kind: Kind.Text, about: definition_about, required: true }, target_argument()] }
+            run: run_refs
+        }
+        Tool {
+            name: "doc"
+            title: "Public API of modules"
+            description: "Returns the public API of every module under a directory, of the standard library for std, or of every version of every package in the package index for index: each item's kind, name, signature, doc comment, file and line, with the module's imports and examples."
+            input: Input { arguments: [Argument { name: "path", kind: Kind.Text, about: "A directory, std or index.", required: true }, target_argument()] }
+            run: run_doc
+        }
+        Tool {
+            name: "names"
+            title: "Names in a file"
+            description: "Type-checks a file with what it belongs to and returns every name it mentions: its line and column, hover text, doc comment, where it is defined, and the first name that refers to the same definition."
+            input: Input { arguments: [Argument { name: "file", kind: Kind.Text, about: "A .low source file.", required: true }, target_argument()] }
+            run: run_names
+        }
+        Tool {
+            name: "diagnostics"
+            title: "Errors and warnings"
+            description: "Type-checks a program or a library module with every lint rule and returns its errors, or its warnings when it has no error. Each diagnostic has a code, a severity, a span, a message, related places and fixes as text edits."
+            input: Input {
+                arguments: [
+                    Argument { name: "path", kind: Kind.Text, about: "A .low source file or a module directory.", required: true }
+                    Argument { name: "max_errors", kind: Kind.Whole, about: "Stop checking after this many errors. {diag.error_limit} when left out.", least: 1 }
+                    target_argument()
+                ]
+            }
+            run: run_diagnostics
+        }
+        Tool {
+            name: "test"
+            title: "Run tests"
+            description: "Builds the tests of each module and runs every test in its own process. Returns the exit status, 0 when every test passed, and one event per build, test, module and summary. A passing result is replayed while the test program and what it read are unchanged."
+            input: Input {
+                arguments: [
+                    Argument { name: "paths", kind: Kind.Texts, about: "Modules to test: a directory, std/module, file_test.low:line for the test at that line, or dir/... for every module below it. Every module of the project when left out." }
+                    Argument { name: "run", kind: Kind.Text, about: "Run only the tests whose name contains this text; separate subtest levels with /." }
+                    Argument { name: "skip", kind: Kind.Text, about: "Leave out the top-level tests whose name contains this text." }
+                    Argument { name: "failfast", kind: Kind.Flag, about: "Start no more tests after one fails." }
+                    Argument { name: "nocache", kind: Kind.Flag, about: "Build every program and run every test instead of reusing cached ones." }
+                    Argument { name: "timeout", kind: Kind.Whole, about: "Milliseconds before a test is killed, 0 for no limit. 30000 when left out." }
+                ]
+            }
+            reads_only: false
+            run: run_tests
+        }
+    ]
+}
+
+fn find_tool(name: str) -> Tool? {
+    for tool in tools() {
+        if tool.name == name {
+            return tool
+        }
+    }
+    none
+}
+
+fn listed(name: str, lines: str) -> str {
+    var records: []str = []
+    for line in text.lines(lines) {
+        if line != "" {
+            records.push(line)
+        }
+    }
+    "{{\"{name}\":[{text.join(records, ",")}]}}"
+}
+
+fn compact(name: str, encoded: str) -> str ! ToolError {
+    let parsed = json.parse(bytes(encoded)) catch {
+        _ => fail ToolError.Failed("{name}: the output is not JSON")
+    }
+    let held = match parsed {
+        Null => json.Value.Array([])
+        _ => parsed
+    }
+    json.stringify(json.object_value([json.member(name, held)]), 0)
+}
+
+fn run_context(h: Host, given: json.Value, stop: *cancel.Token) -> str ! ToolError {
+    let config = context.Config {
+        target: text_argument(given, "definition") ?? ""
+        platform: platform_argument(given)?
+        depth: whole_argument(given, "depth", 1)
+        budget: whole_argument(given, "budget", 0)
+        callers: flag_argument(given, "callers")
+        json: true
+    }
+    let found = context.context(h.docs, config) catch {
+        e => fail ToolError.Failed(context.message(e))
+    }
+    listed("records", found)
+}
+
+fn run_refs(h: Host, given: json.Value, stop: *cancel.Token) -> str ! ToolError {
+    let found = context.refs(h.docs, text_argument(given, "definition") ?? "", platform_argument(given)?, true) catch {
+        e => fail ToolError.Failed(context.message(e))
+    }
+    listed("refs", found)
+}
+
+fn run_doc(h: Host, given: json.Value, stop: *cancel.Token) -> str ! ToolError {
+    let place = text_argument(given, "path") ?? ""
+    let document = h.doc
+    let encoded = document(h.docs, place, platform_argument(given)?)?
+    if place == "index" {
+        return compact("packages", encoded)?
+    }
+    compact("modules", encoded)?
+}
+
+fn run_names(h: Host, given: json.Value, stop: *cancel.Token) -> str ! ToolError {
+    let name = h.names
+    let encoded = name(h.docs, text_argument(given, "file") ?? "", platform_argument(given)?)?
+    compact("names", encoded)?
+}
+
+fn found_in(checked: *compiler.Checked) -> []*diag.Diagnostic ! ToolError {
+    match checked.error {
+        some(e) => match e {
+            Diag(inner) => diag.diagnostics(inner)
+            _ => fail ToolError.Failed(compiler.message(e))
+        }
+        none => {
+            let unit = checked.unit ?? return []
+            unit.warnings
+        }
+    }
+}
+
+fn run_diagnostics(h: Host, given: json.Value, stop: *cancel.Token) -> str ! ToolError {
+    let docs = compiler.overlay_copy(h.docs)
+    docs.checks = h.checks
+    docs.settings.max_errors = whole_argument(given, "max_errors", diag.error_limit)
+    let subject = compiler.Subject.Library(text_argument(given, "path") ?? "")
+    let checked = compiler.check(compiler.Request { subject, platform: platform_argument(given)?, docs })
+    var lines: []str = []
+    for d in found_in(checked)? {
+        lines.push(text.trim(diag.json_line(d, "")))
+    }
+    "{{\"diagnostics\":[{text.join(lines, ",")}]}}"
+}
+
+fn test_arguments(given: json.Value) -> []str {
+    var args = ["test", "--json"]
+    for name in ["run", "skip"] {
+        match text_argument(given, name) {
+            some(value) => {
+                args.push("--{name}")
+                args.push(value)
+            }
+            none => {}
+        }
+    }
+    for name in ["failfast", "nocache"] {
+        if flag_argument(given, name) {
+            args.push("--{name}")
+        }
+    }
+    match json.field_int(given, "timeout") {
+        some(limit) => {
+            args.push("--timeout")
+            args.push("{limit}")
+        }
+        none => {}
+    }
+    for place in texts_argument(given, "paths") {
+        args.push(place)
+    }
+    args
+}
+
+fn events_of(out: str) -> []json.Value {
+    var events: []json.Value = []
+    for line in text.lines(out) {
+        let event = json.parse(bytes(line)) or continue
+        events.push(event)
+    }
+    events
+}
+
+fn run_tests(h: Host, given: json.Value, stop: *cancel.Token) -> str ! ToolError {
+    var command = process.command(h.low, test_arguments(given))
+    command.stdin = process.Stdio.Null
+    let outcome = exec.run(exec.Request { command, stop }) catch {
+        e => fail ToolError.Failed("{h.low}: {diag.reason(e)}")
+    }
+    let events = events_of(outcome.stdout)
+    let status = exec.status(outcome.exit)
+    if events.len == 0 && status != 0 {
+        fail ToolError.Failed(text.trim(outcome.stderr))
+    }
+    json.stringify(json.object_value([json.int_member("status", status), json.array_member("events", events), json.text_member("stderr", outcome.stderr)]), 0)
+}

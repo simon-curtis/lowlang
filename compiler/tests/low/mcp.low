@@ -1,0 +1,256 @@
+import std/file
+import std/io
+import std/json
+import std/os
+import std/process
+import std/slices
+import std/testing
+import std/text
+
+const mismatched_source = "pub fn count() -> i64 {{\n    \"three\"\n}}\n"
+
+const stamped_source = "import shapes\nimport std/buildinfo\n\npub fn built(p: shapes.Point) -> str {{\n    \"{{p.area()}} {{buildinfo.revision}}\"\n}}\n"
+
+const passing_test = "import std/testing\n\nfn test_adds(t: *testing.T) {{\n    t.equal(1 + 1, 2)\n}}\n"
+
+struct Agent {
+    child: *process.ChildHandle
+    project: str
+    held: []u8 = []
+}
+
+fn written(t: *testing.T, dir: str, name: str, source: str) {
+    file.mkdir_all(dir) catch {
+        e => t.fatal("create {dir}: {e}")
+    }
+    let place = file.child_path(dir, name)
+    file.write_text(place, source) catch {
+        e => t.fatal("write {place}: {e}")
+    }
+}
+
+fn mcp_project(t: *testing.T, c: Commands) -> str {
+    let project = file.child_path(c.dir, "project")
+    written(t, project, "low.mod", "")
+    for module in ["app", "shapes"] {
+        let name = "{module}/{module}.low"
+        written(t, file.child_path(project, module), "{module}.low", held(t, file.child_path(context_project, name)))
+    }
+    written(t, file.child_path(project, "stamped"), "stamped.low", stamped_source)
+    written(t, file.child_path(project, "broken"), "broken.low", mismatched_source)
+    written(t, file.child_path(project, "sums"), "sums_test.low", passing_test)
+    project
+}
+
+fn start_agent(t: *testing.T, c: Commands) -> *Agent? {
+    let project = mcp_project(t, c)
+    if t.failed() {
+        return none
+    }
+    let env = os.environment()
+    env["LOW_CACHE"] = file.child_path(c.dir, "cache")
+    var command = process.command(c.low, ["mcp"])
+    command.env = env
+    command.dir = project
+    command.stdin = process.Stdio.Piped
+    command.stdout = process.Stdio.Piped
+    let child = process.start_handle(command) catch {
+        e => {
+            t.fatal("{c.low} mcp: {e}")
+            return none
+        }
+    }
+    new(Agent { child, project })
+}
+
+fn send(t: *testing.T, a: *Agent, lines: []str) {
+    let input = a.child.stdin ?? return
+    let joined = text.join(lines, "\n")
+    io.write_str(input, "{joined}\n") catch {
+        e => t.fatal("write to low mcp: {e}")
+    }
+}
+
+fn close_input(a: *Agent) {
+    let input = a.child.stdin ?? return
+    input.close()
+    a.child.stdin = none
+}
+
+fn stop_agent(a: *Agent) {
+    close_input(a)
+    process.wait_exit_on(a.child) or {}
+}
+
+fn answer(t: *testing.T, a: *Agent) -> json.Value? {
+    let output = a.child.stdout ?? return none
+    let buffer = io.buffer(65536)
+    for {
+        let at = text.index_byte(str(a.held), '\n')
+        if at >= 0 {
+            let line = a.held[..at]
+            a.held = a.held[at + 1..]
+            return json.parse(line) catch {
+                e => {
+                    t.fatal("low mcp wrote a line that is not JSON: {str(line)}")
+                    none
+                }
+            }
+        }
+        let n = output.read(buffer) or 0
+        if n == 0 {
+            return none
+        }
+        io.append(mut a.held, buffer[..n])
+    }
+}
+
+fn asked(t: *testing.T, a: *Agent, id: i64, method: str, params: str) -> json.Value {
+    send(t, a, ["{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{params}}}"])
+    let reply = answer(t, a) ?? {
+        t.fatal("low mcp ended before it answered {method}")
+        return json.Value.Null
+    }
+    t.equal(json.field_int(reply, "id") ?? -1, id)
+    reply
+}
+
+fn called(t: *testing.T, a: *Agent, id: i64, tool: str, arguments: str) -> json.Value {
+    let reply = asked(t, a, id, "tools/call", "{{\"name\":\"{tool}\",\"arguments\":{arguments}}}")
+    json.field(reply, "result")
+}
+
+fn structured(t: *testing.T, result: json.Value, name: str) -> []json.Value {
+    let content = json.field(result, "structuredContent")
+    let shown = json.field_text(json.at(json.field(result, "content"), 0) ?? json.Value.Null, "text") ?? ""
+    let same = json.parse(bytes(shown)) or json.Value.Null
+    if !json.equal(same, content) || json.stringify(json.field(result, "isError"), 0) != "false" {
+        t.error("{name}: {json.stringify(result, 0)}")
+    }
+    items_of(json.field(content, name))
+}
+
+fn items_of(listed: json.Value) -> []json.Value {
+    var found: []json.Value = []
+    match listed {
+        Array(items) => {
+            found = items
+        }
+        _ => {}
+    }
+    found
+}
+
+fn texts(items: []json.Value, name: str) -> str {
+    text.join(items.map(fn(item) json.field_text(item, name) ?? ""), ", ")
+}
+
+fn counts(result: json.Value) -> str {
+    let meta = json.field(result, "_meta")
+    "checked {json.int_of(meta, "checked")}, reused {json.int_of(meta, "reused")}"
+}
+
+fn refusal(reply: json.Value) -> str {
+    let failure = json.field(reply, "error")
+    "{json.stringify(json.field(reply, "id"), 0)} {json.int_of(failure, "code")}"
+}
+
+fn tool_error(result: json.Value) -> str {
+    let shown = json.field_text(json.at(json.field(result, "content"), 0) ?? json.Value.Null, "text") ?? ""
+    "{json.stringify(json.field(result, "isError"), 0)} {shown}"
+}
+
+fn test_mcp_answers_each_tool_over_stdio(t: *testing.T, shared: *SharedLow) {
+    let c = new_commands(t, shared)
+    defer file.remove_all(c.dir) or {}
+    let a = start_agent(t, c) ?? return
+    defer stop_agent(a)
+    let hello = json.field(asked(t, a, 1, "initialize", "{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"test\",\"version\":\"0\"}}}}"), "result")
+    t.equal(json.text_of(hello, "protocolVersion"), "2025-06-18")
+    t.equal(json.stringify(json.field(hello, "capabilities"), 0), "{{\"tools\":{{}}}}")
+    send(t, a, ["{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}"])
+    let tools = items_of(json.field(json.field(asked(t, a, 2, "tools/list", "{{}}"), "result"), "tools"))
+    t.equal(texts(tools, "name"), "context, refs, doc, names, diagnostics, test")
+    t.equal(texts(tools.map(fn(tool) json.field(tool, "inputSchema")), "type"), "object, object, object, object, object, object")
+    t.equal(json.stringify(json.field(json.field(tools[0], "inputSchema"), "required"), 0), "[\"definition\"]")
+    let records = structured(t, called(t, a, 3, "context", "{{\"definition\":\"app.describe\",\"callers\":true}}"), "records")
+    t.equal(texts(records, "kind"), "definition, import, import, use, use, use, use, use, caller")
+    t.equal(texts(records[3..8], "name"), "shapes.Point, shapes.Shade, shapes.largest, std/text.join, shapes.area")
+    let refs = structured(t, called(t, a, 4, "refs", "{{\"definition\":\"shapes.area\"}}"), "refs")
+    t.equal(text.join(refs.map(fn(r) "{json.text_of(r, "file")}:{json.int_of(r, "line")}:{json.int_of(r, "column")}"), ", "), "app/app.low:10:20, app/app.low:14:22, stamped/stamped.low:5:9")
+    let modules = structured(t, called(t, a, 5, "doc", "{{\"path\":\".\"}}"), "modules")
+    t.equal(texts(modules, "path"), "app, broken, shapes, stamped")
+    let names = structured(t, called(t, a, 6, "names", "{{\"file\":\"app/app.low\"}}"), "names")
+    t.equal(texts(names[..4], "name"), "shapes, std/text, describe, p")
+    t.equal(json.text_of(names[2], "hover"), "fn describe(p: shapes.Point, s: shapes.Shade) -> str")
+    let found = structured(t, called(t, a, 7, "diagnostics", "{{\"path\":\"broken\"}}"), "diagnostics")
+    t.equal(text.join(found.map(fn(d) "{json.text_of(d, "severity")} {json.text_of(d, "code")} {json.int_of(d, "line")}"), ", "), "error return-type 1")
+    let ran = called(t, a, 8, "test", "{{\"paths\":[\"sums\"]}}")
+    let events = structured(t, ran, "events")
+    t.equal(json.int_of(json.field(ran, "structuredContent"), "status"), 0)
+    t.equal(texts(events, "event"), "build, test, module, summary")
+    t.equal("{json.text_of(events[1], "test")} {json.text_of(events[1], "result")}", "adds pass")
+}
+
+fn test_mcp_keeps_a_check_until_a_file_it_read_changes(t: *testing.T, shared: *SharedLow) {
+    let c = new_commands(t, shared)
+    defer file.remove_all(c.dir) or {}
+    let a = start_agent(t, c) ?? return
+    defer stop_agent(a)
+    let wanted = "{{\"definition\":\"app.describe\"}}"
+    let first = called(t, a, 1, "context", wanted)
+    t.equal(counts(first), "checked 1, reused 0")
+    let second = called(t, a, 2, "context", wanted)
+    t.equal(counts(second), "checked 0, reused 1")
+    t.is_true(json.equal(json.field(second, "structuredContent"), json.field(first, "structuredContent")))
+    let untouched = "{{\"definition\":\"shapes.area\"}}"
+    t.equal(counts(called(t, a, 3, "context", untouched)), "checked 1, reused 0")
+    let source = file.child_path(a.project, "app/app.low")
+    written(t, file.child_path(a.project, "app"), "app.low", "// moved down\n{held(t, source)}")
+    let third = called(t, a, 4, "context", wanted)
+    t.equal(counts(third), "checked 1, reused 0")
+    t.equal(json.int_of(structured(t, third, "records")[0], "line"), json.int_of(structured(t, first, "records")[0], "line") + 1)
+    t.equal(counts(called(t, a, 5, "context", wanted)), "checked 0, reused 1")
+    let everywhere = "{{\"definition\":\"shapes.area\"}}"
+    t.equal(counts(called(t, a, 7, "refs", everywhere)), "checked 1, reused 0")
+    t.equal(counts(called(t, a, 8, "refs", everywhere)), "checked 0, reused 1")
+    t.equal(counts(called(t, a, 6, "context", untouched)), "checked 0, reused 1")
+}
+
+fn test_mcp_tells_a_tool_error_from_a_malformed_request(t: *testing.T, shared: *SharedLow) {
+    let c = new_commands(t, shared)
+    defer file.remove_all(c.dir) or {}
+    let a = start_agent(t, c) ?? return
+    defer stop_agent(a)
+    t.equal(tool_error(called(t, a, 1, "refs", "{{\"definition\":\"shapes.absent\"}}")), "true shapes: no definition named absent")
+    t.equal(tool_error(called(t, a, 2, "refs", "{{\"definition\":7}}")), "true argument definition must be a string")
+    t.equal(tool_error(called(t, a, 3, "refs", "{{}}")), "true argument definition is required")
+    t.equal(tool_error(called(t, a, 4, "refs", "{{\"definition\":\"shapes.area\",\"depth\":2}}")), "true unknown argument depth; the arguments are definition, target")
+    t.equal(refusal(asked(t, a, 5, "tools/call", "{{\"name\":\"absent\"}}")), "5 -32602")
+    t.equal(refusal(asked(t, a, 6, "tools/absent", "{{}}")), "6 -32601")
+    send(t, a, ["{{\"jsonrpc\":\"2.0\",\"id\":7}}", "[1]", "not json"])
+    t.equal(refusal(answer(t, a) ?? json.Value.Null), "7 -32600")
+    t.equal(refusal(answer(t, a) ?? json.Value.Null), "null -32600")
+    t.equal(refusal(answer(t, a) ?? json.Value.Null), "null -32700")
+}
+
+fn test_mcp_drops_a_cancelled_call(t: *testing.T, shared: *SharedLow) {
+    let c = new_commands(t, shared)
+    defer file.remove_all(c.dir) or {}
+    let a = start_agent(t, c) ?? return
+    defer stop_agent(a)
+    send(t, a, [
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"context\",\"arguments\":{{\"definition\":\"app.describe\"}}}}}}",
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"refs\",\"arguments\":{{\"definition\":\"shapes.area\"}}}}}}",
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{\"requestId\":2}}}}",
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}}",
+    ])
+    close_input(a)
+    let answered: [str: bool] = [:]
+    for {
+        let reply = answer(t, a) ?? break
+        answered[json.stringify(json.field(reply, "id"), 0)] = true
+    }
+    t.equal(answered.len, 2)
+    t.is_true(answered["1"] != none && answered["3"] != none)
+}

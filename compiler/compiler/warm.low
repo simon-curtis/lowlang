@@ -1,0 +1,255 @@
+import diag
+import target
+import std/hash
+import std/io
+import std/path
+import std/sync
+import std/text
+
+const kept_checks = 16
+
+enum Access {
+    Read = 0
+    Stat = 1
+    List = 2
+    Real = 3
+    Stamped = 4
+}
+
+struct Seen {
+    access: Access
+    name: str
+    print: str
+}
+
+struct Kept {
+    checked: *Checked
+    seen: []Seen
+}
+
+struct Watch {
+    lock: sync.Mutex
+    seen: []Seen = []
+    prints: [str: str] = [:]
+    repeatable: bool = true
+}
+
+fn stamp_print(s: Stamp) -> str {
+    "{s.revision} {s.time}"
+}
+
+/// The checks one process keeps warm. A `check` through an `Overlay` that holds one answers a request from here while everything its check read gives what it gave then, and `checked` and `reused` count the checks run and the answers kept.
+pub struct Checks {
+    held: [str: *Kept] = [:]
+    pub checked: i64 = 0
+    pub reused: i64 = 0
+}
+
+pub fn new_checks() -> *Checks {
+    new(Checks {})
+}
+
+fn subject_key(s: Subject) -> str {
+    match s {
+        Program(entry) => "program\0{entry}"
+        Library(entry) => "library\0{entry}"
+        Tests(module_path) => "tests\0{module_path}"
+        Imports(survey) => "imports\0{survey.dir}\0{survey.module}\0{survey.importers}"
+    }
+}
+
+fn project_key(given: Project?) -> str {
+    let held = given ?? return "unread"
+    "project\0{held.root}"
+}
+
+fn check_key(r: Request) -> str {
+    var parts = [subject_key(r.subject), target.string(r.platform), project_key(r.project), "{r.docs.settings.max_errors}", "{r.docs.settings.debug}"]
+    for name in r.docs.files {
+        let contents = r.docs.files[name] ?? ""
+        parts.push("{name}\0{hash.wyhash(bytes(contents), 0)}")
+    }
+    text.join(parts, "\0")
+}
+
+fn failure_print(e: io.Error) -> str {
+    "failed {diag.reason(e)}"
+}
+
+fn data_print(data: []u8) -> str {
+    "file {data.len} {hash.wyhash(data, 0)}"
+}
+
+fn info_print(info: Info) -> str {
+    "info {info.size} {info.dir} {info.regular}"
+}
+
+fn entries_print(entries: []Entry) -> str {
+    var names: []str = []
+    for entry in entries {
+        names.push("{entry.name} {entry.dir} {entry.link} {entry.regular}")
+    }
+    text.join(names, "\0")
+}
+
+fn current(disk: Disk, s: Seen) -> str {
+    match s.access {
+        Read => {
+            let read = disk.read
+            let data = read(s.name) catch {
+                e => return failure_print(e)
+            }
+            data_print(data)
+        }
+        Stat => {
+            let stat = disk.stat
+            let info = stat(s.name) catch {
+                e => return failure_print(e)
+            }
+            info_print(info)
+        }
+        List => {
+            let list = disk.list
+            let entries = list(s.name) catch {
+                e => return failure_print(e)
+            }
+            entries_print(entries)
+        }
+        Real => {
+            let real = disk.real
+            real(s.name) catch {
+                e => failure_print(e)
+            }
+        }
+        Stamped => {
+            let stamp = disk.stamp
+            stamp_print(stamp(s.name))
+        }
+    }
+}
+
+fn unchanged(k: *Kept, disk: Disk) -> bool {
+    for s in k.seen {
+        if current(disk, s) != s.print {
+            return false
+        }
+    }
+    true
+}
+
+fn saw(w: *Watch, access: Access, name: str, print: str) {
+    let identity = "{access.index}\0{name}"
+    sync.lock(w.lock)
+    match w.prints[identity] {
+        some(earlier) => {
+            if earlier != print {
+                w.repeatable = false
+            }
+        }
+        none => {
+            w.prints[identity] = print
+            w.seen.push(Seen { access, name, print })
+        }
+    }
+    sync.unlock(w.lock)
+}
+
+fn recording(w: *Watch, disk: Disk) -> Disk {
+    let read = disk.read
+    let stat = disk.stat
+    let list = disk.list
+    let real = disk.real
+    let stamp = disk.stamp
+    var recorded = disk
+    recorded.read = fn(name: str) -> []u8 ! io.Error {
+        let data = read(name) catch {
+            e => {
+                w.saw(Access.Read, name, failure_print(e))
+                fail e
+            }
+        }
+        w.saw(Access.Read, name, data_print(data))
+        data
+    }
+    recorded.stat = fn(name: str) -> Info ! io.Error {
+        let info = stat(name) catch {
+            e => {
+                w.saw(Access.Stat, name, failure_print(e))
+                fail e
+            }
+        }
+        w.saw(Access.Stat, name, info_print(info))
+        info
+    }
+    recorded.list = fn(name: str) -> []Entry ! io.Error {
+        let entries = list(name) catch {
+            e => {
+                w.saw(Access.List, name, failure_print(e))
+                fail e
+            }
+        }
+        w.saw(Access.List, name, entries_print(entries))
+        entries
+    }
+    recorded.real = fn(name: str) -> str ! io.Error {
+        let resolved = real(name) catch {
+            e => {
+                w.saw(Access.Real, name, failure_print(e))
+                fail e
+            }
+        }
+        w.saw(Access.Real, name, resolved)
+        resolved
+    }
+    recorded.stamp = fn(root: str) -> Stamp {
+        let stamped = stamp(root)
+        w.saw(Access.Stamped, root, stamp_print(stamped))
+        stamped
+    }
+    recorded
+}
+
+fn watch_manifest(disk: Disk, given: Project?) {
+    let held = given ?? return
+    let read = disk.read
+    read(path.join([held.root, manifest_file])) or return
+}
+
+fn keep(c: *Checks, key: str, kept: *Kept) {
+    c.held.delete(key)
+    c.held[key] = kept
+    if c.held.len <= kept_checks {
+        return
+    }
+    for oldest in c.held {
+        c.held.delete(oldest)
+        return
+    }
+}
+
+fn recall(c: *Checks, r: Request) -> *Checked {
+    let key = check_key(r)
+    match c.held[key] {
+        some(kept) => {
+            if kept.unchanged(r.docs.disk) {
+                c.reused += 1
+                c.keep(key, kept)
+                return kept.checked
+            }
+        }
+        none => {}
+    }
+    let watch = new(Watch { lock: sync.mutex() })
+    let docs = overlay_copy(r.docs)
+    docs.disk = watch.recording(r.docs.disk)
+    watch_manifest(docs.disk, r.project)
+    var watched = r
+    watched.docs = docs
+    let checked = run_check(watched)
+    c.checked += 1
+    c.held.delete(key)
+    if watch.repeatable {
+        c.keep(key, new(Kept { checked, seen: watch.seen }))
+    }
+    checked
+}
