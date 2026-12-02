@@ -3,12 +3,14 @@ import std/builder
 pub enum Failure {
     Budget
     Undefined
+    Ambiguous
 }
 
 pub fn failure_message(f: Failure) -> str {
     match f {
         Budget => "step budget exhausted"
         Undefined => "program has undefined behaviour"
+        Ambiguous => "result depends on a capacity the model does not know or on a map changed while it is walked"
     }
 }
 
@@ -16,11 +18,35 @@ enum Halt {
     Trap(message: str)
     Budget
     Undefined
+    Ambiguous
+}
+
+const index_trap = "index out of range"
+const unknown_capacity = -1
+
+struct Object {
+    id: i64
+    items: []Value
+    keys: []Value = []
+    walks: i64 = 0
 }
 
 struct Value {
     bits: u64 = 0
     float: f64 = 0.0
+    text: str = ""
+    has: bool = false
+    obj: *Object? = none
+    off: i64 = 0
+    len: i64 = 0
+    cap: i64 = 0
+}
+
+struct Place {
+    frame: *Frame? = none
+    name: str = ""
+    obj: *Object? = none
+    at: i64 = 0
 }
 
 pub struct Outcome {
@@ -69,6 +95,8 @@ struct Interpreter {
     out: builder.Builder
     steps: i64
     budget: i64
+    frames: []*Frame
+    objects: i64
 }
 
 pub fn run(p: *Program, budget: i64) -> Outcome ! Failure {
@@ -77,12 +105,13 @@ pub fn run(p: *Program, budget: i64) -> Outcome ! Failure {
         funcs[f.name] = f
     }
     let out = builder.builder()
-    let ip = new(Interpreter { funcs, out, steps: 0, budget })
     let f = new(Frame { vars: [:] })
+    let ip = new(Interpreter { funcs, out, steps: 0, budget, frames: [f], objects: 0 })
     block(ip, p.main, f) catch {
         Trap(message) => return Outcome { stdout: ip.out.to_str(), panic_message: message }
         Budget => fail Failure.Budget
         Undefined => fail Failure.Undefined
+        Ambiguous => fail Failure.Ambiguous
     }
     Outcome { stdout: ip.out.to_str() }
 }
@@ -92,7 +121,15 @@ fn flow_none() -> Flow {
 }
 
 fn tick(ip: *Interpreter) ! Halt {
-    ip.steps += 1
+    charge(ip, 1)?
+}
+
+fn charge_size(ip: *Interpreter, size: i64) ! Halt {
+    charge(ip, size / 64)?
+}
+
+fn charge(ip: *Interpreter, steps: i64) ! Halt {
+    ip.steps += steps
     if ip.steps > ip.budget {
         fail Budget
     }
@@ -113,7 +150,7 @@ fn stmt(ip: *Interpreter, s: Stmt, f: *Frame) -> Flow ! Halt {
     match s {
         Let(n) => {
             let v = eval(ip, n.init, f)?
-            f.vars[n.name] = v
+            f.vars[n.name] = settle(ip, n.ty, v)
             flow_none()
         }
         Assign(n) => {
@@ -136,10 +173,280 @@ fn stmt(ip: *Interpreter, s: Stmt, f: *Frame) -> Flow ! Halt {
         }
         Print(n) => {
             let v = eval(ip, n.value, f)?
-            print_value(ip, expr_type(n.value), v)
+            print_value(ip, type_of(n.value), v)?
+            flow_none()
+        }
+        Push(n) => {
+            push_value(ip, n, f)?
+            flow_none()
+        }
+        Truncate(n) => {
+            let count = eval(ip, n.count, f)?
+            let place = resolve(ip, n.target, f)?
+            var v = stored(place)
+            v.len = position(expr_type(n.count), count, v.len + 1)?
+            keep(place, v)
+            flow_none()
+        }
+        Pop(n) => {
+            let place = resolve(ip, n.target, f)?
+            var v = stored(place)
+            if v.len > 0 {
+                v.len -= 1
+            }
+            keep(place, v)
+            flow_none()
+        }
+        Each(n) => each_loop(ip, n, f)?
+        Branch(n) => {
+            let subject = eval(ip, n.subject, f)?
+            let arm = chosen(type_of(n.subject), subject, n.arms.len)?
+            bind(ip, type_of(n.subject), subject, n.arms[arm].names, f)
+            block(ip, n.arms[arm].body, f)?
+        }
+        Delete(n) => {
+            let base = eval(ip, n.target, f)?
+            let key = eval(ip, n.key, f)?
+            let obj = unwalked(base)?
+            let at = find_key(obj, key_type(type_of(n.target)), key)
+            if at >= 0 {
+                obj.keys = removed(obj.keys, at)
+                obj.items = removed(obj.items, at)
+            }
             flow_none()
         }
     }
+}
+
+fn removed(values: []Value, at: i64) -> []Value {
+    var out: []Value = []
+    for i, v in values {
+        if i != at {
+            out.push(v)
+        }
+    }
+    out
+}
+
+fn chosen(ty: *Type, subject: Value, arms: i64) -> i64 ! Halt {
+    var arm = i64(subject.bits)
+    if ty.shape == Shape.Optional {
+        arm = if subject.has { 0 } else { 1 }
+    }
+    if arm >= arms {
+        fail Undefined
+    }
+    arm
+}
+
+fn bind(ip: *Interpreter, ty: *Type, subject: Value, names: []str, f: *Frame) {
+    if ty.shape == Shape.Optional {
+        if subject.has && names.len > 0 {
+            var inner = settle(ip, element(ty), subject)
+            inner.has = false
+            f.vars[names[0]] = inner
+        }
+        return
+    }
+    let obj = subject.obj ?? return
+    let fields = ty.variants[i64(subject.bits)].fields
+    for i, name in names {
+        if i < obj.items.len && i < fields.len {
+            f.vars[name] = settle(ip, fields[i].ty, obj.items[i])
+        }
+    }
+}
+
+fn settle(ip: *Interpreter, ty: *Type, v: Value) -> Value {
+    match ty.shape {
+        Struct => copied(ip, ty.fields, v)
+        Enum => {
+            if i64(v.bits) >= ty.variants.len {
+                return v
+            }
+            copied(ip, ty.variants[i64(v.bits)].fields, v)
+        }
+        Optional => {
+            if !v.has {
+                return v
+            }
+            settle(ip, element(ty), v)
+        }
+        _ => v
+    }
+}
+
+fn copied(ip: *Interpreter, fields: []Field, v: Value) -> Value {
+    let obj = v.obj ?? return v
+    var items: []Value = []
+    for i, field in fields {
+        if i < obj.items.len {
+            items.push(settle(ip, field.ty, obj.items[i]))
+        }
+    }
+    var copy = v
+    copy.obj = object(ip, items)
+    copy
+}
+
+fn object(ip: *Interpreter, items: []Value) -> *Object {
+    ip.objects += 1
+    new(Object { id: ip.objects, items })
+}
+
+fn resolve(ip: *Interpreter, target: Expr, f: *Frame) -> Place ! Halt {
+    match target {
+        Var(n) => Place { frame: f, name: n.name }
+        Member(n) => {
+            let base = eval(ip, n.base, f)?
+            let obj = elements(base)?
+            if n.index >= obj.items.len {
+                fail Undefined
+            }
+            Place { obj, at: n.index }
+        }
+        Index(n) => {
+            if !is_slice(type_of(n.base)) {
+                fail Undefined
+            }
+            let base = eval(ip, n.base, f)?
+            let index = eval(ip, n.index, f)?
+            let obj = elements(base)?
+            Place { obj, at: base.off + position(expr_type(n.index), index, base.len)? }
+        }
+        _ => fail Undefined
+    }
+}
+
+fn stored(p: Place) -> Value {
+    match p.frame {
+        some(f) => f.vars[p.name] ?? Value {}
+        none => {
+            let obj = p.obj ?? return Value {}
+            obj.items[p.at]
+        }
+    }
+}
+
+fn keep(p: Place, v: Value) {
+    match p.frame {
+        some(f) => {
+            f.vars[p.name] = v
+        }
+        none => {
+            let obj = p.obj ?? return
+            obj.items[p.at] = v
+        }
+    }
+}
+
+fn unwalked(v: Value) -> *Object ! Halt {
+    let obj = elements(v)?
+    if obj.walks > 0 {
+        fail Ambiguous
+    }
+    obj
+}
+
+fn find_key(obj: *Object, ty: *Type, key: Value) -> i64 {
+    for i, k in obj.keys {
+        if (ty.shape == Shape.Str && k.text == key.text) || (ty.shape != Shape.Str && k.bits == key.bits) {
+            return i
+        }
+    }
+    -1
+}
+
+fn map_store(ip: *Interpreter, target: *Index, value: Value, f: *Frame) ! Halt {
+    let base = eval(ip, target.base, f)?
+    let key = eval(ip, target.index, f)?
+    let obj = unwalked(base)?
+    let at = find_key(obj, key_type(type_of(target.base)), key)
+    if at >= 0 {
+        obj.items[at] = value
+        return
+    }
+    obj.keys.push(key)
+    obj.items.push(value)
+}
+
+fn elements(v: Value) -> *Object ! Halt {
+    v.obj ?? {
+        fail Undefined
+    }
+}
+
+fn position(kind: Kind, index: Value, len: i64) -> i64 ! Halt {
+    if signed(kind) {
+        let at = extend(kind, index.bits)
+        if at < 0 || at >= len {
+            fail Trap(index_trap)
+        }
+        return at
+    }
+    if index.bits >= u64(len) {
+        fail Trap(index_trap)
+    }
+    i64(index.bits)
+}
+
+fn allocate(ip: *Interpreter, items: []Value) -> Value {
+    Value { obj: object(ip, items), len: items.len, cap: unknown_capacity }
+}
+
+fn references(ip: *Interpreter, v: Value, target: i64, mut seen: [i64: bool]) -> i64 ! Halt {
+    let obj = v.obj ?? return 0
+    var count = if obj.id == target { 1 } else { 0 }
+    if seen[obj.id] != none {
+        return count
+    }
+    tick(ip)?
+    seen[obj.id] = true
+    for item in obj.items {
+        count += references(ip, item, target, mut seen)?
+    }
+    count
+}
+
+fn shared(ip: *Interpreter, target: i64) -> bool ! Halt {
+    var seen: [i64: bool] = [:]
+    var count = 0
+    for frame in ip.frames {
+        for _, v in frame.vars {
+            count += references(ip, v, target, mut seen)?
+        }
+    }
+    count > 1
+}
+
+fn push_value(ip: *Interpreter, s: *Push, f: *Frame) ! Halt {
+    let pushed = eval(ip, s.value, f)?
+    let value = settle(ip, type_of(s.value), pushed)
+    let place = resolve(ip, s.target, f)?
+    var v = stored(place)
+    let obj = elements(v)?
+    let end = v.off + v.len
+    if v.cap == v.len {
+        charge_size(ip, v.len)?
+        var items: []Value = []
+        for i in v.off..end {
+            items.push(obj.items[i])
+        }
+        items.push(value)
+        keep(place, allocate(ip, items))
+        return
+    }
+    if v.cap == unknown_capacity {
+        if shared(ip, obj.id)? {
+            fail Ambiguous
+        }
+        obj.items.truncate(end)
+        obj.items.push(value)
+    } else {
+        obj.items[end] = value
+    }
+    v.len += 1
+    keep(place, v)
 }
 
 fn jump_flow(s: *Jump) -> Flow {
@@ -149,25 +456,112 @@ fn jump_flow(s: *Jump) -> Flow {
     Flow { signal: Signal.FlowBreak, target: s.target }
 }
 
-fn assign(ip: *Interpreter, s: *Assign, f: *Frame) ! Halt {
-    let value = eval(ip, s.value, f)?
-    if s.op == Op.Set {
-        f.vars[s.name] = value
-        return
+fn map_target(target: Expr) -> *Index? {
+    match target {
+        Index(n) => {
+            if type_of(n.base).shape == Shape.Map {
+                return n
+            }
+            none
+        }
+        _ => none
     }
-    let current = f.vars[s.name] ?? Value {}
-    let updated = binary(s.op, s.kind, expr_type(s.value), current, value)?
-    f.vars[s.name] = updated
 }
 
-fn print_value(ip: *Interpreter, kind: Kind, v: Value) {
-    if kind == Kind.Bool {
-        ip.out.write(if v.bits != 0 { "true" } else { "false" })
-    } else if signed(kind) {
-        ip.out.write("{extend(kind, v.bits)}")
-    } else {
-        ip.out.write("{v.bits}")
+fn assign(ip: *Interpreter, s: *Assign, f: *Frame) ! Halt {
+    let ty = type_of(s.target)
+    let evaluated = eval(ip, s.value, f)?
+    let value = settle(ip, ty, evaluated)
+    match map_target(s.target) {
+        some(entry) => {
+            if s.op != Op.Set {
+                fail Undefined
+            }
+            return map_store(ip, entry, value, f)
+        }
+        none => {}
     }
+    let place = resolve(ip, s.target, f)?
+    if s.op == Op.Set {
+        keep(place, value)
+        return
+    }
+    keep(place, binary(s.op, ty.kind, expr_type(s.value), stored(place), value)?)
+}
+
+fn each_loop(ip: *Interpreter, s: *Each, f: *Frame) -> Flow ! Halt {
+    let ty = type_of(s.base)
+    let base = eval(ip, s.base, f)?
+    let held = "{s.variable} in"
+    f.vars[held] = base
+    var count = base.len
+    match ty.shape {
+        Str => {
+            count = base.text.len
+        }
+        Map => {
+            let obj = elements(base)?
+            count = obj.keys.len
+            obj.walks += 1
+        }
+        _ => {}
+    }
+    var result = flow_none()
+    for i in 0..count {
+        tick(ip)?
+        each_bind(ip, s, ty, base, i, f)?
+        let fl = block(ip, s.body, f)?
+        let step = loop_flow(fl, s.id)
+        if step.exit {
+            result = step.result
+            break
+        }
+    }
+    f.vars.delete(held)
+    if ty.shape == Shape.Map {
+        let obj = elements(base)?
+        obj.walks -= 1
+    }
+    result
+}
+
+fn each_bind(ip: *Interpreter, s: *Each, ty: *Type, base: Value, i: i64, f: *Frame) ! Halt {
+    var position = Value { bits: u64(i) }
+    if ty.shape == Shape.Str {
+        if base.text[i] >= 0x80 {
+            fail Undefined
+        }
+        f.vars[s.variable] = Value { bits: u64(base.text[i]) }
+    } else {
+        let obj = elements(base)?
+        f.vars[s.variable] = settle(ip, element(ty), obj.items[base.off + i])
+        if ty.shape == Shape.Map {
+            position = obj.keys[i]
+        }
+    }
+    if s.position != "" {
+        f.vars[s.position] = position
+    }
+}
+
+fn rendered(ty: *Type, v: Value) -> str {
+    let kind = ty.kind
+    if ty.shape == Shape.Str {
+        return v.text
+    }
+    if kind == Kind.Bool {
+        return if v.bits != 0 { "true" } else { "false" }
+    }
+    if signed(kind) {
+        return "{extend(kind, v.bits)}"
+    }
+    "{v.bits}"
+}
+
+fn print_value(ip: *Interpreter, ty: *Type, v: Value) ! Halt {
+    let text = rendered(ty, v)
+    charge_size(ip, text.len)?
+    ip.out.write(text)
     ip.out.write("\n")
 }
 
@@ -213,11 +607,13 @@ fn while_holds(ip: *Interpreter, cond: Expr?, f: *Frame) -> bool ! Halt {
 fn while_loop(ip: *Interpreter, s: *While, f: *Frame) -> Flow ! Halt {
     var counter = 0
     for counter < s.bound {
+        f.vars[s.counter] = Value { bits: u64(counter) }
         if !while_holds(ip, s.cond, f)? {
             break
         }
         tick(ip)?
         counter += 1
+        f.vars[s.counter] = Value { bits: u64(counter) }
         let fl = block(ip, s.body, f)?
         let step = loop_flow(fl, s.id)
         if step.exit {
@@ -254,7 +650,217 @@ fn eval(ip: *Interpreter, e: Expr, f: *Frame) -> Value ! Halt {
         }
         Call(n) => call(ip, n, f)?
         Math(n) => math_expr(ip, n, f)?
+        SliceLit(n) => allocate(ip, settled(ip, n.items, f)?)
+        Index(n) => {
+            let base = eval(ip, n.base, f)?
+            let index = eval(ip, n.index, f)?
+            if type_of(n.base).shape == Shape.Str {
+                return Value { bits: u64(base.text[position(expr_type(n.index), index, base.text.len)?]) }
+            }
+            if !is_slice(type_of(n.base)) {
+                fail Undefined
+            }
+            let obj = elements(base)?
+            obj.items[base.off + position(expr_type(n.index), index, base.len)?]
+        }
+        Len(n) => {
+            let base = eval(ip, n.base, f)?
+            Value { bits: u64(extent(type_of(n.base), base)?) }
+        }
+        Reslice(n) => reslice(ip, n, f)?
+        StrLit(n) => Value { text: n.text }
+        Concat(n) => concat(ip, n, f)?
+        StructLit(n) => Value { obj: object(ip, settled(ip, n.values, f)?) }
+        Member(n) => {
+            let base = eval(ip, n.base, f)?
+            let obj = elements(base)?
+            if n.index >= obj.items.len {
+                fail Undefined
+            }
+            obj.items[n.index]
+        }
+        New(n) => {
+            let v = eval(ip, n.value, f)?
+            settle(ip, type_of(n.value), v)
+        }
+        Deref(n) => eval(ip, n.base, f)?
+        Absent(_) => Value {}
+        Present(n) => {
+            let inner = eval(ip, n.value, f)?
+            var v = settle(ip, type_of(n.value), inner)
+            v.has = true
+            v
+        }
+        Unwrap(n) => {
+            var v = eval(ip, n.base, f)?
+            if !v.has {
+                return eval(ip, n.fallback, f)
+            }
+            v.has = false
+            v
+        }
+        Missing(n) => {
+            let v = eval(ip, n.base, f)?
+            bool_value(!v.has)
+        }
+        Construct(n) => Value { bits: u64(n.variant), obj: object(ip, settled(ip, n.args, f)?) }
+        Match(n) => {
+            let subject = eval(ip, n.subject, f)?
+            let arm = chosen(type_of(n.subject), subject, n.arms.len)?
+            bind(ip, type_of(n.subject), subject, n.arms[arm].names, f)
+            eval(ip, n.arms[arm].value, f)?
+        }
+        MapLit(n) => map_value(ip, n, f)?
+        Lookup(n) => {
+            let base = eval(ip, n.base, f)?
+            let key = eval(ip, n.key, f)?
+            let obj = elements(base)?
+            let at = find_key(obj, key_type(type_of(n.base)), key)
+            if at < 0 {
+                return eval(ip, n.fallback, f)
+            }
+            obj.items[at]
+        }
+        Region(n) => {
+            let fl = block(ip, n.body, f)?
+            if fl.signal != Signal.FlowNone {
+                fail Undefined
+            }
+            let v = eval(ip, n.value, f)?
+            copied_out(ip, type_of(n.value), v)?
+        }
     }
+}
+
+fn copied_out(ip: *Interpreter, ty: *Type, v: Value) -> Value ! Halt {
+    match ty.shape {
+        Scalar => v
+        Str => v
+        Slice => {
+            let obj = elements(v)?
+            charge_size(ip, v.len)?
+            var items: []Value = []
+            for i in v.off..v.off + v.len {
+                items.push(copied_out(ip, element(ty), obj.items[i])?)
+            }
+            Value { obj: object(ip, items), len: items.len, cap: items.len }
+        }
+        Map => {
+            let obj = elements(v)?
+            charge_size(ip, obj.items.len)?
+            var items: []Value = []
+            for item in obj.items {
+                items.push(copied_out(ip, element(ty), item)?)
+            }
+            let copy = object(ip, items)
+            for k in obj.keys {
+                copy.keys.push(k)
+            }
+            Value { obj: copy }
+        }
+        Struct => fields_out(ip, ty.fields, v)?
+        Pointer => fields_out(ip, element(ty).fields, v)?
+        Enum => {
+            if i64(v.bits) >= ty.variants.len {
+                fail Undefined
+            }
+            fields_out(ip, ty.variants[i64(v.bits)].fields, v)?
+        }
+        Optional => {
+            if !v.has {
+                return v
+            }
+            var inner = copied_out(ip, element(ty), v)?
+            inner.has = true
+            inner
+        }
+    }
+}
+
+fn fields_out(ip: *Interpreter, fields: []Field, v: Value) -> Value ! Halt {
+    let obj = elements(v)?
+    var items: []Value = []
+    for i, field in fields {
+        if i < obj.items.len {
+            items.push(copied_out(ip, field.ty, obj.items[i])?)
+        }
+    }
+    var copy = v
+    copy.obj = object(ip, items)
+    copy
+}
+
+fn settled(ip: *Interpreter, exprs: []Expr, f: *Frame) -> []Value ! Halt {
+    var items: []Value = []
+    for e in exprs {
+        let v = eval(ip, e, f)?
+        items.push(settle(ip, type_of(e), v))
+    }
+    items
+}
+
+fn extent(ty: *Type, v: Value) -> i64 ! Halt {
+    match ty.shape {
+        Str => v.text.len
+        Map => {
+            let obj = elements(v)?
+            obj.keys.len
+        }
+        _ => v.len
+    }
+}
+
+fn concat(ip: *Interpreter, e: *Concat, f: *Frame) -> Value ! Halt {
+    var out = builder.builder()
+    for part in e.parts {
+        let v = eval(ip, part, f)?
+        let text = rendered(type_of(part), v)
+        charge_size(ip, text.len)?
+        out.write(text)
+    }
+    Value { text: out.to_str() }
+}
+
+fn map_value(ip: *Interpreter, e: *MapLit, f: *Frame) -> Value ! Halt {
+    let obj = object(ip, [])
+    let ty = key_type(e.ty)
+    for i, k in e.keys {
+        if i >= e.values.len {
+            fail Undefined
+        }
+        let v = eval(ip, e.values[i], f)?
+        let key = eval(ip, k, f)?
+        if find_key(obj, ty, key) >= 0 {
+            fail Undefined
+        }
+        obj.keys.push(key)
+        obj.items.push(settle(ip, element(e.ty), v))
+    }
+    Value { obj }
+}
+
+fn bound_at(ip: *Interpreter, e: Expr?, fallback: i64, limit: i64, f: *Frame) -> i64 ! Halt {
+    match e {
+        some(x) => {
+            let v = eval(ip, x, f)?
+            position(expr_type(x), v, limit + 1)?
+        }
+        none => fallback
+    }
+}
+
+fn reslice(ip: *Interpreter, e: *Reslice, f: *Frame) -> Value ! Halt {
+    let base = eval(ip, e.base, f)?
+    let whole = extent(type_of(e.base), base)?
+    let lo = bound_at(ip, e.lo, 0, whole, f)?
+    let hi = bound_at(ip, e.hi, whole, whole, f)?
+    if lo > hi {
+        fail Trap(index_trap)
+    }
+    if type_of(e.base).shape == Shape.Str {
+        return Value { text: base.text[lo..hi] }
+    }
+    Value { obj: base.obj, off: base.off + lo, len: hi - lo, cap: hi - lo }
 }
 
 fn unary(ip: *Interpreter, e: *Unary, f: *Frame) -> Value ! Halt {
@@ -290,6 +896,9 @@ fn binary_expr(ip: *Interpreter, e: *Binary, f: *Frame) -> Value ! Halt {
         _ => {}
     }
     let r = eval(ip, e.r, f)?
+    if is_compare(e.op) && type_of(e.l).shape == Shape.Str {
+        return bool_value(compare_ordered(e.op, l.text, r.text))
+    }
     if is_compare(e.op) {
         return compare(e.op, expr_type(e.l), l, r)
     }
@@ -473,15 +1082,18 @@ fn float_to_int(to: Kind, v: f64) -> u64 ! Halt {
 fn call(ip: *Interpreter, e: *Call, f: *Frame) -> Value ! Halt {
     let callee = ip.funcs[e.callee] ?? panic("call of an unknown function")
     let call_frame = new(Frame { vars: [:] })
+    ip.frames.push(call_frame)
     for i, p in callee.params {
         let arg = eval(ip, e.args[i], f)?
-        call_frame.vars[p.name] = arg
+        call_frame.vars[p.name] = settle(ip, p.ty, arg)
     }
     let fl = block(ip, callee.body, call_frame)?
-    if fl.signal == Signal.FlowReturn {
-        return fl.value
+    var result = fl.value
+    if fl.signal != Signal.FlowReturn {
+        result = eval(ip, callee.tail, call_frame)?
     }
-    eval(ip, callee.tail, call_frame)?
+    ip.frames.truncate(ip.frames.len - 1)
+    result
 }
 
 fn math_expr(ip: *Interpreter, e: *Math, f: *Frame) -> Value ! Halt {

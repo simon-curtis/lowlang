@@ -85,6 +85,7 @@
 	.set CLOCK_MONOTONIC, 1
 	.set GC_OFF, 1
 	.set GC_STRESS, 2
+	.set GC_EVERY, 3
 	.set TICK_ENTER, 0
 	.set TICK_STOPPED, 1
 	.set TICK_MARKED, 2

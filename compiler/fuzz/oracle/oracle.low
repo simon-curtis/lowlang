@@ -29,6 +29,7 @@ const build_limit_ms = 600000
 
 pub enum Mode {
     Release
+    Collect
     Dev
     Browser
 }
@@ -36,8 +37,16 @@ pub enum Mode {
 fn mode_name(m: Mode) -> str {
     match m {
         Release => "release"
+        Collect => "collect"
         Dev => "dev"
         Browser => "browser"
+    }
+}
+
+fn run_modes(built: Mode) -> []Mode {
+    match built {
+        Release => [Mode.Release, Mode.Collect]
+        _ => [built]
     }
 }
 
@@ -64,8 +73,16 @@ pub struct Finding {
 }
 
 pub fn signature(f: Finding) -> str {
-    let detail = mask_digits(first_line(f.detail))
+    let detail = mask_numbers(first_line(f.detail), true)
+    let stdout = text.index(detail, "stdout ")
+    if stdout >= 0 {
+        return "{f.class}:{detail[..stdout + 6]}"
+    }
     "{f.class}:{detail}"
+}
+
+pub fn headline(f: Finding) -> str {
+    "{f.class}:{first_line(f.detail)}"
 }
 
 fn is_word(b: u8) -> bool {
@@ -76,7 +93,22 @@ fn is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
-fn mask_digits(s: str) -> str {
+fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f')
+}
+
+fn address_end(data: []u8, start: i64) -> i64 {
+    if start + 2 >= data.len || data[start] != '0' || data[start + 1] != 'x' {
+        return start
+    }
+    var end = start + 2
+    for end < data.len && is_hex(data[end]) {
+        end += 1
+    }
+    end
+}
+
+fn mask_numbers(s: str, decimals: bool) -> str {
     let data = bytes(s)
     var out: []u8 = []
     var i = 0
@@ -86,13 +118,19 @@ fn mask_digits(s: str) -> str {
             i += 1
             continue
         }
+        let word_before = i > 0 && is_word(data[i - 1])
+        let address = address_end(data, i)
+        if address > i && !word_before {
+            out.push('#')
+            i = address
+            continue
+        }
         var end = i
         for end < data.len && is_digit(data[end]) {
             end += 1
         }
-        let word_before = i > 0 && is_word(data[i - 1])
         let word_after = end < data.len && is_word(data[end])
-        if word_before || word_after {
+        if !decimals || word_before || word_after {
             for j in i..end {
                 out.push(data[j])
             }
@@ -147,16 +185,12 @@ pub fn check(r: Runner, ctx: *cancel.Token, source: str, expected_outcome: model
     var findings: []Finding = []
     var ran: []ModeResult = []
     for mode in [Mode.Release, Mode.Dev] {
-        let got = execute(r, ctx, source, mode) catch {
-            fault => {
-                findings.push(failure(mode, fault, source))
-                continue
-            }
-        }
-        ran.push(ModeResult { mode, result: got })
+        build_and_run(r, ctx, source, mode, mut findings, mut ran)
     }
-    if ran.len == 2 {
-        let diff = describe(ran[0].result, ran[1].result)
+    let release = result_of(ran, Mode.Release)
+    let dev = result_of(ran, Mode.Dev)
+    if release != none && dev != none {
+        let diff = describe(release ?? Result {}, dev ?? Result {})
         if diff != "" {
             findings.push(Finding { class: class_differential, detail: diff, source })
         }
@@ -168,10 +202,50 @@ pub fn check(r: Runner, ctx: *cancel.Token, source: str, expected_outcome: model
             findings.push(Finding { class: class_reference, detail, source })
         }
     }
-    if r.node != "" && ran.len > 0 && ran[0].mode == Mode.Release {
-        check_browser(r, ctx, source, ran[0].result, mut findings)
+    match release {
+        some(native) => {
+            if r.node != "" {
+                check_browser(r, ctx, source, native, mut findings)
+            }
+        }
+        none => {}
     }
     findings
+}
+
+fn result_of(ran: []ModeResult, mode: Mode) -> Result? {
+    for m in ran {
+        if m.mode == mode {
+            return m.result
+        }
+    }
+    none
+}
+
+fn build_and_run(r: Runner, ctx: *cancel.Token, source: str, mode: Mode, mut findings: []Finding, mut ran: []ModeResult) {
+    let dir = file.temp_dir("lowfuzz-") catch {
+        e => {
+            findings.push(failure(mode, Fault.Other("{e}"), source))
+            return
+        }
+    }
+    defer file.remove_all(dir) or {}
+    let binary = file.child_path(dir, artifact_name(mode))
+    build(r, ctx, dir, binary, source, mode) catch {
+        fault => {
+            findings.push(failure(mode, fault, source))
+            return
+        }
+    }
+    for m in run_modes(mode) {
+        let got = run(r, ctx, binary, m) catch {
+            fault => {
+                findings.push(failure(m, fault, source))
+                continue
+            }
+        }
+        ran.push(ModeResult { mode: m, result: got })
+    }
 }
 
 fn check_browser(r: Runner, ctx: *cancel.Token, source: str, release: Result, mut findings: []Finding) {
@@ -210,7 +284,7 @@ fn build(r: Runner, ctx: *cancel.Token, dir: str, binary: str, source: str, mode
         e => fail Other("{e}")
     }
     let args = [build_command, mode_name(mode), path, binary]
-    let done = capture(ctx, r.executable, args, build_limit_ms) catch {
+    let done = capture(ctx, r.executable, args, build_limit_ms, none) catch {
         e => fail Other("{e}")
     }
     check_ending(done.ending, "build: ", build_limit_ms)?
@@ -263,9 +337,16 @@ fn run(r: Runner, ctx: *cancel.Token, binary: str, mode: Mode) -> Result ! Fault
 
 fn capture_run(r: Runner, ctx: *cancel.Token, binary: str, mode: Mode) -> exec.Outcome ! io.Error {
     match mode {
-        Browser => capture(ctx, r.node, [r.host, binary], r.timeout_ms)?
-        _ => capture(ctx, binary, [], r.timeout_ms)?
+        Browser => capture(ctx, r.node, [r.host, binary], r.timeout_ms, none)?
+        Collect => capture(ctx, binary, [], r.timeout_ms, collecting())?
+        _ => capture(ctx, binary, [], r.timeout_ms, none)?
     }
+}
+
+fn collecting() -> [str: str] {
+    let vars = os.environment()
+    vars["LOW_GC"] = "every"
+    vars
 }
 
 pub fn build_when_asked(args: []str) {
@@ -300,7 +381,7 @@ fn describe(want: Result, got: Result) -> str {
     if want.stdout != got.stdout {
         return "stdout {first_difference(want.stdout, got.stdout)}"
     }
-    if want.stderr != got.stderr {
+    if mask_numbers(want.stderr, false) != mask_numbers(got.stderr, false) {
         return "stderr {text.quote(got.stderr)}, want {text.quote(want.stderr)}"
     }
     ""

@@ -1,0 +1,462 @@
+import std/math
+import std/slices
+import types
+
+pub struct FrameSlots {
+    pub offsets: []i64
+    pub words: i64 = 0
+}
+
+struct Stretch {
+    slot: i64
+    first: i64
+    last: i64
+    offset: i64 = 0
+    words: i64
+}
+
+struct SlotUses {
+    f: *Func
+    first: []i64
+    last: []i64
+    kept: []bool
+    width: i64
+    order: []i64
+    starts: []i64 = []
+    ends: []i64 = []
+    read: []u64 = []
+    written: []u64 = []
+    touched: []u64 = []
+    filled: []u64 = []
+    filled_at: []i64 = []
+    filled_in: []i64 = []
+    filled_words: []i64 = []
+}
+
+pub fn frame_slots(f: *Func) -> FrameSlots {
+    match f.kept_parameter() {
+        some(v) => panic("{f.name} keeps the address of a parameter in v{v.id}, a {op_name(v.op)}")
+        none => {}
+    }
+    let n = f.slots.len
+    let u = new(SlotUses { f, first: repeated(n, -1), last: repeated(n, -1), kept: repeated(n, n < 2), width: (n + 63) / 64, order: repeated(f.block_ids, -1) })
+    if n > 1 {
+        u.scan_uses()
+        u.widen_ranges()
+    }
+    var frame = FrameSlots { offsets: repeated(n, 0) }
+    var base = 0
+    for slot in 0..n {
+        if u.kept[slot] {
+            frame.offsets[slot] = base
+            base += f.slots[slot]
+        }
+    }
+    var held: []Stretch = []
+    for s in u.stretches() {
+        held = still_held(held, s.first)
+        var placed = s
+        placed.offset = free_offset(held, base, s.words)
+        frame.offsets[s.slot] = placed.offset
+        slices.insert(mut held, offset_rank(held, placed.offset), placed)
+    }
+    for slot in 0..n {
+        frame.words = math.max(frame.words, frame.offsets[slot] + f.slots[slot])
+    }
+    frame
+}
+
+fn still_held(held: []Stretch, from: i64) -> []Stretch {
+    var out: []Stretch = []
+    for h in held {
+        if h.last >= from {
+            out.push(h)
+        }
+    }
+    out
+}
+
+fn free_offset(held: []Stretch, base: i64, words: i64) -> i64 {
+    var at = base
+    for h in held {
+        if at + words <= h.offset {
+            return at
+        }
+        at = math.max(at, h.offset + h.words)
+    }
+    at
+}
+
+fn offset_rank(held: []Stretch, offset: i64) -> i64 {
+    var rank = 0
+    for rank < held.len && held[rank].offset <= offset {
+        rank += 1
+    }
+    rank
+}
+
+fn stretches(u: *SlotUses) -> []Stretch {
+    var found: []Stretch = []
+    for slot in 0..u.f.slots.len {
+        if !u.kept[slot] && u.first[slot] >= 0 {
+            found.push(Stretch { slot, first: u.first[slot], last: u.last[slot], words: u.f.slots[slot] })
+        }
+    }
+    slices.sort_stable_by(mut found, fn(a: Stretch, b: Stretch) -> bool { a.first < b.first })
+    found
+}
+
+fn scan_uses(u: *SlotUses) {
+    let cells = u.f.blocks.len * u.width
+    u.read = repeated(cells, u64(0))
+    u.written = repeated(cells, u64(0))
+    u.touched = repeated(cells, u64(0))
+    var cells_filled = 0
+    for words in u.f.slots {
+        u.filled_at.push(cells_filled)
+        cells_filled += (words + 63) / 64
+    }
+    u.filled = repeated(cells_filled, u64(0))
+    u.filled_in = repeated(u.f.slots.len, -1)
+    u.filled_words = repeated(u.f.slots.len, 0)
+    var at = 0
+    for i, b in u.f.blocks {
+        u.order[b.id] = i
+        u.starts.push(at)
+        for h in b.heads {
+            for a in h.args {
+                u.keep_slot(a)
+            }
+        }
+        for v in b.values {
+            u.note_uses(v, at, i)
+            at += 1
+        }
+        match b.control {
+            some(c) => { u.keep_slot(c) }
+            none => {}
+        }
+        for r in b.results {
+            u.keep_slot(r)
+        }
+        u.ends.push(at)
+        at += 1
+    }
+}
+
+fn keep_slot(u: *SlotUses, v: *Value) {
+    let root = root_of(v)
+    if root.op == OpSlot {
+        u.kept[root.aux] = true
+    }
+}
+
+fn note_uses(u: *SlotUses, v: *Value, at: i64, block: i64) {
+    var target = -1
+    var from = 0
+    var words = 0
+    for k, a in v.args {
+        let found = base(resolve(a))
+        if found.root.op != OpSlot {
+            continue
+        }
+        let slot = found.root.aux
+        if !borrows(v, k) {
+            u.kept[slot] = true
+            continue
+        }
+        if v.op == OpAdd {
+            continue
+        }
+        if u.first[slot] < 0 {
+            u.first[slot] = at
+        }
+        u.last[slot] = at
+        let cell = block * u.width + slot / 64
+        let bit = u64(1) << u64(slot % 64)
+        u.touched[cell] |= bit
+        let wrote = written_words(v, k)
+        let offset = found.off + written_offset(v)
+        if wrote > 0 && offset >= 0 && offset % 8 == 0 && offset / 8 + wrote <= u.f.slots[slot] {
+            target = slot
+            from = offset / 8
+            words = wrote
+        } else if u.written[cell] & bit == 0 {
+            u.read[cell] |= bit
+        }
+    }
+    if target >= 0 {
+        u.fill_words(block, target, from, words)
+    }
+}
+
+fn written_words(user: *Value, arg: i64) -> i64 {
+    if user.op == OpStore && arg == 0 && user.type == none && user.mem & mem_raw == 0 {
+        return 1
+    }
+    if user.op == OpCall && arg == user.args.len - 1 && returns_by_reference(call_signature(user)) {
+        return types.size(call_signature(user).ret)
+    }
+    if arg == 0 && copy_bytes(user) > 0 {
+        return copy_bytes(user) / 8
+    }
+    0
+}
+
+fn written_offset(user: *Value) -> i64 {
+    if user.op == OpStore {
+        return user.aux
+    }
+    0
+}
+
+fn fill_words(u: *SlotUses, block: i64, slot: i64, from: i64, words: i64) {
+    let start = u.filled_at[slot]
+    if u.filled_in[slot] != block {
+        u.filled_in[slot] = block
+        u.filled_words[slot] = 0
+        for w in 0..(u.f.slots[slot] + 63) / 64 {
+            u.filled[start + w] = 0
+        }
+    }
+    for word in from..from + words {
+        let bit = u64(1) << u64(word % 64)
+        if u.filled[start + word / 64] & bit == 0 {
+            u.filled[start + word / 64] |= bit
+            u.filled_words[slot] += 1
+        }
+    }
+    if u.filled_words[slot] == u.f.slots[slot] {
+        u.written[block * u.width + slot / 64] |= u64(1) << u64(slot % 64)
+    }
+}
+
+fn widen_ranges(u: *SlotUses) {
+    let blocks = u.f.blocks
+    if blocks.len < 2 {
+        return
+    }
+    let cells = blocks.len * u.width
+    let wanted = repeated(cells, u64(0))
+    let wanted_after = repeated(cells, u64(0))
+    let reached = repeated(cells, u64(0))
+    let reached_after = repeated(cells, u64(0))
+    u.flow_back(wanted, wanted_after)
+    u.flow_forward(reached, reached_after)
+    for i in 0..blocks.len {
+        for w in 0..u.width {
+            let cell = i * u.width + w
+            u.widen_slots(w, wanted[cell] & reached[cell], u.starts[i])
+            u.widen_slots(w, wanted_after[cell] & reached_after[cell], u.ends[i])
+        }
+    }
+}
+
+fn flow_back(u: *SlotUses, wanted: []u64, after: []u64) {
+    let blocks = u.f.blocks
+    let queued = repeated(blocks.len, true)
+    var work: []i64 = []
+    for i in 0..blocks.len {
+        work.push(i)
+    }
+    for work.len > 0 {
+        let i = work.pop() ?? break
+        queued[i] = false
+        var changed = false
+        for w in 0..u.width {
+            let cell = i * u.width + w
+            let before = u.read[cell] | (after[cell] & ~u.written[cell])
+            if before != wanted[cell] {
+                wanted[cell] = before
+                changed = true
+            }
+        }
+        if changed {
+            u.spread(blocks[i].preds, after, wanted, i, queued, mut work)
+        }
+    }
+}
+
+fn flow_forward(u: *SlotUses, reached: []u64, after: []u64) {
+    let blocks = u.f.blocks
+    let queued = repeated(blocks.len, true)
+    var work: []i64 = []
+    var i = blocks.len - 1
+    for i >= 0 {
+        work.push(i)
+        i -= 1
+    }
+    for work.len > 0 {
+        let at = work.pop() ?? break
+        queued[at] = false
+        var changed = false
+        for w in 0..u.width {
+            let cell = at * u.width + w
+            let out = reached[cell] | u.touched[cell]
+            if out != after[cell] {
+                after[cell] = out
+                changed = true
+            }
+        }
+        if changed {
+            u.spread(blocks[at].succs, reached, after, at, queued, mut work)
+        }
+    }
+}
+
+fn spread(u: *SlotUses, next: []*Block, into: []u64, from: []u64, source: i64, queued: []bool, mut work: []i64) {
+    for b in next {
+        let j = u.order[b.id]
+        if j < 0 {
+            continue
+        }
+        var grew = false
+        for w in 0..u.width {
+            let joined = into[j * u.width + w] | from[source * u.width + w]
+            if joined != into[j * u.width + w] {
+                into[j * u.width + w] = joined
+                grew = true
+            }
+        }
+        if grew && !queued[j] {
+            queued[j] = true
+            work.push(j)
+        }
+    }
+}
+
+fn widen_slots(u: *SlotUses, word: i64, bits: u64, at: i64) {
+    var rest = bits
+    var slot = word * 64
+    for rest != 0 {
+        if rest & 1 != 0 {
+            u.first[slot] = math.min(u.first[slot], at)
+            u.last[slot] = math.max(u.last[slot], at)
+        }
+        rest = rest >> 1
+        slot += 1
+    }
+}
+
+fn borrows(user: *Value, arg: i64) -> bool {
+    if copy_bytes(user) > 0 {
+        return arg < 2
+    }
+    match user.op {
+        OpLoad => arg == 0
+        OpStore => arg == 0
+        OpAdd => arg == 0 && constant_offset(user)
+        OpCall => call_lends(user, arg)
+        _ => false
+    }
+}
+
+fn call_lends(call: *Value, arg: i64) -> bool {
+    let sig = call_signature(call)
+    if call.target == none {
+        return arg > 0 && call_borrows(sig, arg - 1, call.args.len - 1)
+    }
+    call_borrows(sig, arg, call.args.len)
+}
+
+fn call_borrows(sig: *Func, arg: i64, passed: i64) -> bool {
+    let lead = sig.lead_words()
+    if sig.callback || lead < 0 || passed != sig.param_words {
+        return false
+    }
+    if returns_by_reference(sig) && arg == passed - 1 {
+        return true
+    }
+    for p in sig.params {
+        if lead + p.first_word == arg && p.words > 0 {
+            return p.indirect || p.mutable
+        }
+    }
+    false
+}
+
+fn kept_parameter(f: *Func) -> *Value? {
+    let lead = f.lead_words()
+    if f.callback || lead < 0 {
+        return none
+    }
+    let lent = repeated(f.param_words, false)
+    for p in f.params {
+        if (p.indirect || p.mutable) && p.words > 0 {
+            lent[lead + p.first_word] = true
+        }
+    }
+    if returns_by_reference(f) {
+        lent[f.param_words - 1] = true
+    }
+    if !slices.contains(lent, true) {
+        return none
+    }
+    for b in f.blocks {
+        for h in b.heads {
+            for a in h.args {
+                if is_lent(lent, a) {
+                    return h
+                }
+            }
+        }
+        for v in b.values {
+            for k, a in v.args {
+                if is_lent(lent, a) && keeps(v, k) {
+                    return v
+                }
+            }
+        }
+        match b.control {
+            some(c) => {
+                if is_lent(lent, c) {
+                    return c
+                }
+            }
+            none => {}
+        }
+        for r in b.results {
+            if is_lent(lent, r) {
+                return r
+            }
+        }
+    }
+    none
+}
+
+fn keeps(user: *Value, arg: i64) -> bool {
+    if borrows(user, arg) || is_compare(user.op) {
+        return false
+    }
+    match user.op {
+        OpAdd => arg != 0 || user.type != none
+        OpCCall => !c_place(user, arg)
+        _ => true
+    }
+}
+
+fn c_place(call: *Value, arg: i64) -> bool {
+    let sig = call.sig ?? return false
+    var at = call.args.len
+    var i = sig.args.len - 1
+    for i >= 0 {
+        if sig.by_ref[i] {
+            at -= 1
+            if at == arg {
+                return true
+            }
+        } else {
+            at -= types.size(sig.args[i])
+        }
+        i -= 1
+    }
+    false
+}
+
+fn is_lent(lent: []bool, v: *Value) -> bool {
+    var root = resolve(v)
+    for root.op == OpAdd && root.type == none {
+        root = resolve(root.args[0])
+    }
+    root.op == OpParam && root.aux >= 0 && root.aux < lent.len && lent[root.aux]
+}

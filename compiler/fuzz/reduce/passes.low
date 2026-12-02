@@ -4,7 +4,7 @@ import std/slices
 import std/text
 
 fn passes() -> []fn(*model.Program, *Walker) {
-    [remove_funcs, remove_params, remove_stmts, unwrap_stmts, simplify_loops, simplify_exprs, shrink_literals]
+    [remove_funcs, remove_params, remove_stmts, unwrap_stmts, simplify_loops, simplify_exprs, shorten_slices, shrink_literals, remove_types]
 }
 
 fn deleted[T](xs: []T, start: i64, end: i64) -> []T {
@@ -30,6 +30,60 @@ fn remove_funcs(p: *model.Program, w: *Walker) {
         }
         if hit(w) {
             p.funcs = deleted(p.funcs, i, i + 1)
+            return
+        }
+    }
+}
+
+fn names(t: *model.Type, name: str) -> bool {
+    if t.name == name {
+        return true
+    }
+    match t.elem {
+        some(elem) => {
+            if names(elem, name) {
+                return true
+            }
+        }
+        none => {}
+    }
+    match t.key {
+        some(key) => {
+            if names(key, name) {
+                return true
+            }
+        }
+        none => {}
+    }
+    t.fields.any(fn(f) names(f.ty, name)) || t.variants.any(fn(v) v.fields.any(fn(f) names(f.ty, name)))
+}
+
+fn declares(list: []model.Stmt, name: str) -> bool {
+    list.any(fn(s) match s {
+        Let(n) => names(n.ty, name)
+        _ => false
+    })
+}
+
+fn type_used(p: *model.Program, index: i64) -> bool {
+    let name = p.types[index].name
+    for i, other in p.types {
+        if i != index && names(other, name) {
+            return true
+        }
+    }
+    for f in p.funcs {
+        if names(f.result, name) || f.params.any(fn(param) names(param.ty, name)) {
+            return true
+        }
+    }
+    each_list(p, fn(mut list: []model.Stmt) -> bool { declares(list, name) }) || each_slot(p, fn(mut e: model.Expr) -> bool { names(model.type_of(e), name) })
+}
+
+fn remove_types(p: *model.Program, w: *Walker) {
+    for i in 0..p.types.len {
+        if !type_used(p, i) && hit(w) {
+            p.types = deleted(p.types, i, i + 1)
             return
         }
     }
@@ -159,6 +213,35 @@ fn unwrap_at(mut list: []model.Stmt, i: i64, s: model.Stmt, w: *Walker) -> bool 
             }
             false
         }
+        Each(n) => {
+            if hit(w) {
+                splice(mut list, i, n.body)
+                return true
+            }
+            false
+        }
+        Branch(n) => {
+            for arm in n.arms {
+                if arm.names.len == 0 && hit(w) {
+                    splice(mut list, i, arm.body)
+                    return true
+                }
+            }
+            false
+        }
+        Let(n) => {
+            match n.init {
+                Region(r) => {
+                    if hit(w) {
+                        n.init = r.value
+                        splice(mut list, i, slices.concat(r.body, [s]))
+                        return true
+                    }
+                    false
+                }
+                _ => false
+            }
+        }
         _ => false
     }
 }
@@ -200,8 +283,25 @@ fn simplify_loop(w: *Walker, n: *model.While) -> bool {
     false
 }
 
-fn zero(kind: model.Kind) -> model.Expr {
-    model.Expr.Lit(new(model.Lit { kind }))
+fn zeros(fields: []model.Field) -> []model.Expr {
+    var out: []model.Expr = []
+    for field in fields {
+        out.push(zero(field.ty))
+    }
+    out
+}
+
+fn zero(ty: *model.Type) -> model.Expr {
+    match ty.shape {
+        Scalar => model.Expr.Lit(new(model.Lit { kind: ty.kind }))
+        Slice => model.Expr.SliceLit(new(model.SliceLit { ty, items: [] }))
+        Str => model.Expr.StrLit(new(model.StrLit { text: "" }))
+        Struct => model.Expr.StructLit(new(model.StructLit { ty, values: zeros(ty.fields) }))
+        Enum => model.Expr.Construct(new(model.Construct { ty, variant: 0, args: zeros(ty.variants[0].fields) }))
+        Optional => model.Expr.Absent(new(model.Absent { ty }))
+        Pointer => model.Expr.New(new(model.New { value: zero(model.element(ty)) }))
+        Map => model.Expr.MapLit(new(model.MapLit { ty, keys: [], values: [] }))
+    }
 }
 
 fn one(kind: model.Kind) -> model.Expr {
@@ -218,25 +318,87 @@ fn operands(e: model.Expr) -> []model.Expr {
         Convert(n) => [n.x]
         IfExpr(n) => [n.then, n.otherwise]
         Math(n) => [n.x]
+        Reslice(n) => [n.base]
+        Unwrap(n) => [n.fallback]
+        Lookup(n) => [n.fallback]
+        Region(n) => [n.value]
         _ => []
     }
 }
 
 fn candidates(e: model.Expr) -> []model.Expr {
-    let kind = model.expr_type(e)
-    var out = [zero(kind)]
+    let ty = model.type_of(e)
+    var out = [zero(ty)]
     for operand in operands(e) {
-        if model.expr_type(operand) == kind {
+        if model.same_type(model.type_of(operand), ty) {
             out.push(operand)
         }
     }
-    out.push(one(kind))
+    if model.is_scalar(ty) {
+        out.push(one(ty.kind))
+    }
     out
 }
 
 fn is_literal(e: model.Expr) -> bool {
     match e {
         Lit(_) => true
+        SliceLit(n) => n.items.len == 0
+        StrLit(_) => true
+        Absent(_) => true
+        MapLit(n) => n.keys.len == 0
+        StructLit(n) => n.values.all(fn(v) is_literal(v))
+        Construct(n) => n.variant == 0 && n.args.all(fn(v) is_literal(v))
+        New(n) => is_literal(n.value)
+        _ => false
+    }
+}
+
+fn shorten_slices(p: *model.Program, w: *Walker) {
+    each_slot(p, fn(mut e: model.Expr) -> bool { shorten_slot(w, mut e) })
+}
+
+fn shorten_slot(w: *Walker, mut e: model.Expr) -> bool {
+    match e {
+        SliceLit(n) => {
+            for i in 0..n.items.len {
+                if hit(w) {
+                    n.items = deleted(n.items, i, i + 1)
+                    return true
+                }
+            }
+            false
+        }
+        Concat(n) => {
+            for i in 0..n.parts.len {
+                if hit(w) {
+                    n.parts = deleted(n.parts, i, i + 1)
+                    return true
+                }
+            }
+            false
+        }
+        MapLit(n) => {
+            for i in 0..n.keys.len {
+                if hit(w) {
+                    n.keys = deleted(n.keys, i, i + 1)
+                    n.values = deleted(n.values, i, i + 1)
+                    return true
+                }
+            }
+            false
+        }
+        Reslice(n) => {
+            if n.lo != none && hit(w) {
+                n.lo = none
+                return true
+            }
+            if n.hi != none && hit(w) {
+                n.hi = none
+                return true
+            }
+            false
+        }
         _ => false
     }
 }
@@ -317,6 +479,13 @@ fn shrink_slot(w: *Walker, mut e: model.Expr) -> bool {
                     e = c
                     return true
                 }
+            }
+            false
+        }
+        StrLit(lit) => {
+            if lit.text != "" && hit(w) {
+                e = model.Expr.StrLit(new(model.StrLit { text: "" }))
+                return true
             }
             false
         }
