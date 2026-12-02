@@ -48,6 +48,7 @@ fn main() {
 ./low test app/ --run parse
 ./low doc std
 ./low names app.low
+./low mcp
 ./low dev app.low
 ./low run app/
 ./low protogen -I protos -o gen messages.proto
