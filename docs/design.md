@@ -2739,10 +2739,10 @@ wait_readable(fd)
 
 #### Green threads
 
-`spawn f(args)` starts a green thread running the call.
+`spawn f(args)` starts a green thread running the call. `spawn x.f(args)` is a receiver call, resolved as it is anywhere else.
 
-- The function value and the arguments are evaluated before it starts.
-- `mut` arguments are not allowed.
+- The function value, the receiver and the arguments are evaluated before it starts.
+- `mut` arguments are not allowed, so a receiver call cannot reach a function whose first parameter is `mut`.
 - A function that can fail must have its error handled inside the spawned call.
 - A spawned closure, or a closure written inside one or passed to `spawn`, cannot change a local it captures (`spawn-write`). Assigning it, passing it as `mut`, calling `push`, `pop`, `truncate` or `delete` on it, storing into a map it holds and setting one of its fields are all changes. Writes through a pointer and stores into a slice element are not checked. Two green threads that write one such value without a lock race, and a `-c race` build reports them. Send values back over a channel.
 
@@ -3176,7 +3176,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `return-value` | error | `return` has a value in a function that returns nothing. | `fn f() { return 1 }` |
 | `select-else` | error | A `select` has more than one `else`. | two `else` arms in one `select` |
 | `spawn-call` | error | `spawn` is not followed by a function call. | `spawn 1` |
-| `spawn-mut` | error | `spawn` is given a `mut` argument. | `spawn fill(mut xs)` |
+| `spawn-mut` | error | `spawn` is given a `mut` argument, or a receiver that the call changes as one. | `spawn fill(mut xs)` |
 | `spawn-write` | error | A spawned closure changes a local it captures. | `var n = 0` then `spawn fn() { n = 5 }()` |
 | `target-unsupported` | error | The target lacks what the program uses: system calls, `std/sys` or a C library. | `__syscall(1)` built for `browser/wasm32` |
 | `test-signature` | error | A test function is not declared `fn test_name(t: *testing.T)`. | `fn test_add() {}` in a `_test.low` file |
@@ -9402,7 +9402,7 @@ The derivations are generated as source:
 - A call through a function value moves the code address to `r10` and calls it, passing the environment and the arguments like any call. A call through an `extern fn` value is a `ccall` with the same plan as a named C function.
 - A C callback is a thunk, `cb_name`, emitted once per program for every function used as one. It saves the C argument registers. It re-extends narrow integers and `bool` from them and from the C stack. It calls the function with Low's convention on the green thread's stack and moves a float result to `xmm0`. On Windows it also saves and restores `xmm6` to `xmm15`, which C treats as callee-saved.
 - Every loop's back-edge block is marked. The code generator ends it with the poll check described under Code generation.
-- `spawn f(a, b)` becomes a block that binds the callee and the arguments to fresh locals and passes a closure calling `f` with them to `rt_spawn`.
+- `spawn f(a, b)` becomes a block that binds the callee and the arguments to fresh locals and passes a closure calling `f` with them to `rt_spawn`. `spawn x.f(a)` binds `x` in place of the callee, and the closure calls `f` on that local, unless `f` is a field of `x` that holds a function, which is bound as the callee.
 - `region { body }` becomes `rt_region_enter`, the body, `rt_region_leave`, a call of the derived copy function on the body's value when the checker attached one, and `rt_region_free`. Nothing in the body leaves the block, so each of the four runs exactly once.
 - Sends, receives, `close` and channel loops call the prelude's instances for the element type. `select` calls the prelude's per-arm helpers and the runtime's `rt_lock_all`, `rt_timer_add` and `rt_park`.
 - `funcaddr` gives a function's code address, its thunk, or an `extern` function's address through the GOT. Functions reached only through `funcaddr` are kept.
