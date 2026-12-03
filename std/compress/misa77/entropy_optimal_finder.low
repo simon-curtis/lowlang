@@ -1,0 +1,330 @@
+const eopt_nil = 0xFFFFFFFF
+const eopt_cmp_max = 128
+const eopt_depth = 32
+const eopt_min_hash_bits = 14
+const eopt_max_hash_bits = 20
+const eopt_hash_mul = 0x9E3779B1
+const eopt_side_walk = 8
+const eopt_ring = 64
+const eopt_window = (1 << 23) - 2 - eopt_ring
+const eopt_replaced_ring = 256
+const eopt_head3_bits = 18
+
+/// The matches of every position of a block: those of its `i`th position are entries `first[i]` to `first[i + 1]` of `lens` and `dists`, with lengths that increase strictly.
+struct EoptMatches {
+    first: i64[]
+    lens: u32[]
+    dists: u32[]
+}
+
+fn eopt_matches() -> *EoptMatches {
+    new(EoptMatches { first: [], lens: [], dists: [] })
+}
+
+fn eopt_clear_matches(m: *EoptMatches) {
+    m.first.truncate(0)
+    m.lens.truncate(0)
+    m.dists.truncate(0)
+}
+
+fn eopt_add_match(m: *EoptMatches, len: i64, dis: i64) {
+    m.lens.push(u32(len))
+    m.dists.push(u32(dis))
+}
+
+/// A binary tree match finder: the positions that share a 4-byte hash form one tree ordered by their text, newer positions above older ones, and one descent both finds a position's matches and inserts it. Matches of 2 and 3 bytes come from two direct tables.
+struct EoptFinder {
+    text: u8[]
+    n: i64
+    max_dis: i64
+    root: u32[]
+    hash_bits: i64
+    child: u32[]
+    wrap: bool
+    wrap_mask: i64
+    head2: u32[]
+    head3: u32[]
+    head2_next: i64
+    head3_next: i64
+    next_insert: i64
+    carried_len: i64
+    carried_dis: i64
+    replaced: u32[]
+    found_lens: u32[]
+    found_dists: u32[]
+    found: i64
+    best: i64
+    pos: i64
+    lim: i64
+}
+
+fn eopt_finder() -> *EoptFinder {
+    new(EoptFinder {
+        text: []
+        n: 0
+        max_dis: 0
+        root: []
+        hash_bits: 0
+        child: []
+        wrap: false
+        wrap_mask: 0
+        head2: []
+        head3: []
+        head2_next: 0
+        head3_next: 0
+        next_insert: 0
+        carried_len: 0
+        carried_dis: 0
+        replaced: __make(eopt_replaced_ring)
+        found_lens: __make(eopt_cmp_max + 4)
+        found_dists: __make(eopt_cmp_max + 4)
+        found: 0
+        best: 0
+        pos: 0
+        lim: 0
+    })
+}
+
+fn eopt_fill_u32(xs: u32[], v: u32) {
+    for i in 0..xs.len {
+        xs[i] = v
+    }
+}
+
+fn eopt_sized(xs: u32[], n: i64) -> u32[] {
+    if xs.len == n {
+        return xs
+    }
+    __make(n)
+}
+
+/// Prepares `f` for the text `text`, which is everything the finder will see.
+fn eopt_finder_init(f: *EoptFinder, text: u8[]) {
+    let size = text.len
+    f.text = text
+    f.n = size
+    f.max_dis = if eopt_window < size { eopt_window } else { size }
+    var lg = 0
+    for 1 << lg < size {
+        lg += 1
+    }
+    var bits = lg + 1
+    if bits < eopt_min_hash_bits {
+        bits = eopt_min_hash_bits
+    }
+    if bits > eopt_max_hash_bits {
+        bits = eopt_max_hash_bits
+    }
+    f.hash_bits = bits
+    f.root = eopt_sized(f.root, 1 << bits)
+    eopt_fill_u32(f.root, u32(eopt_nil))
+    f.head2 = eopt_sized(f.head2, 1 << 16)
+    eopt_fill_u32(f.head2, u32(eopt_nil))
+    f.head3 = eopt_sized(f.head3, 1 << eopt_head3_bits)
+    eopt_fill_u32(f.head3, u32(eopt_nil))
+    f.wrap = f.max_dis + 1 < size
+    if f.wrap {
+        var nodes = 1
+        for nodes < f.max_dis + 2 + eopt_ring {
+            nodes <<= 1
+        }
+        f.wrap_mask = nodes - 1
+        f.child = eopt_sized(f.child, nodes * 2)
+    } else {
+        f.child = eopt_sized(f.child, size * 2 + 2)
+    }
+    f.next_insert = 0
+    f.head2_next = 0
+    f.head3_next = 0
+    f.carried_len = 0
+}
+
+fn eopt_slot(f: *EoptFinder, p: i64) -> i64 {
+    if f.wrap { p & f.wrap_mask } else { p }
+}
+
+fn eopt_hash4(f: *EoptFinder, p: i64) -> i64 {
+    i64((load32(f.text, p) * u32(eopt_hash_mul)) >> u32(32 - f.hash_bits))
+}
+
+fn eopt_hash3(v: u32) -> i64 {
+    i64(((v & 0xFFFFFF) * u32(eopt_hash_mul)) >> u32(32 - eopt_head3_bits))
+}
+
+/// Returns the common prefix length of `t[a..]` and `t[b..]`, at most `max`.
+fn eopt_lcp(t: u8[], a: i64, b: i64, max: i64) -> i64 {
+    var i = 0
+    for i < max && t[a + i] == t[b + i] {
+        i += 1
+    }
+    i
+}
+
+fn eopt_gap(p: i64, q: i64) -> i64 {
+    (p - q) & 0xFFFFFFFF
+}
+
+fn eopt_record(f: *EoptFinder, len: i64, dis: i64) {
+    f.found_lens[f.found] = u32(len)
+    f.found_dists[f.found] = u32(dis)
+    f.found += 1
+    f.best = len
+}
+
+/// Finds the matches of position `p` and inserts it in its tree, whose hash is `h`.
+fn eopt_insert(f: *EoptFinder, p: i64, h: i64, report: bool) {
+    let t = f.text
+    f.found = 0
+    f.best = 2
+    f.pos = p
+    f.replaced[p % eopt_replaced_ring] = u32(eopt_nil)
+    if f.n - p < 4 {
+        return
+    }
+    let lim = if eopt_cmp_max < f.n - p { eopt_cmp_max } else { f.n - p }
+    f.lim = lim
+    if report {
+        for f.head2_next + entropy_min_dis <= p {
+            f.head2[i64(t[f.head2_next]) | i64(t[f.head2_next + 1]) << 8] = u32(f.head2_next)
+            f.head2_next += 1
+        }
+        let c2 = i64(f.head2[i64(t[p]) | i64(t[p + 1]) << 8])
+        if c2 != eopt_nil && eopt_gap(p, c2) <= f.max_dis {
+            let len = eopt_lcp(t, p, c2, lim)
+            f.found_lens[0] = u32(len)
+            f.found_dists[0] = u32(p - c2)
+            f.found = 1
+            if len > f.best {
+                f.best = len
+            }
+        }
+        for f.head3_next + entropy_min_dis <= p {
+            f.head3[eopt_hash3(load32(t, f.head3_next))] = u32(f.head3_next)
+            f.head3_next += 1
+        }
+        let c3 = i64(f.head3[eopt_hash3(load32(t, p))])
+        if c3 != eopt_nil && eopt_gap(p, c3) <= f.max_dis {
+            let len = eopt_lcp(t, p, c3, lim)
+            if len > f.best {
+                eopt_record(f, len, p - c3)
+            }
+        }
+    }
+    var node = i64(f.root[h])
+    f.root[h] = u32(p)
+    let child = f.child
+    var hang0 = eopt_slot(f, p) * 2 + 1
+    var hang1 = eopt_slot(f, p) * 2
+    var len0 = 0
+    var len1 = 0
+    var steps = eopt_depth
+    for {
+        if node == eopt_nil || eopt_gap(p, node) > f.max_dis || steps == 0 {
+            child[hang0] = u32(eopt_nil)
+            child[hang1] = u32(eopt_nil)
+            return
+        }
+        steps -= 1
+        let pair = eopt_slot(f, node) * 2
+        let known = if len0 < len1 { len0 } else { len1 }
+        let len = known + eopt_lcp(t, node + known, p + known, lim - known)
+        if report && len > f.best {
+            eopt_add_found(f, node, pair, len, known)
+        }
+        if len == lim {
+            child[hang1] = child[pair]
+            child[hang0] = child[pair + 1]
+            f.replaced[p % eopt_replaced_ring] = u32(node)
+            if report && eopt_gap(p, node) < entropy_min_dis && lim > f.best {
+                var older = node
+                for older != eopt_nil && eopt_gap(p, older) < entropy_min_dis {
+                    older = i64(f.replaced[older % eopt_replaced_ring])
+                }
+                if older != eopt_nil && eopt_gap(p, older) <= f.max_dis {
+                    eopt_record(f, lim, p - older)
+                }
+            }
+            return
+        }
+        if t[node + len] < t[p + len] {
+            child[hang1] = u32(node)
+            hang1 = pair + 1
+            node = i64(child[hang1])
+            len1 = len
+        } else {
+            child[hang0] = u32(node)
+            hang0 = pair
+            node = i64(child[hang0])
+            len0 = len
+        }
+    }
+}
+
+fn eopt_add_found(f: *EoptFinder, node: i64, pair: i64, len: i64, known: i64) {
+    let p = f.pos
+    let lim = f.lim
+    if eopt_gap(p, node) >= entropy_min_dis {
+        eopt_record(f, len, p - node)
+        return
+    }
+    if len == lim {
+        return
+    }
+    let t = f.text
+    let before = t[node + len] < t[p + len]
+    var y = i64(f.child[pair + if before { 0 } else { 1 }])
+    let side = if before { 1 } else { 0 }
+    var steps = eopt_side_walk
+    for y != eopt_nil && eopt_gap(p, y) <= f.max_dis && steps != 0 {
+        let l = known + eopt_lcp(t, y + known, p + known, lim - known)
+        if l > f.best && eopt_gap(p, y) >= entropy_min_dis && l <= len {
+            eopt_record(f, l, p - y)
+        }
+        y = i64(f.child[eopt_slot(f, y) * 2 + side])
+        steps -= 1
+    }
+}
+
+/// Fills `out` with the matches of the positions `bs` to `be`, inserting on the way the positions before `bs` that are not in the trees yet.
+fn eopt_find_block(f: *EoptFinder, bs: i64, be: i64, out: *EoptMatches) {
+    eopt_clear_matches(out)
+    let t = f.text
+    let n = f.n
+    let started = if f.next_insert < bs { f.next_insert } else { bs }
+    f.next_insert = be
+    var covered = if f.carried_len > eopt_cmp_max { bs + (f.carried_len - eopt_cmp_max) - 1 } else { 0 }
+    for p in started..be {
+        let h = if n - p >= 4 { eopt_hash4(f, p) } else { 0 }
+        eopt_insert(f, p, h, p >= bs && p > covered)
+        if p < bs {
+            continue
+        }
+        out.first.push(out.lens.len)
+        if f.carried_len > eopt_cmp_max {
+            f.carried_len -= 1
+            eopt_add_match(out, f.carried_len, f.carried_dis)
+            continue
+        }
+        f.carried_len = 0
+        let cnt = f.found
+        if cnt == 0 {
+            continue
+        }
+        let lim = if eopt_cmp_max < n - p { eopt_cmp_max } else { n - p }
+        var longest = i64(f.found_lens[cnt - 1])
+        let dis = i64(f.found_dists[cnt - 1])
+        if longest == lim {
+            longest += eopt_lcp(t, p + lim, p + lim - dis, n - p - lim)
+            f.found_lens[cnt - 1] = u32(longest)
+        }
+        if longest > eopt_cmp_max {
+            f.carried_len = longest
+            f.carried_dis = dis
+            covered = p + (longest - eopt_cmp_max)
+        }
+        for k in 0..cnt {
+            eopt_add_match(out, i64(f.found_lens[k]), i64(f.found_dists[k]))
+        }
+    }
+    out.first.push(out.lens.len)
+}
