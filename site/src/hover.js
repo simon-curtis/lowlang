@@ -14,12 +14,6 @@ let confirmed;
 let traced;
 let leaving;
 
-function scheme(target) {
-    const block = target.closest("pre");
-    const background = getComputedStyle(block).getPropertyValue("--bg").trim();
-    return background === getComputedStyle(document.documentElement).getPropertyValue("--color-ink").trim() ? "on-paper" : "on-ink";
-}
-
 function show(target) {
     clearTimeout(leaving);
     shown = target;
@@ -31,8 +25,6 @@ function show(target) {
         jump.textContent = "Go to definition";
         tip.append(jump);
     }
-    tip.classList.remove("on-paper", "on-ink");
-    tip.classList.add(scheme(target));
     const box = target.getBoundingClientRect();
     const roomAbove = box.top - gap - margin;
     const roomBelow = innerHeight - box.bottom - gap - margin;

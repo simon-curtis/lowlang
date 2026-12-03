@@ -92,8 +92,8 @@ def manifest():
             {"src": "icon-512.png", "sizes": "512x512", "type": "image/png"},
             {"src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
         ],
-        "theme_color": PAPER,
-        "background_color": PAPER,
+        "theme_color": INK,
+        "background_color": INK,
         "display": "standalone",
     }, indent=2) + "\n"
 
