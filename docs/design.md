@@ -3434,11 +3434,11 @@ One sentence per module. Each name links to the module's page, which holds the r
 | Module | Contents |
 |---|---|
 | `std/sys` | The operating system layer: Linux system calls, and kernel32, ws2_32 and the other Win32 libraries on Windows. |
-| `std/io` | `Error`, the error type shared by the I/O, codec and protocol modules, with streams, a buffered reader, a `Cursor` over a buffer and the integer codec. |
+| `std/io` | `Error`, the error type shared by the I/O, codec and protocol modules, with streams, a buffered reader, a buffer `Cursor` and the integer codec. |
 | `std/file` | Opening: `open`, `create`, `append` and `update` return a droppable `File` whose `handle` is a copyable `FileHandle`. |
 | `std/file/watch` | inotify. |
-| `std/net` | Addresses: IPv4 and IPv6 `Addr`, `parse_ip`, `format_ip`, `unmap` (the IPv4 bytes of an IPv4-mapped IPv6 address), `parse_addr`, `format`, `in_network` (tests an address against a CIDR prefix) and `is_global` (false for addresses the IANA special-purpose registries mark as not globally reachable, and for multicast). |
-| `std/net/restart` | Starts a server again after it ends abnormally: a watching process keeps the TCP and Unix listeners and the UDP sockets and runs the server as a child of the same executable, which takes each one by its address or path. |
+| `std/net` | Addresses: IPv4 and IPv6 `Addr`, `parse_ip`, `format_ip`, `unmap`, `parse_addr`, `format`, `in_network` and `is_global`. |
+| `std/net/restart` | Starts a server again after it ends abnormally: a watching process keeps the listeners and sockets, and the server takes each by address or path. |
 | `std/net/sntp` | An SNTP client (RFC 4330). |
 | `std/net/punycode` | Punycode (RFC 3492): `encode` writes a string as ASCII digits without the `xn--` prefix. |
 | `std/net/idna` | Internationalised domain names by UTS #46 (Unicode 16.0.0): `to_ascii(domain, Options)` returns the `xn--` form and fails with an `Error` that names the failed check. |
@@ -3447,61 +3447,61 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/quic/wire` | QUIC encoding with no I/O. |
 | `std/quic/recovery` | RFC 9002 loss detection and congestion control with no I/O: `recovery` makes a `Recovery` that `on_sent`, `on_ack`, `on_timeout` and `discard_space` drive per packet number `Space`. |
 | `std/net/dns` | DNS messages (RFC 1035, 3596, 2782, 6891, 8659) with no I/O. |
-| `std/socks` | SOCKS5 (RFC 1928, with RFC 1929 username and password) and SOCKS4a clients: `dial`, `dial4a`, `tunnel` and `tunnel4a` over an existing connection, and `dialer` and `dialer4a`, which return a `net.Dialer`. |
+| `std/socks` | SOCKS5 (RFC 1928, with RFC 1929 username and password) and SOCKS4a clients with `dial`, `dial4a`, `tunnel`, `tunnel4a`, `dialer` and `dialer4a`. |
 | `std/ssh` | SSH 2.0 clients and servers. |
 | `std/ssh/wire` | The data types of RFC 4251 section 5. |
 | `std/ssh/key` | OpenSSH key formats. |
 | `std/ssh/agent` | An ssh-agent client over a Unix socket, or on Windows a named pipe. |
 | `std/ssh/sftp` | SFTP version 3. |
-| `std/ssh/login` | The session channels of an SSH server: shells, commands and `sftp` started as the logged-in account, on a pseudoterminal or pipes, with utmp and wtmp records. |
+| `std/ssh/login` | Session channels of an SSH server: shells, commands and `sftp` started as the logged-in account, on a pseudoterminal or pipes, with utmp and wtmp records. |
 | `std/ssh/daemon` | An SSH server configured by an `sshd_config` file, authenticating against `/etc/shadow` and `authorized_keys`, with OpenSSH's privilege separation. |
 | `std/mdns` | Multicast DNS (RFC 6762) for the `.local` names of WebRTC host candidates. |
-| `std/stun` | STUN (RFC 8489) with no dependency on a socket in its codec. |
+| `std/stun` | STUN (RFC 8489), with a codec that does not depend on a socket. |
 | `std/ice` | The ICE agent of RFC 8445 without a socket or a clock. |
 | `std/turn` | The TURN client of RFC 8656 over UDP, TCP or TLS, without a socket or a clock, which `std/ice` uses for relayed candidates. |
-| `std/ice/session` | An `ice` agent on UDP sockets: `open` binds one socket per interface address and starts a reader green thread per socket and one that runs the agent. |
+| `std/ice/session` | `open` binds a UDP socket per interface address and starts a reader green thread per socket and one that runs the `ice` agent. |
 | `std/dtls` | DTLS 1.3 (RFC 9147) and DTLS 1.2 (RFC 6347) with the WebRTC profile of RFC 8827, without a socket or a clock. |
-| `std/dtls/session` | A `dtls` connection run by a green thread over a `Transport` of a send function and a channel of datagrams. |
+| `std/dtls/session` | A `dtls` connection that a green thread runs over a `Transport` of a send function and a channel of datagrams. |
 | `std/rtp` | RTP and RTCP packets (RFC 3550) with no I/O. |
 | `std/srtp` | SRTP and SRTCP (RFC 3711) with the profiles `profile_aes128_cm_sha1_80`, `profile_aes128_cm_sha1_32`, `profile_aead_aes_128_gcm` and `profile_aead_aes_256_gcm` (RFC 7714). |
 | `std/sctp` | SCTP (RFC 4960) with partial reliability (RFC 3758) and stream reset (RFC 6525), without a socket or a clock, for data channels over DTLS. |
-| `std/sctp/session` | An `sctp` association run by a green thread over a `Transport` of a send function and a channel of packets. |
+| `std/sctp/session` | An `sctp` association that a green thread runs over a `Transport`, which is a send function and a channel of packets. |
 | `std/datachannel` | WebRTC data channels (RFC 8831) and their establishment protocol (RFC 8832) over `std/sctp/session`. |
 | `std/sdp` | Session descriptions (RFC 8866) with the attributes of JSEP (RFC 8829, RFC 9429). |
 | `std/webrtc` | The WebRTC peer connection over `std/ice/session`, `std/dtls/session`, `std/srtp` and `std/datachannel`. |
 | `std/pipe` | Pipelines. |
 | `std/cancel` | `Token` with `token`, `child`, `cancel`, `cancelled`, `check` and `done` (a channel that closes on cancellation, for `select`). |
-| `std/header` | The header primitives below `std/http`, `std/multipart` and `std/mail`. |
+| `std/header` | The header primitives that `std/http`, `std/multipart` and `std/mail` build on. |
 | `std/http` | Server types: `Request`, `Response`, header helpers over `header.Header` and `parse_url`. |
-| `std/grpc` | gRPC (the HTTP/2 protocol of grpc.io) over `std/http`: `Channel`, `Server`, `Code`, `Status`, `Metadata`, deadlines, compression, `grpc.health.v1` and the support for the services `std/protobuf/proto` generates. |
+| `std/grpc` | gRPC, the HTTP/2 protocol of grpc.io, over `std/http`, with `Channel`, `Server`, `Code`, `Status`, `Metadata`, deadlines, compression, `grpc.health.v1` and support for services that `std/protobuf/proto` generates. |
 | `std/http/websocket` | `accept` (the `101` goes through `http.upgrade`) and `dial` over `ws` and `wss` return a droppable `Socket` that sends a normal close when released. |
 | `std/http/sse` | Server-sent events. |
 | `std/http/files` | `serve_file` and `serve_file_with` answer a request from a file. |
-| `std/http/huffman` | The static Huffman code of RFC 7541 appendix B that HPACK and QPACK share, and the prefix integer of RFC 7541 section 5.1: `decode`, `encode`, `encoded_size`, `put_integer` and `read_integer`. |
+| `std/http/huffman` | The static Huffman code (RFC 7541 appendix B) and prefix integer (section 5.1) of HPACK and QPACK: `decode`, `encode`, `encoded_size`, `put_integer` and `read_integer`. |
 | `std/http/qpack` | QPACK (RFC 9204) with no I/O. |
-| `std/web` | A router with groups, middleware and typed JSON endpoints, problem details (RFC 9457), an OpenAPI 3.1 document built from the types, cookie sessions, CSRF protection, API key, Basic and bearer authentication, CORS and response compression. |
+| `std/web` | A router with groups, middleware, typed JSON endpoints, RFC 9457 problem details, an OpenAPI 3.1 document, sessions, CSRF protection, authentication, CORS and compression. |
 | `std/tls` | TLS 1.2 and 1.3 clients and servers. |
-| `std/serde` | The `Writer` and `Reader` protocols, `write[T]`, `read[T]` and `schema[T]` (which the compiler derives for every type), and `Field[T, F]`. |
+| `std/serde` | The `Writer` and `Reader` protocols, `write[T]`, `read[T]`, `schema[T]` (derived by the compiler for every type), and `Field[T, F]`. |
 | `std/json` | A reader and writer over UTF-8 bytes, the `Value` document model, `equal`, and `serialize[T]` and `deserialize[T]` with naming policies. |
 | `std/json/pointer` | RFC 6901 pointers: `escape`, `unescape`, `parse`, `format`, `get`, `has`, `set`, `add`, `replace`, `remove` and relative pointers. |
-| `std/json/patch` | RFC 6902 `apply` (atomic, failing with the operation's index) and `diff`; RFC 7396 `merge_patch` and `merge_diff`. |
-| `std/json/path` | RFC 9535 JSONPath: `compile`, `query`, `find`, `values` and `paths`, with slices, filters, `match`, `search`, `length`, `count` and `value`, normalised paths, and syntax errors at a byte offset. |
+| `std/json/patch` | RFC 6902 `apply`, which is atomic and fails with the index of the failed operation, and `diff`, and RFC 7396 `merge_patch` and `merge_diff`. |
+| `std/json/path` | RFC 9535 JSONPath: `compile`, `query`, `find`, `values` and `paths`, with slices, filters, `match`, `search`, `length`, `count` and `value`, normalised paths, and byte offset syntax errors. |
 | `std/json/schema` | JSON Schema 2020-12. |
 | `std/cbor` | CBOR (RFC 8949): the `Value` model, a decoder with depth and length limits, a deterministic encoder, diagnostic notation, and `serialize[T]` and `deserialize[T]`. |
 | `std/webauthn` | A WebAuthn relying party: registration and authentication options as JSON, registration and authentication verification for ES256, EdDSA and RS256 credentials, and COSE key parsing. |
 | `std/sql` | The driver contract: `Connection` is the droppable owner that closes the driver connection when released. |
 | `std/sql/driver` | What the drivers share. |
 | `std/sql/postgres` | A PostgreSQL driver over protocol 3.0, plain or over TLS. |
-| `std/sql/sqlserver` | A Microsoft SQL Server driver over TDS 7.4, plain or over TLS, with SQL or integrated authentication, read-intent logins (`Config.read_only`) and named instances: `connect`, `connect_tls`, `connect_with` and `connect_stream`. |
+| `std/sql/sqlserver` | Microsoft SQL Server driver over TDS 7.4, with optional TLS, SQL or integrated authentication, read-intent logins (`Config.read_only`) and named instances: `connect`, `connect_tls`, `connect_with` and `connect_stream`. |
 | `std/sql/mysql` | A MySQL and MariaDB driver over the client/server protocol, plain or over TLS. |
 | `std/sql/sqlite` | SQLite through libsqlite3, linked only when a program calls it. |
 | `std/sql/pool` | A pool of connections made by an opener. |
-| `std/sql/migrate` | Ordered migrations recorded in a `schema_migrations` table with a SHA-256 checksum: `plan`, `with_table`, `status`, `up`, `up_to` and `down`, each migration in its own transaction under a lock. |
+| `std/sql/migrate` | Ordered migrations recorded in `schema_migrations` with a SHA-256 checksum, run by `up`, `up_to` and `down` in one transaction each, under a lock. |
 | `std/toml` | TOML 1.0.0: a table tree, an encoder, and serde binding. |
 | `std/yaml` | YAML 1.2.2: events, a node tree, an encoder, and serde binding. |
-| `std/otel` | OpenTelemetry traces, metrics and logs with W3C propagation, OTLP/HTTP protobuf and JSON, OTLP/gRPC and console exporters, and the instrumentation used by `std/http`, `std/web`, `std/sql/driver` and `std/orm`. |
-| `std/protobuf` | The protobuf wire format: an encoder with nested messages and packed fields, a field decoder, and `serialize[T]` and `deserialize[T]` for structs whose field tags carry protobuf field numbers. |
-| `std/protobuf/proto` | A `.proto` parser for proto3 and proto2, an import loader over a caller-supplied reader, and a generator that writes Low structs and enums with the field tags `std/protobuf` reads. |
+| `std/otel` | OpenTelemetry traces, metrics and logs with W3C propagation, OTLP/HTTP protobuf and JSON, OTLP/gRPC and console exporters, and instrumentation that `std/http`, `std/web`, `std/sql/driver` and `std/orm` use. |
+| `std/protobuf` | The protobuf wire format: an encoder with nested messages and packed fields, a field decoder, and `serialize[T]` and `deserialize[T]` for structs tagged with field numbers. |
+| `std/protobuf/proto` | Parses proto3 and proto2 `.proto` files, loads imports through a caller-supplied reader, and generates Low structs and enums with the field tags that `std/protobuf` reads. |
 | `std/xml` | XML 1.0 with namespaces: a pull reader, a tree, a writer, and serde binding. |
 | `std/dbus` | The D-Bus wire format and a client and service over Unix sockets. |
 | `std/portal` | A client of the XDG desktop portals over `std/dbus`: file chooser dialogs, `OpenURI`, the settings portal's colour scheme, accent colour and animation preference, and notifications. |
@@ -3516,17 +3516,17 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/compress/snappy` | Raw blocks (`compress_block`, `decompress_block`, `decoded_length`) and the framing format with masked CRC-32C (`compress`, `decompress`, `decode`, `Encoder`). |
 | `std/compress/codec` | The parts the compressors share. |
 | `std/hash` | One-shot and incremental forms of CRC-32, CRC-32C, Adler-32, CRC-64 and xxHash32/64. |
-| `std/bits` | Word operations (`popcount`, `trailing_zeros` on the processor bit scan, `leading_zeros`, `bit_length`, `select_in_word` and the 32 and 64-bit rotations `rotl32`, `rotr32`, `rotl64` and `rotr64`) and dense bitsets. |
+| `std/bits` | Word operations (`popcount`, `trailing_zeros`, `leading_zeros`, `bit_length`, `select_in_word` and the rotations) and dense bitsets. |
 | `std/bits/roaring` | Roaring bitmaps with the portable serialization format. |
 | `std/image` | Bitmaps, pixel operations and resizing, with PNG, JPEG, GIF, BMP, QOI and lossless WebP codecs. |
 | `std/crypto` | `random` is a ChaCha20 generator keyed with 32 bytes from the operating system. |
 | `std/crypto/limb` | Fixed-width limb arithmetic the big-integer code shares. |
-| `std/crypto/drbg` | AES-256 CTR_DRBG (NIST SP 800-90A Rev. 1 section 10.2.1). |
-| `std/crypto/hash` | `Algorithm` and cloneable `Digest`, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/224 and SHA-512/256, HMAC (`hmac`, and `hmac_keyed` for the keyed inner and outer digests that PBKDF2 clones), HKDF and constant-time `equal`. |
+| `std/crypto/drbg` | An AES-256 CTR_DRBG as in NIST SP 800-90A Revision 1 section 10.2.1. |
+| `std/crypto/hash` | `Algorithm` and cloneable `Digest`, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512, SHA-512/224, SHA-512/256, HMAC (`hmac`, `hmac_keyed` for keyed digests that PBKDF2 clones), HKDF and constant-time `equal`. |
 | `std/crypto/sha3` | SHA3-224, SHA3-256, SHA3-384, SHA3-512, SHAKE128 and SHAKE256, with incremental `absorb` and `squeeze` for the SHAKE sponges. |
 | `std/crypto/aead` | `Aead` values for AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 and XChaCha20-Poly1305 (`xchacha20_poly1305`, 24-byte nonce). |
 | `std/crypto/md5` | MD5 as a `hash.Algorithm`, so HMAC, HKDF and PBKDF2 work over it, and `sum`. |
-| `std/crypto/cipher` | AES in CBC, raw (`cbc_encrypt`, `cbc_decrypt`) or with PKCS#7 padding (`cbc_seal`, `cbc_open`, `pkcs7_pad`, `pkcs7_unpad`); in CTR with a 128-bit big-endian counter (`ctr`); and in XTS with ciphertext stealing (`xts`, `xts_encrypt`, `xts_decrypt`). |
+| `std/crypto/cipher` | AES in the CBC, CTR and XTS modes, with PKCS#7 padding for CBC. |
 | `std/crypto/curve25519` | Arithmetic in the field of integers modulo 2^255 - 19 that X25519 and the Edwards curve share, and the scalar `clamp`. |
 | `std/crypto/x25519` | X25519 key agreement (RFC 7748), over `std/crypto/curve25519`. |
 | `std/crypto/ed25519` | Ed25519 signatures (RFC 8032), over `std/crypto/edwards25519`. |
@@ -3547,10 +3547,10 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/zk/halo2` | Halo2 as `halo2_proofs` 0.3.0 defines it (the PLONKish arithmetisation with the inner product argument, no trusted setup), over Vesta. |
 | `std/crypto/voprf` | The oblivious PRF of RFC 9497 in its three modes (`Mode`: `Oprf`, `Voprf`, `Poprf`) for `ristretto255-SHA512` and `P256-SHA256` (`Suite`). |
 | `std/crypto/rsa` | RSA PKCS#1 v1.5 and PSS signing and verification, RSAES-OAEP encryption and decryption, and PKCS#1 keys and SubjectPublicKeyInfo. |
-| `std/crypto/blake3` | BLAKE3: `sum`, `xof`, `keyed_hash`, `derive_key`, an incremental `Hasher` with `finalize` and seekable `finalize_at`, and `algorithm()`, a `hash.Algorithm` for HMAC. |
+| `std/crypto/blake3` | BLAKE3 with `sum`, `xof`, `keyed_hash`, `derive_key`, an incremental `Hasher` with `finalize` and seekable `finalize_at`, and `algorithm()`, a `hash.Algorithm` for HMAC. |
 | `std/crypto/blake2b` | BLAKE2b (RFC 7693). |
-| `std/crypto/otp` | HOTP (RFC 4226) and TOTP (RFC 6238) over SHA-1, SHA-256 and SHA-512: `hotp`, `totp`, `verify_totp` with a window, `verify_hotp`, `generate_secret`, base32 secrets, and `otpauth://` `uri` and `parse_uri`. |
-| `std/crypto/shamir` | Shamir secret sharing over GF(2^8) with the AES reduction polynomial `0x11b`: `split` cuts a secret into `n` `Share`s (x coordinates `1..=n`, one y byte per secret byte), any `k` of which recover it. |
+| `std/crypto/otp` | HOTP (RFC 4226) and TOTP (RFC 6238) over SHA-1, SHA-256 and SHA-512: `hotp`, `totp`, `verify_hotp`, `verify_totp`, `generate_secret`, Base32 secrets, `uri` and `parse_uri` for `otpauth://`. |
+| `std/crypto/shamir` | Shamir secret sharing over GF(2^8): `split` cuts a secret into shares, any `k` of which recover it. |
 | `std/crypto/mlkem` | ML-KEM-512, -768 and -1024 (FIPS 203). |
 | `std/crypto/sntrup761` | Streamlined NTRU Prime 761 key encapsulation, as specified in the NTRU Prime round 3 submission. |
 | `std/crypto/hpke` | Hybrid public key encryption (RFC 9180) with HKDF-SHA-256 and the AEADs AES-256-GCM, ChaCha20-Poly1305 and export-only. |
@@ -3564,62 +3564,62 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/crypto/fhe/ckks` | The Cheon-Kim-Kim-Song scheme for approximate arithmetic on complex numbers, over `std/crypto/fhe/rlwe`. |
 | `std/crypto/fhe/tfhe` | Gate bootstrapping of Chillotti, Gama, Georgieva and Izabachene (CGGI 2016, 2019). |
 | `std/crypto/jose` | JSON Web Tokens: compact JWS with HS256/384/512, RS256/384/512, PS256/384/512, ES256, ES384 and EdDSA, JWK sets, and claim checks. |
-| `std/crypto/password` | Password hashes: Argon2id, scrypt (RFC 7914, with a memory limit checked before allocating) and PBKDF2 in PHC strings, bcrypt (`$2b$`; passwords over 72 bytes are rejected), the `crypt(3)` hashes of `/etc/shadow` (SHA-256-crypt `$5$`, SHA-512-crypt `$6$` and yescrypt `$y$`), and `bcrypt_pbkdf`, the OpenBSD key derivation of OpenSSH private keys. |
+| `std/crypto/password` | Password hashes: Argon2id, scrypt, PBKDF2, bcrypt, the `crypt(3)` hashes of `/etc/shadow` and `bcrypt_pbkdf`. |
 | `std/crypto/sasl` | The client side of SCRAM (RFC 5802, RFC 7677) over any `hash.Algorithm`. |
 | `std/crypto/der` | A DER cursor and the ASN.1 values the other crypto modules share. |
 | `std/crypto/x509` | PEM (`pem_blocks`, `pem_certificates`, `pem_private_key`), certificates, PKCS#8 private keys, the system roots, chain validation and the TLS signature scheme table (`signature_schemes`, `signing_schemes`, `authentication`, `verify_signature`, `sign`). |
 | `std/acme` | An ACME client (RFC 8555). |
 | `std/crypto/x509/fetch` | The HTTP transport for revocation data, over `std/http`. |
-| `std/time` | `now` (Unix seconds), `now_millis` and `now_nanos` (the wall clock at finer resolution), `monotonic` (nanoseconds) and `monotonic_millis`, `sleep_for` (rounds up to whole milliseconds), `after`, `Timer` and `Ticker` (their channels work in `select`), and `Stopwatch`. |
+| `std/time` | `now`, `now_millis` and `now_nanos` read the wall clock, `monotonic` and `monotonic_millis` read the monotonic clock, and `sleep_for`, `after`, `Timer`, `Ticker` and `Stopwatch` wait and measure. |
 | `std/time/fault` | `Fault` (`OutOfRange`, `Invalid`, `Syntax(at)`, `Overflow`, `UnknownZone`, `Malformed`, `Unsupported`, `Skipped`, `Ambiguous`, `OffsetConflict`), the error every fallible time function returns, and `to_string`. |
 | `std/time/duration` | `Duration`, an exact signed elapsed time with private seconds and nanoseconds. |
 | `std/time/timestamp` | `Timestamp`, a point on the UTC timeline from 0001-01-01 to 9999-12-31 with nanosecond precision. |
 | `std/time/clock` | `Clock`, closures for the wall reading, the monotonic reading and a cancellable `sleep`, with `system`, `fixed` and `manual`. |
 | `std/time/span` | `Span`, a calendar amount of years, months, weeks, days and time units with one sign. |
 | `std/time/rounding` | `Rounding` (`Trunc`, `Ceil`, `Floor`, `Expand` and the five `Half` modes) and the helpers the other time modules share. |
-| `std/time/calendar` | The proleptic Gregorian calendar the date types share: `leap_year`, `days_in_month`, `days_from_civil` and `civil_from_days` from the Unix epoch, `weekday_index`, and the English month and weekday names, full and short. |
+| `std/time/calendar` | The shared proleptic Gregorian calendar: `leap_year`, `days_in_month`, `days_from_civil` and `civil_from_days` (from the Unix epoch), `weekday_index`, and full and short English month and weekday names. |
 | `std/time/scan` | `Scan`, the read position the time parsers share, with `more`, `at_digit`, `at_byte`, `accept`, `expect`, `digits`, `take_whole` and `take_fraction`, and the fraction text the formatters share. |
 | `std/time/date` | `Date` with private fields and validated constructors (`of`, `clamped`, `from_epoch_days`, `from_ordinal`, `from_iso_week`, `from_weekday_in_month`). |
 | `std/time/timeofday` | `TimeOfDay` to the nanosecond. |
-| `std/time/datetime` | `DateTime`, a civil date and time of day with no zone: `plus` by `Span` or `Duration`, `until` and `since` with a `Diff`, `round`, `truncate`, `to_string`, `parse` (an offset is rejected), and pattern `format` and `parse_with`. |
-| `std/time/offset` | `Offset`, a UTC offset in whole seconds within ±25:59:59, with `utc`, `hours`, `hm`, `to_string`, `to_string_z`, `parse`, and `read`, which reads an offset out of the middle of a string and reports where it ended. |
+| `std/time/datetime` | `DateTime`, a civil date and time with no zone: `until` and `since` (`Diff`), `plus`, `round`, `truncate`, `to_string`, `parse` (rejects offsets), pattern `format` and `parse_with`. |
+| `std/time/offset` | `Offset`, a UTC offset in whole seconds within ±25:59:59, with `utc`, `hours`, `hm`, `to_string`, `to_string_z`, `parse`, `read` (reads one inside a string, reports its end). |
 | `std/time/zone` | IANA zones. |
 | `std/time/tzdata` | An embedded copy of the database, which `zone.named` reads on a host without one: `source` (for `zone.load_from`), `names` and `version`. |
 | `std/time/zoned` | `Zoned`, a `Timestamp` seen through a `Zone` whose offset is always the zone's own. |
-| `std/time/pattern` | Compiled strftime and strptime patterns shared by the types above: `compile`, `Names` for other languages, `render` and `scan`. |
-| `std/time/humanize` | `ago`, `relative`, `in_words`, `compact` and `round_to` over a `Words` value; English by default. |
+| `std/time/pattern` | Compiled strftime and strptime patterns that the types above share: `compile`, `Names` for other languages, `render` and `scan`. |
+| `std/time/humanize` | `ago`, `relative`, `in_words`, `compact` and `round_to` work over a `Words` value and use English by default. |
 | `std/locale` | CLDR 48 locale identifiers. |
-| `std/locale/data` | Generated by `compiler/tablegen cldr` and `compiler/tablegen collate`. |
-| `std/locale/decimal` | `Decimal`, an exact sign, digit string and exponent with `from_int`, `from_f64` (shortest round-trip), `parse`, `shift`, `strip_zeros`, `pad`, and the rounding every formatter shares. |
+| `std/locale/data` | `compiler/tablegen cldr` and `compiler/tablegen collate` generate this module. |
+| `std/locale/decimal` | `Decimal` holds an exact sign, digit string and exponent, with `from_int`, `from_f64` (shortest round-trip), `parse`, `shift`, `strip_zeros`, `pad` and the rounding that every formatter shares. |
 | `std/locale/plural` | CLDR plural rules. |
 | `std/locale/numfmt` | Numbers by locale: `format`, `format_int` and `format_f64` under `Options`. |
-| `std/locale/datefmt` | Gregorian dates and times by locale; other calendars are not provided. |
-| `std/locale/list` | `format` of a list as `And`, `Or` or `Unit` at `Wide`, `Short` and `Narrow` widths. |
-| `std/locale/reltime` | `format` and `format_int` of a relative amount in seconds, minutes, hours, days, weeks, months, quarters or years, `Numeric` always or auto (`yesterday`), at `Long`, `Short` and `Narrow` widths, with the plural category chosen by the locale. |
+| `std/locale/datefmt` | Gregorian dates and times by locale, with no other calendars. |
+| `std/locale/list` | `format` joins a list as `And`, `Or` or `Unit` at `Wide`, `Short` and `Narrow` widths. |
+| `std/locale/reltime` | `format` and `format_int` write relative amounts with `Numeric` always or auto (`yesterday`) at `Long`, `Short` or `Narrow` width, using the plural category of the locale. |
 | `std/locale/collate` | UTS #10 collation. |
 | `std/simd` | Vector reads and writes, `splat`, `mask`, `blend`, `min`, `max`, lane access, byte shuffles and `find_byte`. |
 | `std/text` | Parsing and formatting. |
-| `std/text/diff` | Myers line diff: `diff`, `lines`, `stats`, `distance`, `similarity`, GNU-compatible `unified` and `hunks`, `patch` and `patch_within` over a unified diff, and word and character level `inline`, `inline_chars` and `inline_markup`. |
+| `std/text/diff` | Myers line diff: `diff`, `lines`, `stats`, `distance`, `similarity`, GNU-compatible `unified` and `hunks`, `patch` and `patch_within` for unified diffs, word-level and character-level `inline`, `inline_chars` and `inline_markup`. |
 | `std/text/table` | `Table` with per-column `Align`, width limits, truncation and wrapping, and `Border` styles `None`, `Ascii`, `Unicode`, `Markdown` and `Tabs`. |
-| `std/text/naming` | `words`, `snake`, `kebab`, `dotted`, `screaming_snake`, `camel`, `pascal`, `title`, `sentence`, the matching `is_` predicates, and `slug` and `slug_with` (transliterate Latin letters and cut at a word boundary). |
+| `std/text/naming` | `words`, `snake`, `kebab`, `dotted`, `screaming_snake`, `camel`, `pascal`, `title`, `sentence`, matching `is_` predicates, and `slug` and `slug_with` (transliterate Latin letters and cut at a word boundary). |
 | `std/text/number` | `format_bytes` and `parse_bytes` in decimal and binary units, `grouped`, `ordinal`, `percent`, `compact`, `si`, English `words`, and `roman` with `parse_roman`. |
 | `std/uri` | RFC 3986 percent coding and references. |
 | `std/builder` | A `Builder` over a growing byte buffer, appended in place through `mut`. |
 | `std/regex` | Linear-time regular expressions in the RE2 style. |
-| `std/unicode` | Normalization (Unicode 16.0.0): `nfd`, `nfkd`, `nfc` and `nfkc`; `combining_class`; full case folding with `casefold`; `search_key`, which case-folds, applies NFKD and drops combining marks in one pass. |
-| `std/unicode/utf16` | Encoding and decoding of code points, `u16[]` and byte forms in either order with BOM handling, strict or lossy, with surrogate validation. `join` combines a surrogate pair, `units` reads a byte form into code units, and `decode_escape` decodes a `\uXXXX` escape with its trailing pair. Its byte forms take `unicode.Order`. |
-| `std/unicode/utf32` | Encoding and decoding of code points, `u32[]` and byte forms in either order with BOM handling, strict or lossy, with surrogate validation. Its byte forms take `unicode.Order`. |
-| `std/charset` | `decode`, `decode_lossy`, `encode`, `encode_replace`, `canonical` (WHATWG labels) and `detect_bom` for UTF-8, UTF-16, UTF-32, ISO-8859-1, -2 and -15, windows-874, windows-1250 to -1258, KOI8-R, IBM437, IBM850, Shift_JIS, EUC-KR, Big5, GBK and gb18030, and `windows_1252` for the code point of one windows-1252 byte. |
+| `std/unicode` | Unicode 16.0.0 normalization (`nfd`, `nfkd`, `nfc`, `nfkc`), `combining_class`, full case folding (`casefold`) and `search_key`, which case-folds, applies NFKD and drops combining marks in one pass. |
+| `std/unicode/utf16` | Encodes and decodes code points, `u16[]` and byte forms in either `unicode.Order`, strict or lossy, with BOM handling and surrogate validation. |
+| `std/unicode/utf32` | Encodes and decodes code points, `u32[]` and byte forms in either `unicode.Order`, strict or lossy, with BOM handling and surrogate validation. |
+| `std/charset` | Converts text between UTF-8 and the supported encodings, with `decode`, `decode_lossy`, `encode`, `encode_replace`, `canonical` (WHATWG labels), `detect_bom` and `windows_1252`. |
 | `std/html` | An HTML parser following the WHATWG standard. |
 | `std/markdown` | GitHub Flavored Markdown. |
-| `std/math` | libm's trigonometric, hyperbolic, exponential and rounding functions, `pi`, `tau`, `e`, `infinity`, `nan`, `is_nan`, `is_inf`, generic `abs`, `min`, `max`, `clamp` and `compare`, and integer `ipow`, `gcd`, `floor_div` and `floor_mod`. |
+| `std/math` | libm's trigonometric, hyperbolic, exponential and rounding functions, with constants and generic and integer helpers. |
 | `std/math/stats` | Statistics over `f64[]` that fail with `Error` (`Empty`, `TooShort`, `Mismatch`, `NotFinite`, `Range`, `Bins`, `Edges`, `ZeroVariance`) instead of returning `nan`. |
-| `std/math/complex` | `Complex` of two `f64` with `complex`, `add`, `sub`, `mul`, `div` (Smith's method), `neg`, `scale`, `conj`, `abs` (`hypot`), `arg`, `polar` and `rect`, `cexp`, `clog`, `csqrt`, `cpow`, `pow_int`, `format` and `format_fixed`. |
+| `std/math/complex` | `Complex` of two `f64` with arithmetic, `conj`, `abs`, `arg`, `polar`, `rect`, `cexp`, `clog`, `csqrt`, `cpow`, `pow_int`, `format` and `format_fixed`. |
 | `std/math/matrix` | A dense row-major `Matrix` of `f64`: `zeros`, `identity`, `from_data`, `from_rows`, `clone`, `get`, `set`, `transpose`, `add`, `sub`, `scale`, `multiply` and `multiply_vector`. |
-| `std/math/fft` | Discrete Fourier transforms of `Complex[]` of any length: `forward`, `inverse` (scaled by `1 / n`), and for real signals `forward_real` and `inverse_real`, which use the `n / 2 + 1` bins of `numpy.fft.rfft`. |
-| `std/slices` | Queries and transforms: `contains`, `index`, `clone`, `concat`, `reverse`, `map`, `filter`, `fold`, `scan`, `any`, `all`, `sum`, `min` and `max` (as optionals), `sorted`. |
+| `std/math/fft` | Discrete Fourier transforms of `Complex[]` of any length: `forward`, `inverse` (scaled by `1 / n`), and for real signals `forward_real` and `inverse_real`. |
+| `std/slices` | Queries and transforms: `contains`, `index`, `clone`, `concat`, `reverse`, `map`, `filter`, `fold`, `scan`, `any`, `all`, `sum`, `min` and `max` (as optionals) and `sorted`. |
 | `std/maps` | `keys`, `values`, `sorted_keys`, `entries`, `from_pairs`, `clone`, `merge` (the right map wins), `filter`, `map_values`, `has`, `get_or`, `invert`, `count_by` and `group_by`. |
-| `std/os` | Process state: `args` and `environment` (from the argument and environment vectors the program started with), `env` as `str?`, `umask` (sets the creation mask and returns the previous one), `pid` and `exit`. |
+| `std/os` | Process state: `args`, `environment`, `env` as `str?`, `umask`, `pid` and `exit`. |
 | `std/stdio` | `stdin`, `stdout` and `stderr` as `io.Stream`s, and `exit`. |
 | `std/os/signal` | `Signal`, the one signal vocabulary of `std/process`, with `number`, `name`, `from_number` and `catchable`. |
 | `std/os/utmp` | The utmp and wtmp login records `who` and `last` read. |
@@ -3629,61 +3629,61 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/buildinfo` | What the compiler knew when it built the program. |
 | `std/cdp` | The Chrome DevTools Protocol. |
 | `std/filepath` | The operating system's paths, as `std/path` handles slash-separated ones: `clean`, `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`, plus `volume` and `is_separator`. |
-| `std/path` | Slash-separated path manipulation for module paths, URLs and other paths that are not the operating system's: `clean` (lexical, resolving `.` and `..`), `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`. |
+| `std/path` | Slash-separated path functions for module paths, URLs and other paths that are not the operating system's: `clean`, `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`. |
 | `std/sync` | `Mutex` with `lock`, `try_lock`, `unlock` and `locked`, and `send_unless` and `ask` for a request to a green thread that may end. |
 | `std/retry` | `Policy` with attempts, base, multiplier, maximum delay, `Jitter` (`None`, `Full`, `Equal`, `Decorrelated`), a deadline, a seeded `Rng` and a cancel token. |
 | `std/ratelimit` | `Bucket` (token bucket in exact nanosecond units) with `allow`, `allow_n`, `reserve`, `wait` and `set_rate`. |
 | `std/singleflight` | `Group[K, V]` with `do`, `do_shared`, `forget` and `in_flight`, which run one call per key while the others wait for its result. |
-| `std/parallel` | `each(count, job)` calls a job once for every index on one green thread per CPU, `chunks` hands it ranges of indices, `try_each` returns the error of the lowest failing index and `map` keeps the order of its slice. |
-| `std/gpu` | Runs what `launch` gives: `run(device, job)` on a Vulkan device that `open` gives, which keeps each kernel's pipeline and binds a `Buffer`'s slice with no copy, and `run_on_cpu(job)` on the CPU through `std/parallel`. |
+| `std/parallel` | Runs jobs on one green thread per CPU: `each` per index, `chunks` per range, `try_each` returns the lowest failing index's error, `map` keeps slice order. |
+| `std/gpu` | Runs a `launch` job with `run(device, job)` on a Vulkan device from `open`, or with `run_on_cpu(job)` on the CPU through `std/parallel`. |
 | `std/atomic` | `Int`, `Bool` and `Flag` built on compare-and-swap, with `load_int`, `store_int`, `add_int`, `swap_int`, `compare_and_swap_int` and `update_int`, and the same forms for `Bool`. |
 | `std/rand` | A seedable, non-cryptographic xoshiro256** generator: `seeded`, `rng` (all 256 bits of state from `std/crypto`), `next`, unbiased `below` and `between`, `float`, `chance`, `shuffle` and `pick`. |
 | `std/uuid` | Random v4 and time-ordered v7 UUIDs, `format`, `parse` (reports the offset of the first bad character), `version`, `timestamp` for v7, `equal` and `nil`. |
 | `std/csv` | RFC 4180 records with quoted fields, doubled quotes, embedded newlines and CRLF or LF line ends. |
 | `std/dotenv` | `.env` files. |
 | `std/flag` | Command-line flags from `Spec`s with help text, booleans and defaults: `--name value`, `--name=value`, single-dash forms and `--`. |
-| `std/fuzz` | Coverage-guided fuzzing of a function that reads bytes: `run` mutates a corpus and keeps what reaches new code, `interrupted` and `keep_crash` recover the input of a run that panicked. |
+| `std/fuzz` | Coverage-guided fuzzing of a function that reads bytes: `run` mutates a corpus, and `interrupted` and `keep_crash` recover the input of a panicked run. |
 | `std/log` | Leveled line logging (`debug`, `info`, `warn`, `error`) to a descriptor (stderr by default) as `level prefix: message`. |
 | `std/log/syslog` | RFC 5424 syslog. |
-| `std/log/journald` | The native protocol of systemd's journal. |
+| `std/log/journald` | The native protocol of the systemd journal. |
 | `std/term` | `is_tty`, `size` and `set_size`. |
 | `std/mime` | Media types by file extension and back (`by_extension`, `extension`) for web, image, font, archive, audio, video and subtitle formats. |
-| `std/semver` | Semantic Versioning 2.0.0: `parse` (with an optional `v`, failing at the offset of the first bad part), `format`, and `compare` and `less` with prerelease precedence, ignoring build metadata. |
+| `std/semver` | Semantic Versioning 2.0.0 with `parse` (optional `v`, fails at the offset of the bad part), `format`, and `compare` and `less` (pre-release precedence, ignoring build metadata). |
 | `std/container/heap` | A binary `Heap[T]` ordered by a `less` function: `insert`, `pop`, `peek` and `size`. |
 | `std/container/lru` | A least-recently-used `Cache[K, V]` of fixed capacity: `get` (refreshes the entry), `put` (returns the evicted key), `contains`, `size` and `keys` from most to least recent. |
 | `std/container/deque` | A ring-buffer `Deque[T]`: `push_front`, `push_back`, `pop_front`, `pop_back`, `front`, `back`, `at` and `size`, doubling when full. |
-| `std/container/set` | `Set[T]` over a map, in insertion order: `set`, `from_slice`, `add` and `remove` (both return whether the set changed), `has`, `size`, `items`, `union`, `intersection`, `difference` and `is_subset`. |
-| `std/container/ordered` | An AVL `Tree[K, V]` for ordered keys: `tree`, `put`, `get`, `remove`, `contains`, `size`, `height`, `is_valid`, `first`, `last`, `floor_entry`, `ceiling_entry`, `each`, `each_range`, `keys`, `values`, `entries` and the half-open `range(lo, hi)`. |
+| `std/container/set` | `Set[T]` over a map, in insertion order: `set`, `from_slice`, `add` and `remove` (returning whether the set changed), `has`, `size`, `items`, `union`, `intersection`, `difference` and `is_subset`. |
+| `std/container/ordered` | An ordered AVL `Tree[K, V]`: `tree`, `put`, `get`, `remove`, `contains`, `size`, `height`, `is_valid`, `first`, `last`, `floor_entry`, `ceiling_entry`, `each`, `each_range`, `keys`, `values`, `entries` and the half-open `range(lo, hi)`. |
 | `std/container/sorted` | `Sorted[T]`, an ordered set over `ordered.Tree`: `sorted`, `from_slice`, `add`, `remove`, `has`, `size`, `items`, `first`, `last`, `floor_item`, `ceiling_item` and `range`. |
 | `std/archive` | The filesystem layer shared by `std/archive/tar`, `std/archive/cpio` and `std/archive/zip`, built on `std/file` and `std/sys`. |
-| `std/archive/tar` | ustar, GNU and pax archives. |
-| `std/archive/cpio` | newc, CRC and odc archives, detected per entry on read: a `Reader`, a `Writer` (`add_file`, `add_dir`, `add_symlink`, `add_links`, `finish`), and `extract` and `create` over the filesystem with the safe extraction of `std/archive`. |
-| `std/archive/zip` | Zip archives read through the central directory, with zip64, stored and deflate entries, CRC-32 checks and limits on entries, sizes and compression ratio. |
-| `std/git` | Git repositories read and written without the `git` program: `open`, `discover` and `init`; objects from loose files and packs (`read`, `has`, `read_commit`, `read_tree`, `read_tag`, `peel`, `resolve`); references (`refs`, `read_ref`, `head`, `set_ref`, `set_symbolic_ref`); `write_object`, `write_tree`, `write_commit` and `write_tag`; received packs indexed by `add_pack`; configuration (`parse_config`, `user_config`); and `export`, which writes a tree as `git archive` does. |
-| `std/git/remote` | `list` and `fetch` of a remote repository over smart HTTP, SSH, `git://` or a local path, with `url.<base>.insteadOf` rewriting and `git credential fill`, and `http_handler`, which serves a repository to Git clients over smart HTTP. |
+| `std/archive/tar` | Reads and writes ustar, GNU and pax archives with a `Reader`, a `Writer` and filesystem `extract` and `create`. |
+| `std/archive/cpio` | Reads and writes `newc`, CRC and odc archives, and detects the format per entry: `Reader`, `Writer`, `extract` and `create`. |
+| `std/archive/zip` | Reads zip archives through the central directory, with zip64, stored and deflate entries, CRC-32 checks and limits on entries, sizes and compression ratio. |
+| `std/git` | Reads and writes Git repositories without the `git` program, with `open`, `read`, `refs`, `resolve`, `write_object`, `add_pack`, `user_config` and `export`. |
+| `std/git/remote` | `list` and `fetch` read a remote repository, and `http_handler` serves a repository to Git clients over smart HTTP. |
 | `std/testing` | `T`, passed to a test `fn(*T)`, with `log`, `error`, `fatal`, `skip`, `require` and `sub`. |
-| `std/base32` | RFC 4648 base32 with the standard and extended-hex alphabets: `encode`, `encode_unpadded`, `decode` (case-insensitive, padding optional, failing at the first bad character or on an impossible length), `encode_hex` and `decode_hex`. |
+| `std/base32` | RFC 4648 base32 with the standard and extended-hex alphabets: `encode`, `encode_unpadded`, `decode`, `encode_hex` and `decode_hex`. |
 | `std/base58` | The Bitcoin alphabet (`encode`, `decode`), the Flickr alphabet (`encode_flickr`, `decode_flickr`) and Base58Check (`encode_check`, `decode_check`), failing at the first bad character. |
-| `std/ascii85` | `encode`, `encode_adobe` (with `<~ ~>`), `decode`, and Z85 (`encode_z85`, `decode_z85`). |
-| `std/msgpack` | MessagePack: the `Value` model with timestamps and extensions, a decoder with depth and length limits that reports the offset of an error, the smallest-form `encode`, and `serialize[T]` and `deserialize[T]`. |
+| `std/ascii85` | Encodes and decodes Ascii85 with `encode`, `encode_adobe` (with `<~ ~>`) and `decode`, and Z85 with `encode_z85` and `decode_z85`. |
+| `std/msgpack` | MessagePack: the `Value` model with timestamps and extensions, a decoder with depth and length limits and error offsets, the smallest-form `encode`, and `serialize[T]` and `deserialize[T]`. |
 | `std/arrow` | Apache Arrow arrays and the IPC stream and file formats. |
 | `std/avro` | Apache Avro. |
 | `std/parquet` | Apache Parquet files. |
 | `std/bson` | BSON documents as `Field[]` with ObjectId, datetime, binary, regex, int32, int64, double and Decimal128 (as bytes): `decode`, `encode`, `get`, `diagnostic`, `new_object_id` and `parse_object_id`. |
 | `std/mongo` | A MongoDB driver over `OP_MSG` with `std/bson` documents, plain or over TLS. |
-| `std/ini` | INI files with sections, `=` or `:`, `;` and `#` comments, quoted values, continuations and duplicate keys (last wins, or all with `collect`): `parse`, `get`, `get_all`, `sections`, `set`, `format`. |
+| `std/ini` | INI files with sections, `=` or `:`, `;` and `#` comments, quoted values, continuations, duplicate keys (all with `collect`): `parse`, `get`, `get_all`, `sections`, `set`, `format`. |
 | `std/properties` | Java `.properties`: `parse`, `get`, `set`, `format`, with `\u` escapes and surrogate pairs. |
 | `std/big` | `Int` over 32-bit limbs. |
 | `std/big/rat` | Normalised rationals over `big.Int`: `ratio`, `parse` (`a/b`, decimals, exponents), the four operations, `inv`, `cmp`, `to_fixed`, `to_f64`. |
-| `std/big/decimal` | A coefficient and an `i32` exponent: exact `add`, `sub` and `mul`, and `div` and `rescale` with `HalfEven`, `HalfUp`, `Down`, `Up`, `Floor` or `Ceiling` rounding to a target exponent. |
+| `std/big/decimal` | A coefficient and an `i32` exponent: exact `add`, `sub` and `mul`, and `div` and `rescale` that round with `HalfEven`, `HalfUp`, `Down`, `Up`, `Floor` or `Ceiling`. |
 | `std/redis` | RESP2 and RESP3 over TCP or TLS. |
-| `std/kafka` | A Kafka client over TCP or TLS for brokers of Kafka 2.7 or later, written against the flexible versions of each API. |
+| `std/kafka` | A Kafka client over TCP or TLS for brokers of Kafka 2.7 or later, using the flexible versions of each API. |
 | `std/nats` | A NATS client over TCP or TLS. |
 | `std/mqtt` | An MQTT 3.1.1 and 5.0 client over TCP or TLS. |
 | `std/amqp` | An AMQP 0-9-1 client over TCP or TLS for RabbitMQ and other 0-9-1 brokers. |
 | `std/smtp` | An SMTP client. |
-| `std/mail` | Message building: `Message` with text and HTML alternatives and attachments, RFC 2047 encoded words, quoted-printable, base64 wrapped at 76, RFC 5322 dates, and rejection of CR and LF in any header. |
-| `std/template` | A text template engine over a `Data` model (`to_data[T]` through serde). |
+| `std/mail` | `Message` with text and HTML alternatives, attachments, RFC 2047 encoded words, quoted-printable, base64 wrapped at 76, RFC 5322 dates, rejecting CR and LF in headers. |
+| `std/template` | A text template engine over a `Data` model, which `to_data[T]` builds through serde. |
 | `std/multipart` | multipart parsing and writing (RFC 7578, RFC 2046). |
 | `std/base64` | One encoder, `encode_with(data, alphabet, padded)`, and one decoder, `decode_with(s, alphabet, padding)`, over an alphabet (`standard`, `url_safe`) and a `Padding` rule (`Required`, `Forbidden`, `Optional`). |
 
@@ -9805,7 +9805,7 @@ Mechanism:
 | `std/ui/scene` | Quads, shadows, underlines, sprites and filled or stroked vector paths with their clip rectangles and draw order, and batching by kind and atlas. |
 | `std/ui/gpu` | The Vulkan renderer, its shaders, offscreen targets and swapchains, and the generated Vulkan bindings. |
 | `std/ui/platform` | Windows, input events and the waiting loop: Wayland, xkbcommon and the generated Wayland bindings on Linux, user32 and kernel32 on Windows. |
-| `std/ui/islands` | A dark look and the widgets drawn in it, built on `std/ui`: a `Theme` of colour tokens made from a `Scheme` accent, twelve schemes, spacing and type sizes, islands, buttons, tabs, menus and a menu bar, popovers, dialogs and form cards, tooltips, a drawn title bar, pickers, completion lists, code blocks with a gutter, a scrolling data grid (`sheet_view`), glow and grain backdrops and the Lucide icons it draws. It is platform independent. |
+| `std/ui/islands` | A platform independent dark look for `std/ui`: a `Theme` from a `Scheme` accent, twelve schemes, widgets, dialogs, pickers, a data grid (`sheet_view`) and Lucide icons. |
 
 - `std/ui/geometry`, `std/ui/layout`, `std/ui/font`, `std/ui/fontconfig`, `std/ui/dwrite`, `std/ui/svg`, `std/ui/text`, `std/ui/scene` and, apart from `open` and `run`, `std/ui` only compute and read files, so they run on Linux and Windows with no library besides `dwrite.dll` on Windows. `std/ui/fontconfig` reads the fontconfig configuration and the font files with `std/file`. It does not link libfontconfig. All of them but `std/ui` also build for `browser/wasm32`. There `std/ui/dwrite` is the stub and `fontconfig.environment` returns `none`.
 - `std/ui/gpu` and `std/ui/platform` hold one file per target for what differs: `surface_linux.low` and `surface_windows.low`, `wayland_linux.low` and `win32_windows.low`. These sit behind one API (see Modules under Syntax). `std/ui/platform/window_browser.low` imports `std/sys`. The loader therefore rejects a `browser/wasm32` build of `std/ui/platform` and of every module that imports it, `std/ui` among them, before checking it.
