@@ -1,0 +1,516 @@
+import std/math
+
+const emid_h3_max_bits = 16
+const emid_h4_max_bits = 20
+const emid_h8_max_bits = 20
+const emid_h16_max_bits = 20
+const emid_row8 = 4
+const emid_row16 = 2
+const emid_slot_cnt = 2 + emid_row8 + emid_row16
+const emid_all_lens = 32
+const emid_whole_only = emid_all_lens + 1
+const emid_skip_min_len = 8
+const emid_skip_head = 2
+const emid_skip_tail = 1
+const emid_back_max = 8
+const emid_nice_len = 256
+const emid_no_nice = 1 << 40
+const emid_unreached = 0x3FFFFFFF
+const emid_kind_shift = 24
+const emid_from_shift = 23
+const emid_len_mask = (1 << emid_from_shift) - 1
+const emid_dp_slack = 48
+
+/// The level 12 encoder: four hash tables find the candidates of every position of a block, and a shortest path parse prices them.
+///
+/// `cands` holds two words per candidate, `first_len << 24 | dis` and `len`: the parse tries every length from `first_len` to `len`, or only `len` when `first_len` is `emid_whole_only`. The candidates of block position `i` are `cand_at[i]..cand_at[i + 1]`, and `back_len[i]`, when not 0, adds one at `back_dis[i]` that a later candidate reaches by extending backwards.
+///
+/// Every position keeps two arrivals, at `q` and at `stride + q` of `key`, `rep` and `step`: the cheapest, and the cheapest with another repeat distance. A step is `kind << 24 | from << 23 | len`, where a literal's `len` is its run so far.
+struct EmidEncoder {
+    coder: *BcCoder
+    s: u8[]
+    h3_bits: i64
+    h4_bits: i64
+    h8_bits: i64
+    h16_bits: i64
+    h3: u32[]
+    h4: u32[]
+    h8: u32[]
+    h16: u32[]
+    next_ins: i64
+    len: i64[]
+    dis: i64[]
+    cands: u32[]
+    cand_at: i64[]
+    back_len: i64[]
+    back_dis: i64[]
+    nice_at: i64[]
+    stride: i64
+    key: i64[]
+    rep: i64[]
+    step: i64[]
+    lits: i64[]
+}
+
+fn emid_encoder(src: u8[], cap: i64) -> *EmidEncoder {
+    let n = src.len
+    let h3_bits = ht_table_bits(emid_h3_max_bits, n)
+    let h4_bits = ht_table_bits(emid_h4_max_bits, n)
+    let h8_bits = ht_table_bits(emid_h8_max_bits, n)
+    let h16_bits = ht_table_bits(emid_h16_max_bits, n)
+    let stride = cap + 1 + emid_dp_slack
+    new(EmidEncoder {
+        coder: bc_coder(cap)
+        s: src
+        h3_bits
+        h4_bits
+        h8_bits
+        h16_bits
+        h3: __make(1 << h3_bits)
+        h4: __make(1 << h4_bits)
+        h8: __make(emid_row8 << h8_bits)
+        h16: __make(emid_row16 << h16_bits)
+        next_ins: 0
+        len: __make(emid_slot_cnt)
+        dis: __make(emid_slot_cnt)
+        cands: __make(2 * ((emid_slot_cnt + 1) * cap + 1))
+        cand_at: __make(cap + 1)
+        back_len: __make(cap)
+        back_dis: __make(cap)
+        nice_at: []
+        stride
+        key: __make(2 * stride)
+        rep: __make(2 * stride)
+        step: __make(2 * stride)
+        lits: __make(6)
+    })
+}
+
+/// Inserts every position that is not in the tables yet, up to `p - entropy_min_dis`.
+fn emid_insert_upto(e: *EmidEncoder, p: i64) {
+    if e.next_ins + entropy_min_dis > p {
+        return
+    }
+    let s = e.s
+    let end = p - entropy_min_dis + 1
+    for q in e.next_ins..end {
+        let w = load64(s, q)
+        let h4 = ht_hash4(w, e.h4_bits)
+        let h8 = ht_hash8(w, e.h8_bits)
+        let h16 = ht_hash16(w, load64(s, q + 8), e.h16_bits)
+        e.h3[i64(ht_hash3(w, e.h3_bits))] = u32(q)
+        e.h4[i64(h4 >> 8)] = ht_slot(h4, q)
+        ht_push(e.h8, i64(h8 >> 8) * emid_row8, emid_row8, ht_slot(h8, q))
+        ht_push(e.h16, i64(h16 >> 8) * emid_row16, emid_row16, ht_slot(h16, q))
+    }
+    e.next_ins = end
+}
+
+/// Returns the length of the match at `p` at distance `d`, at most `max_len`, or 0 when the slot is bad or the match is shorter than `floor_len`.
+fn emid_slot_len(e: *EmidEncoder, p: i64, d: i64, ok: bool, max_len: i64, floor_len: i64) -> i64 {
+    if !ok || d < entropy_min_dis || d > bc_enc_window || d > p {
+        return 0
+    }
+    let len = ht_mlen(e.s, p, p - d, max_len)
+    if len >= floor_len { len } else { 0 }
+}
+
+/// Sets slot `i` from the table value `v` found under the tagged hash `h`.
+fn emid_tagged(e: *EmidEncoder, i: i64, p: i64, v: u32, h: u32, max_len: i64) {
+    let d = (p - i64(v)) & ht_pmask
+    e.len[i] = emid_slot_len(e, p, d, v >> 24 == h & 255, max_len, 4)
+    e.dis[i] = d
+}
+
+/// Sets `len` and `dis` to the match each slot offers at `p`, in the order h3, h4, the h8 row and the h16 row; `p` must not decrease between calls.
+fn emid_query(e: *EmidEncoder, p: i64, max_len: i64) {
+    emid_insert_upto(e, p)
+    let s = e.s
+    let w = load64(s, p)
+    let d = i64(u32(p) - e.h3[i64(ht_hash3(w, e.h3_bits))])
+    let l = emid_slot_len(e, p, d, true, max_len, 3)
+    e.len[0] = if l == 3 && bc_min_len(d) > 3 { 0 } else { l }
+    e.dis[0] = d
+    let h4 = ht_hash4(w, e.h4_bits)
+    let h8 = ht_hash8(w, e.h8_bits)
+    let h16 = ht_hash16(w, load64(s, p + 8), e.h16_bits)
+    emid_tagged(e, 1, p, e.h4[i64(h4 >> 8)], h4, max_len)
+    let row8 = i64(h8 >> 8) * emid_row8
+    for x in 0..emid_row8 {
+        emid_tagged(e, 2 + x, p, e.h8[row8 + x], h8, max_len)
+    }
+    let row16 = i64(h16 >> 8) * emid_row16
+    for x in 0..emid_row16 {
+        emid_tagged(e, 2 + emid_row8 + x, p, e.h16[row16 + x], h16, max_len)
+    }
+}
+
+fn emid_cand(e: *EmidEncoder, k: i64, dis: i64, first_len: i64, len: i64) {
+    e.cands[2 * k] = u32(first_len << 24 | dis)
+    e.cands[2 * k + 1] = u32(len)
+}
+
+/// Offers the match of `l` at distance `d` at block position `i`, file position `p`, to the positions before it that it reaches by extending backwards.
+fn emid_extend_back(e: *EmidEncoder, i: i64, p: i64, d: i64, l: i64) {
+    let s = e.s
+    var back = 0
+    for back < emid_back_max && s[p - 1 - back] == s[p - 1 - d - back] {
+        back += 1
+    }
+    for k in 1..math.min(back, i) + 1 {
+        if e.back_len[i - k] < l + k {
+            e.back_len[i - k] = l + k
+            e.back_dis[i - k] = d
+        }
+    }
+}
+
+/// Finds the candidates of every position of the block `[bs, be)`. A long match becomes the match in force, and the positions it covers, but for the first `emid_skip_head` and the last `emid_skip_tail`, get only what is left of it.
+fn emid_table_pass(e: *EmidEncoder, bs: i64, be: i64) {
+    let block_len = be - bs
+    var cnt = 0
+    e.nice_at.truncate(0)
+    var force_pos = 0
+    var force_len = 0
+    var force_dis = 0
+    var skip_lo = 0
+    var skip_hi = 0
+    for i in 0..block_len {
+        let p = bs + i
+        e.cand_at[i] = cnt
+        e.back_len[i] = 0
+        if i >= skip_lo && i < skip_hi {
+            let rest = force_len - (i - force_pos)
+            if rest >= bc_min_len(force_dis) {
+                emid_cand(e, cnt, force_dis, emid_whole_only, rest)
+                cnt += 1
+            }
+            continue
+        }
+        emid_query(e, p, be - p)
+        var best_len = 0
+        var best_dis = 0
+        var has_force_dis = false
+        for j in 0..emid_slot_cnt {
+            let l = e.len[j]
+            let d = e.dis[j]
+            let first_len = bc_min_len(d)
+            let ok = l >= first_len
+            if ok {
+                emid_cand(e, cnt, d, first_len, l)
+                cnt += 1
+            }
+            if l > best_len || (l == best_len && d < best_dis) {
+                best_len = l
+                best_dis = d
+            }
+            if l != 0 && d == force_dis {
+                has_force_dis = true
+            }
+            if ok && p >= d + 8 {
+                emid_extend_back(e, i, p, d, l)
+            }
+        }
+        if i > force_pos && i < force_pos + force_len {
+            let rest = force_len - (i - force_pos)
+            if rest >= bc_min_len(force_dis) && !has_force_dis {
+                emid_cand(e, cnt, force_dis, emid_whole_only, rest)
+                cnt += 1
+            }
+        }
+        if best_len >= emid_skip_min_len && i + best_len > force_pos + force_len {
+            force_pos = i
+            force_len = best_len
+            force_dis = best_dis
+            skip_lo = i + 1 + emid_skip_head
+            skip_hi = i + best_len - emid_skip_tail
+        }
+        if best_len >= emid_nice_len {
+            e.nice_at.push(i)
+        }
+    }
+    e.cand_at[block_len] = cnt
+    e.nice_at.push(emid_no_nice)
+}
+
+/// Offers a new arrival to block position `q`: a beaten arrival 0 becomes arrival 1 unless it has the new repeat distance.
+fn emid_arrive(e: *EmidEncoder, q: i64, new_key: i64, new_rep: i64, new_step: i64) {
+    let q1 = e.stride + q
+    let key0 = e.key[q]
+    let rep0 = e.rep[q]
+    if new_key < key0 {
+        if rep0 != new_rep {
+            e.key[q1] = key0
+            e.rep[q1] = rep0
+            e.step[q1] = e.step[q]
+        }
+        e.key[q] = new_key
+        e.rep[q] = new_rep
+        e.step[q] = new_step
+    } else if new_rep != rep0 && new_key < e.key[q1] {
+        e.key[q1] = new_key
+        e.rep[q1] = new_rep
+        e.step[q1] = new_step
+    }
+}
+
+/// Offers the lengths `first_len..=last_len` of the repeat match at block position `i` after `run` literals, where `base` is the price before its commands.
+fn emid_relax_rep(e: *EmidEncoder, i: i64, base: i64, run: i64, dis: i64, step_base: i64, first_len: i64, last_len: i64) {
+    let pt = e.coder.prices
+    for len in first_len..last_len + 1 {
+        let price = pt.carry_price[len * bc_runs + run]
+        if price < bc_cost_inf {
+            emid_arrive(e, i + len, base + price, dis, step_base | len)
+        }
+    }
+}
+
+/// Offers the lengths `first_len..=last_len` of a match at the new distance `dis` to arrival 0 only: a beaten arrival 0 is dropped.
+fn emid_relax_new(e: *EmidEncoder, i: i64, base: i64, run: i64, dis: i64, step_base: i64, first_len: i64, last_len: i64) {
+    let pt = e.coder.prices
+    for len in first_len..last_len + 1 {
+        let price = pt.carry_price[(bc_lens + len) * bc_runs + run]
+        if price < bc_cost_inf && base + price < e.key[i + len] {
+            let q = i + len
+            e.key[q] = base + price
+            e.rep[q] = dis
+            e.step[q] = step_base | len
+        }
+    }
+}
+
+/// The arrival 0 being extended at block position `i`: `cost` is its key without the price of its literal run of `run`, of which `run_rest` is the part the tables know, and `base` is `cost` plus the commands set aside for the rest.
+struct EmidFrom {
+    i: i64
+    cost: i64
+    base: i64
+    run: i64
+    run_rest: i64
+    rep_dis: i64
+}
+
+/// Offers the lengths `first_len..=min(len, emid_all_lens)` of the match at `dis`, and `len` when it is longer.
+fn emid_try_match(e: *EmidEncoder, f: EmidFrom, dis: i64, first_len: i64, len: i64) {
+    if dis == f.rep_dis {
+        return
+    }
+    let pt = e.coder.prices
+    let kind = bc_kind_of(dis)
+    let off_price = bc_offset_price(pt, kind, dis)
+    emid_relax_new(e, f.i, f.base + off_price, f.run_rest, dis, kind << emid_kind_shift, first_len, math.min(len, emid_all_lens))
+    if len > emid_all_lens {
+        let price = bc_token_price(pt, e.coder.book, kind, len, f.run)
+        if price < bc_cost_inf {
+            emid_arrive(e, f.i + len, f.cost + price + off_price, dis, kind << emid_kind_shift | len)
+        }
+    }
+}
+
+/// Takes a match of at least `emid_nice_len` at block position `i` whole, for arrival 0, and returns the position where the parse resumes, or 0 when there is none.
+fn emid_long_match(e: *EmidEncoder, i: i64, cost: i64, run: i64, rep_dis: i64, rep_len: i64) -> i64 {
+    let pt = e.coder.prices
+    let book = e.coder.book
+    var len = 0
+    var dis = 0
+    for k in e.cand_at[i]..e.cand_at[i + 1] {
+        let l = i64(e.cands[2 * k + 1])
+        if l > len {
+            len = l
+            dis = i64(e.cands[2 * k]) & 0xFFFFFF
+        }
+    }
+    if e.back_len[i] > len {
+        len = e.back_len[i]
+        dis = e.back_dis[i]
+    }
+    if math.max(len, rep_len) < emid_nice_len {
+        return 0
+    }
+    var resume = math.max(len, rep_len)
+    if rep_len >= emid_nice_len {
+        let price = bc_token_price(pt, book, bc_tk_rep, rep_len, run)
+        if price < bc_cost_inf {
+            emid_arrive(e, i + rep_len, cost + price, rep_dis, bc_tk_rep << emid_kind_shift | rep_len)
+        }
+        resume = math.min(resume, rep_len)
+    }
+    if len >= emid_nice_len && dis != rep_dis {
+        let kind = bc_kind_of(dis)
+        let price = bc_token_price(pt, book, kind, len, run)
+        if price < bc_cost_inf {
+            emid_arrive(e, i + len, cost + price + bc_offset_price(pt, kind, dis), dis, kind << emid_kind_shift | len)
+        }
+        resume = math.min(resume, len)
+    }
+    i + resume
+}
+
+/// Finds the cheapest way to code the block `[bs, be)` under the coder's prices. The key of an arrival that ends in a literal run holds `run_extra` of that run until a match ends it.
+fn emid_forward(e: *EmidEncoder, bs: i64, be: i64) {
+    let c = e.coder
+    let pt = c.prices
+    let book = c.book
+    let s = e.s
+    let block_len = be - bs
+    let stride = e.stride
+    let whole_cmd_price = pt.cmd[book.lit_cmd[bc_max_lit]]
+    for q in 0..block_len + emid_dp_slack {
+        e.key[q] = emid_unreached
+        e.key[stride + q] = emid_unreached
+    }
+    e.key[0] = 0
+    e.rep[0] = c.rep_dis
+    e.step[0] = bc_tk_lit << emid_kind_shift
+    var nice = 0
+    var skip_until = 0
+    for i in 0..block_len {
+        for e.nice_at[nice] < i {
+            nice += 1
+        }
+        if e.key[i] == emid_unreached || i < skip_until {
+            continue
+        }
+        let p = bs + i
+        let max_len = block_len - i
+        var lit_cnt = 0
+        for a in 0..2 {
+            let key = e.key[a * stride + i]
+            if key == emid_unreached {
+                break
+            }
+            let rep_dis = e.rep[a * stride + i]
+            let last = e.step[a * stride + i]
+            let from = a << emid_from_shift
+            let run = if last >> emid_kind_shift == bc_tk_lit { last & emid_len_mask } else { 0 }
+            var run_rest = run
+            var whole_cmds = 0
+            if run > bc_run_tab {
+                whole_cmds = (run - (bc_max_lit + 1)) / bc_max_lit
+                run_rest = run - bc_max_lit * whole_cmds
+            }
+            let whole_price = whole_cmds * whole_cmd_price
+            let cost = key - (pt.run_extra[run_rest] + whole_price)
+            let base = cost + whole_price
+            let rep_len = ht_mlen(s, p, p - rep_dis, max_len)
+            if a == 0 && (rep_len >= emid_nice_len || e.nice_at[nice] == i) {
+                let resume = emid_long_match(e, i, cost, run, rep_dis, rep_len)
+                if resume != 0 {
+                    skip_until = resume
+                    break
+                }
+            }
+            let x = if pt.sub { s[p] - s[p - rep_dis] } else { s[p] }
+            e.lits[3 * lit_cnt] = cost + pt.lit[x] + bc_run_extra_price(pt, book, run + 1)
+            e.lits[3 * lit_cnt + 1] = rep_dis
+            e.lits[3 * lit_cnt + 2] = bc_tk_lit << emid_kind_shift | from | (run + 1)
+            lit_cnt += 1
+            let rep_step = bc_tk_rep << emid_kind_shift | from
+            if rep_len != 0 && a == 1 {
+                let len = math.min(rep_len, emid_all_lens)
+                let price = pt.carry_price[len * bc_runs + run_rest]
+                if price < bc_cost_inf {
+                    emid_arrive(e, i + len, base + price, rep_dis, rep_step | len)
+                }
+            } else if rep_len != 0 {
+                emid_relax_rep(e, i, base, run_rest, rep_dis, rep_step, 1, math.min(rep_len, emid_all_lens))
+            }
+            if rep_len > emid_all_lens {
+                let price = bc_token_price(pt, book, bc_tk_rep, rep_len, run)
+                if price < bc_cost_inf {
+                    emid_arrive(e, i + rep_len, cost + price, rep_dis, rep_step | rep_len)
+                }
+            }
+            if a == 1 {
+                break
+            }
+            let f = EmidFrom { i, cost, base, run, run_rest, rep_dis }
+            for k in e.cand_at[i]..e.cand_at[i + 1] {
+                let first_dis = i64(e.cands[2 * k])
+                let first_len = first_dis >> 24
+                let len = i64(e.cands[2 * k + 1])
+                emid_try_match(e, f, first_dis & 0xFFFFFF, if first_len == emid_whole_only { math.min(len, emid_whole_only) } else { first_len }, len)
+            }
+            if e.back_len[i] != 0 {
+                emid_try_match(e, f, e.back_dis[i], bc_min_len(e.back_dis[i]), math.min(e.back_len[i], max_len))
+            }
+        }
+        for k in 0..lit_cnt {
+            emid_arrive(e, i + 1, e.lits[3 * k], e.lits[3 * k + 1], e.lits[3 * k + 2])
+        }
+    }
+}
+
+fn emid_reverse(xs: i64[]) {
+    var a = 0
+    var b = xs.len - 1
+    for a < b {
+        let t = xs[a]
+        xs[a] = xs[b]
+        xs[b] = t
+        a += 1
+        b -= 1
+    }
+}
+
+/// Walks the steps back from the end of the block and fills the coder's LZ instructions with the parse `emid_forward` chose.
+fn emid_backward(e: *EmidEncoder, block_len: i64) {
+    let c = e.coder
+    bc_clear_tokens(c)
+    var trail = 0
+    var seen_match = false
+    var i = block_len
+    var a = 0
+    for i > 0 {
+        let st = e.step[a * e.stride + i]
+        let dis = e.rep[a * e.stride + i]
+        let kind = st >> emid_kind_shift
+        a = (st >> emid_from_shift) & 1
+        if kind == bc_tk_lit {
+            if seen_match {
+                c.t_lits[c.t_lits.len - 1] += 1
+            } else {
+                trail += 1
+            }
+            i -= 1
+        } else {
+            let len = st & emid_len_mask
+            bc_token(c, 0, len, dis, kind)
+            seen_match = true
+            i -= len
+        }
+    }
+    emid_reverse(c.t_lits)
+    emid_reverse(c.t_len)
+    emid_reverse(c.t_dist)
+    emid_reverse(c.t_kind)
+    bc_token(c, trail, 0, 0, bc_tk_lit)
+}
+
+/// Encodes the block `[bs, be)` at `out[at..]` and returns its end. The first block is parsed twice: under the prior, and then under the prices that parse gives.
+fn emid_block(e: *EmidEncoder, bs: i64, be: i64, out: u8[], at: i64) -> i64 {
+    let c = e.coder
+    let block_len = be - bs
+    emid_table_pass(e, bs, be)
+    if !c.have_prices {
+        bc_prior_prices(c)
+        emid_forward(e, bs, be)
+        emid_backward(e, block_len)
+        let _ = bc_emit(c, e.s, bs, c.rep_dis)
+        bc_analyse(c)
+        bc_prices_from(c, c.cur)
+    } else {
+        bc_prices_from(c, c.prev)
+    }
+    emid_forward(e, bs, be)
+    emid_backward(e, block_len)
+    bc_finish(c, e.s, bs, block_len, out, at)
+}
+
+/// Returns `src` compressed at level 12: the entropy format with no DELTA, from a shortest path parse over hash-table candidates.
+fn entropy_mid(src: u8[]) -> u8[] {
+    if src.len <= entropy_small_lim {
+        return stored_stream(src, format_entropy)
+    }
+    let e = emid_encoder(src, bc_cap(src.len))
+    bc_encode(src, fn(bs, be, out, at) emid_block(e, bs, be, out, at))
+}

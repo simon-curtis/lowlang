@@ -1,0 +1,725 @@
+import std/io
+import std/math
+
+const bc_tk_rep = 0
+const bc_tk_mo1 = 1
+const bc_tk_mo2 = 2
+const bc_tk_mo3 = 3
+const bc_tk_cnt = 4
+const bc_tk_lit = 255
+const bc_max_lit = 15
+const bc_max_match_len = 32
+const bc_enc_window = (1 << 23) - 2
+const bc_run_tab = 30
+const bc_len_tab = 128
+const bc_runs = bc_run_tab + 1
+const bc_lens = bc_len_tab + 1
+const bc_cost_inf = 0x3FFFFFFF
+const bc_unit = 64
+const bc_far_dis = 1 << 18
+const bc_lambda = 48
+const bc_cyc_huf = 1.15
+const bc_huf_setup = 1800.0
+const bc_cyc_cmd = 8.0
+const bc_cyc_first = 1.3
+const bc_cyc_merge = 0.5
+const bc_cyc_far = 12.0
+const bc_unseen_bits = 12.0
+const bc_store_gain = 0.05
+const bc_c_cmd = 0
+const bc_c_lit = 1
+const bc_c_lit_sub = 2
+const bc_c_o1 = 3
+const bc_c_o2l = 4
+const bc_c_o2h = 5
+const bc_c_o3l = 6
+const bc_c_o3m = 7
+const bc_c_o3h = 8
+const bc_c_f1 = 9
+const bc_c_f2 = 10
+const bc_c_cnt = 11
+
+/// The entropy codebook as the coders read it: each command's class (0 for `R`, 1 for `N`), literal count and match length, and the literal-only and match-only commands of each size.
+struct BcBook {
+    cls: i64[]
+    lit: i64[]
+    len: i64[]
+    lit_cmd: i64[]
+    match_cmd: i64[]
+}
+
+/// Modelled prices of the parts of an LZ instruction: a price is bits times `bc_unit` plus a charge for modelled decode time.
+///
+/// `carry_price` and `carry_cmd` are indexed `(class * bc_lens + len) * bc_runs + run`, and `token_cnt` `kind * bc_lens + len`.
+struct BcPrices {
+    cmd: i64[]
+    lit: i64[]
+    sub: bool
+    o1: i64[]
+    o2: i64[]
+    o3: i64[]
+    f1: i64[]
+    f2: i64[]
+    merge: i64
+    far: i64
+    lit_price: i64[]
+    lit_first: i64[]
+    match_price: i64[]
+    match_first: i64[]
+    carry_price: i64[]
+    carry_cmd: i64[]
+    token_cnt: i64[]
+    run_extra: i64[]
+}
+
+/// A byte stream with a fixed capacity, `n` bytes of it written.
+struct BcStream {
+    v: u8[]
+    n: i64
+}
+
+/// A stream's histogram and Huffman code, and how the block writes it.
+struct BcCode {
+    hist: i64[]
+    lens: u8[]
+    n: i64
+    huffman: bool
+    size: i64
+    cost: f64
+}
+
+/// The streams of one block before Huffman coding, indexed by code id; the ids `bc_c_f1` and `bc_c_f2` hold the packed flags of `f1` and `f2`, which hold one byte per flag.
+struct BcStreams {
+    s: *BcStream[]
+    f1: *BcStream
+    f2: *BcStream
+    token_cnt: i64[]
+    code: *BcCode[]
+    sub: bool
+}
+
+/// The state of the block coder that persists across blocks: the prices for the block being parsed, its LZ instructions, the streams of this block and the previous one, and the repeat distance at the block's start.
+struct BcCoder {
+    book: *BcBook
+    prices: *BcPrices
+    have_prices: bool
+    t_lits: i64[]
+    t_len: i64[]
+    t_dist: i64[]
+    t_kind: i64[]
+    cur: *BcStreams
+    prev: *BcStreams
+    rep_dis: i64
+}
+
+fn bc_book() -> *BcBook {
+    let cb = entropy_codebook()
+    let b = new(BcBook { cls: __make(256), lit: __make(256), len: __make(256), lit_cmd: __make(bc_max_lit + 1), match_cmd: __make(bc_max_match_len + 1) })
+    for c in 0..256 {
+        b.cls[c] = if cb.kinds[c] == 'N' { 1 } else { 0 }
+        b.lit[c] = i64(cb.lits[c])
+        b.len[c] = i64(cb.lens[c])
+        if b.cls[c] == 0 {
+            if b.len[c] == 0 {
+                b.lit_cmd[b.lit[c]] = c
+            } else if b.lit[c] == 0 {
+                b.match_cmd[b.len[c]] = c
+            }
+        }
+    }
+    b
+}
+
+fn bc_class_of(kind: i64) -> i64 {
+    if kind != bc_tk_rep { 1 } else { 0 }
+}
+
+/// Returns the token kind of a new distance `dis`: one, two or three offset bytes.
+fn bc_kind_of(dis: i64) -> i64 {
+    var k = bc_tk_mo1
+    if dis > 255 + entropy_min_dis {
+        k += 1
+    }
+    if dis > 65535 + entropy_min_dis {
+        k += 1
+    }
+    k
+}
+
+/// Returns the shortest match the encoders take at the new distance `dis`; three offset bytes need one byte more than the format asks.
+fn bc_min_len(dis: i64) -> i64 {
+    if dis > 65535 + entropy_min_dis { entropy_min_new_len + 1 } else { entropy_min_new_len }
+}
+
+fn bc_prices() -> *BcPrices {
+    new(BcPrices {
+        cmd: __make(256)
+        lit: __make(256)
+        sub: false
+        o1: __make(256)
+        o2: __make(512)
+        o3: __make(768)
+        f1: __make(2)
+        f2: __make(2)
+        merge: 0
+        far: 0
+        lit_price: __make(bc_runs)
+        lit_first: __make(bc_runs)
+        match_price: __make(bc_lens)
+        match_first: __make(bc_lens)
+        carry_price: __make(2 * bc_lens * bc_runs)
+        carry_cmd: __make(2 * bc_lens * bc_runs)
+        token_cnt: __make(bc_tk_cnt * bc_lens)
+        run_extra: __make(bc_runs)
+    })
+}
+
+/// Fills the split tables of `pt` from its command prices.
+fn bc_build_splits(pt: *BcPrices, book: *BcBook) {
+    pt.lit_price[0] = 0
+    pt.lit_first[0] = 0
+    for r in 1..bc_runs {
+        pt.lit_price[r] = bc_cost_inf
+        for j in 1..math.min(r, bc_max_lit) + 1 {
+            let price = pt.lit_price[r - j] + pt.cmd[book.lit_cmd[j]]
+            if price < pt.lit_price[r] {
+                pt.lit_price[r] = price
+                pt.lit_first[r] = j
+            }
+        }
+    }
+    pt.match_price[0] = 0
+    pt.match_first[0] = 0
+    for m in 1..bc_lens {
+        pt.match_price[m] = bc_cost_inf
+        for j in 1..math.min(m, bc_max_match_len) + 1 {
+            let price = pt.match_price[m - j] + pt.cmd[book.match_cmd[j]]
+            if price < pt.match_price[m] {
+                pt.match_price[m] = price
+                pt.match_first[m] = j
+            }
+        }
+    }
+    let tail_price: i64[] = __make((bc_max_lit + 1) * bc_lens)
+    let tail_cmd: i64[] = __make((bc_max_lit + 1) * bc_lens)
+    for cls in 0..2 {
+        for k in 0..tail_price.len {
+            tail_price[k] = bc_cost_inf
+            tail_cmd[k] = 0
+        }
+        for c in 0..256 {
+            let e_len = book.len[c]
+            if book.cls[c] != cls || e_len == 0 {
+                continue
+            }
+            let row = book.lit[c] * bc_lens
+            for len in e_len..bc_lens {
+                let price = pt.cmd[c] + pt.match_price[len - e_len]
+                if price < tail_price[row + len] {
+                    tail_price[row + len] = price
+                    tail_cmd[row + len] = c
+                }
+            }
+        }
+        for len in 0..bc_lens {
+            for run in 0..bc_runs {
+                var best = bc_cost_inf
+                var best_cmd = 0
+                if len != 0 {
+                    for a in 0..math.min(run, bc_max_lit) + 1 {
+                        let tp = tail_price[a * bc_lens + len]
+                        if tp >= bc_cost_inf {
+                            continue
+                        }
+                        let price = tp + pt.lit_price[run - a]
+                        let c = tail_cmd[a * bc_lens + len]
+                        if price < best || (price == best && c < best_cmd) {
+                            best = price
+                            best_cmd = c
+                        }
+                    }
+                }
+                pt.carry_price[(cls * bc_lens + len) * bc_runs + run] = best
+                pt.carry_cmd[(cls * bc_lens + len) * bc_runs + run] = best_cmd
+            }
+        }
+    }
+}
+
+/// Fills `run_extra` of `pt`: how much more the commands of a match cost after `r` literals than after none, averaged over the previous block's tokens.
+fn bc_build_run_extra(pt: *BcPrices) {
+    var total = 0
+    for kind in 0..bc_tk_cnt {
+        let row = bc_class_of(kind) * bc_lens
+        for len in 1..bc_lens {
+            if pt.carry_price[(row + len) * bc_runs] < bc_cost_inf {
+                total += pt.token_cnt[kind * bc_lens + len]
+            }
+        }
+    }
+    for r in 0..bc_runs {
+        var extra = 0
+        for kind in 0..bc_tk_cnt {
+            let row = bc_class_of(kind) * bc_lens
+            for len in 1..bc_lens {
+                let at = (row + len) * bc_runs
+                let p0 = pt.carry_price[at]
+                if p0 < bc_cost_inf {
+                    extra += pt.token_cnt[kind * bc_lens + len] * (pt.carry_price[at + r] - p0)
+                }
+            }
+        }
+        pt.run_extra[r] = if total != 0 && extra > 0 { extra / total } else { 0 }
+    }
+}
+
+/// Returns the price of the literal-only commands for `r` literals.
+fn bc_lit_cmds_price(pt: *BcPrices, book: *BcBook, r: i64) -> i64 {
+    if r <= bc_run_tab {
+        return pt.lit_price[r]
+    }
+    let q = (r - (bc_max_lit + 1)) / bc_max_lit
+    pt.lit_price[r - bc_max_lit * q] + q * pt.cmd[book.lit_cmd[bc_max_lit]]
+}
+
+/// Returns the price of the match-only commands for `m` match bytes.
+fn bc_match_cmds_price(pt: *BcPrices, book: *BcBook, m: i64) -> i64 {
+    if m <= bc_len_tab {
+        return pt.match_price[m]
+    }
+    let q = (m - (bc_len_tab - bc_max_match_len) - 1) / bc_max_match_len
+    pt.match_price[m - bc_max_match_len * q] + q * pt.cmd[book.match_cmd[bc_max_match_len]]
+}
+
+/// Returns the price of the commands for `run` literals and then a match of `len` of kind `kind`, without the offset and the literal bytes, or `bc_cost_inf` when no commands write it.
+fn bc_token_price(pt: *BcPrices, book: *BcBook, kind: i64, len: i64, run: i64) -> i64 {
+    let cls = bc_class_of(kind)
+    if len <= bc_len_tab && run <= bc_run_tab {
+        return pt.carry_price[(cls * bc_lens + len) * bc_runs + run]
+    }
+    let len_t = math.min(len, bc_len_tab)
+    let run_t = math.min(run, bc_run_tab)
+    let at = (cls * bc_lens + len_t) * bc_runs + run_t
+    if pt.carry_price[at] >= bc_cost_inf {
+        return bc_cost_inf
+    }
+    let c = pt.carry_cmd[at]
+    pt.cmd[c] + bc_lit_cmds_price(pt, book, run - book.lit[c]) + bc_match_cmds_price(pt, book, len - book.len[c])
+}
+
+/// Returns `run_extra` for any run `r`.
+fn bc_run_extra_price(pt: *BcPrices, book: *BcBook, r: i64) -> i64 {
+    if r <= bc_run_tab {
+        return pt.run_extra[r]
+    }
+    let q = (r - (bc_max_lit + 1)) / bc_max_lit
+    pt.run_extra[r - bc_max_lit * q] + q * pt.cmd[book.lit_cmd[bc_max_lit]]
+}
+
+/// Returns the price of the new distance `dis` of kind `kind`: its offset bytes, its flags and its decode time charges.
+fn bc_offset_price(pt: *BcPrices, kind: i64, dis: i64) -> i64 {
+    let off = dis - entropy_min_dis
+    let time = pt.merge + if dis > bc_far_dis { pt.far } else { 0 }
+    if kind == bc_tk_mo1 {
+        return pt.o1[off] + pt.f1[0] + time
+    }
+    if kind == bc_tk_mo2 {
+        return pt.o2[off & 255] + pt.o2[256 + (off >> 8)] + pt.f1[1] + pt.f2[0] + time
+    }
+    pt.o3[off & 255] + pt.o3[256 + ((off >> 8) & 255)] + pt.o3[512 + (off >> 16)] + pt.f1[1] + pt.f2[1] + time
+}
+
+fn bc_time_price(cycles: f64) -> i64 {
+    i64(cycles * (f64(bc_lambda) * 8.0 / 1000.0 * f64(bc_unit)) + 0.5)
+}
+
+/// Returns the prices of the first block, which has no previous block to learn from.
+fn bc_first_prices(book: *BcBook) -> *BcPrices {
+    let pt = bc_prices()
+    for c in 0..256 {
+        let lit = book.lit[c]
+        let len = book.len[c]
+        let bits = (if book.cls[c] == 0 { 3.5 } else { 4.5 }) + (if lit != 0 { 1.5 + 1.2 * log2(f64(lit)) } else { 0.3 }) + (if len != 0 { 0.8 + 1.3 * log2(f64(len)) } else { 0.0 })
+        let capped = if 13.0 < bits { 13.0 } else { bits }
+        pt.cmd[c] = i64(capped * f64(bc_unit)) + bc_time_price(bc_cyc_cmd + bc_cyc_first)
+    }
+    for a in 0..256 {
+        pt.lit[a] = 8 * bc_unit
+        pt.o1[a] = 8 * bc_unit
+    }
+    for a in 0..512 {
+        pt.o2[a] = 8 * bc_unit
+    }
+    for a in 0..768 {
+        pt.o3[a] = 8 * bc_unit
+    }
+    pt.f1[0] = bc_unit
+    pt.f1[1] = bc_unit
+    pt.f2[0] = bc_unit
+    pt.f2[1] = bc_unit
+    pt.sub = false
+    pt.merge = bc_time_price(bc_cyc_merge)
+    pt.far = bc_time_price(bc_cyc_far)
+    for kind in 0..bc_tk_cnt {
+        for len in 0..bc_lens {
+            pt.token_cnt[kind * bc_lens + len] = if len >= 3 && len <= 12 { 1 } else { 0 }
+        }
+    }
+    bc_build_splits(pt, book)
+    bc_build_run_extra(pt)
+    pt
+}
+
+fn bc_stream(cap: i64) -> *BcStream {
+    new(BcStream { v: __make(cap), n: 0 })
+}
+
+fn bc_put(b: *BcStream, x: u8) {
+    b.v[b.n] = x
+    b.n += 1
+}
+
+fn bc_streams(cap: i64) -> *BcStreams {
+    var s: *BcStream[] = []
+    for id in 0..bc_c_cnt {
+        s.push(bc_stream(if id == bc_c_f1 || id == bc_c_f2 { cap / 8 + 64 } else { cap + 64 }))
+    }
+    var code: *BcCode[] = []
+    for _ in 0..bc_c_cnt {
+        code.push(new(BcCode { hist: __make(256), lens: __make(256), n: 0, huffman: false, size: 0, cost: 0.0 }))
+    }
+    new(BcStreams { s, f1: bc_stream(cap + 64), f2: bc_stream(cap + 64), token_cnt: __make(bc_tk_cnt * bc_lens), code, sub: false })
+}
+
+fn bc_clear(st: *BcStreams) {
+    for b in st.s {
+        b.n = 0
+    }
+    st.f1.n = 0
+    st.f2.n = 0
+    for k in 0..st.token_cnt.len {
+        st.token_cnt[k] = 0
+    }
+}
+
+/// Returns a coder for blocks of at most `cap` bytes.
+fn bc_coder(cap: i64) -> *BcCoder {
+    let book = bc_book()
+    new(BcCoder {
+        book
+        prices: bc_prices()
+        have_prices: false
+        t_lits: []
+        t_len: []
+        t_dist: []
+        t_kind: []
+        cur: bc_streams(cap)
+        prev: bc_streams(cap)
+        rep_dis: entropy_min_dis
+    })
+}
+
+/// Drops the LZ instructions of the previous block.
+fn bc_clear_tokens(c: *BcCoder) {
+    c.t_lits.truncate(0)
+    c.t_len.truncate(0)
+    c.t_dist.truncate(0)
+    c.t_kind.truncate(0)
+}
+
+/// Appends the LZ instruction of `lits` literals and then a match of `len` at `dist` of kind `kind`.
+fn bc_token(c: *BcCoder, lits: i64, len: i64, dist: i64, kind: i64) {
+    c.t_lits.push(lits)
+    c.t_len.push(len)
+    c.t_dist.push(dist)
+    c.t_kind.push(kind)
+}
+
+/// Sets the prices for the first block.
+fn bc_prior_prices(c: *BcCoder) {
+    c.prices = bc_first_prices(c.book)
+}
+
+fn bc_byte_prices(code: *BcCode, out: i64[], at: i64) {
+    for a in 0..256 {
+        if !code.huffman {
+            out[at + a] = 8 * bc_unit
+        } else {
+            let bits = if code.lens[a] != 0 { f64(code.lens[a]) } else { bc_unseen_bits }
+            out[at + a] = i64(bits * f64(bc_unit)) + bc_time_price(bc_cyc_huf)
+        }
+    }
+}
+
+fn bc_flag_prices(code: *BcCode, flag_cnt: i64, out: i64[]) {
+    var bits = 1.0
+    if code.huffman && flag_cnt != 0 {
+        let x = 8.0 * f64(code.size) / f64(flag_cnt)
+        bits = if x < 1.0 { x } else { 1.0 }
+    }
+    out[0] = i64(bits * f64(bc_unit))
+    out[1] = out[0]
+}
+
+/// Sets the prices from the streams `p` of the previous block.
+fn bc_prices_from(c: *BcCoder, p: *BcStreams) {
+    let book = c.book
+    let pt = c.prices
+    let cc = p.code[bc_c_cmd]
+    let class_cnt: f64[] = __make(2)
+    let lit_cnt: f64[] = __make(512)
+    let len_cnt: f64[] = __make(512)
+    var total = 0.0
+    for k in 0..256 {
+        let cls = book.cls[k]
+        let h = f64(cc.hist[k])
+        class_cnt[cls] += h
+        lit_cnt[cls * 256 + book.lit[k]] += h
+        len_cnt[cls * 256 + book.len[k]] += h
+        total += h
+    }
+    for k in 0..256 {
+        var bits = f64(cc.lens[k])
+        if cc.lens[k] == 0 {
+            let cls = book.cls[k]
+            let x = log2((total + 1.0) / (class_cnt[cls] + 0.5)) + log2((class_cnt[cls] + 1.0) / (lit_cnt[cls * 256 + book.lit[k]] + 0.5)) + log2((class_cnt[cls] + 1.0) / (len_cnt[cls * 256 + book.len[k]] + 0.5)) + 1.0
+            bits = if x < 2.0 { 2.0 } else if bc_unseen_bits < x { bc_unseen_bits } else { x }
+        }
+        pt.cmd[k] = i64(bits * f64(bc_unit)) + bc_time_price(bc_cyc_cmd + bc_cyc_huf)
+    }
+    pt.sub = p.sub
+    bc_byte_prices(p.code[if p.sub { bc_c_lit_sub } else { bc_c_lit }], pt.lit, 0)
+    bc_byte_prices(p.code[bc_c_o1], pt.o1, 0)
+    bc_byte_prices(p.code[bc_c_o2l], pt.o2, 0)
+    bc_byte_prices(p.code[bc_c_o2h], pt.o2, 256)
+    bc_byte_prices(p.code[bc_c_o3l], pt.o3, 0)
+    bc_byte_prices(p.code[bc_c_o3m], pt.o3, 256)
+    bc_byte_prices(p.code[bc_c_o3h], pt.o3, 512)
+    bc_flag_prices(p.code[bc_c_f1], p.f1.n, pt.f1)
+    bc_flag_prices(p.code[bc_c_f2], p.f2.n, pt.f2)
+    for k in 0..pt.token_cnt.len {
+        pt.token_cnt[k] = p.token_cnt[k]
+    }
+    bc_build_splits(pt, book)
+    bc_build_run_extra(pt)
+}
+
+fn bc_put_lit_cmds(c: *BcCoder, st: *BcStreams, count: i64) {
+    let cmd = st.s[bc_c_cmd]
+    var run = count
+    for run > bc_run_tab {
+        bc_put(cmd, u8(c.book.lit_cmd[bc_max_lit]))
+        run -= bc_max_lit
+    }
+    for run != 0 {
+        let j = c.prices.lit_first[run]
+        bc_put(cmd, u8(c.book.lit_cmd[j]))
+        run -= j
+    }
+}
+
+fn bc_put_match_cmds(c: *BcCoder, st: *BcStreams, count: i64) {
+    let cmd = st.s[bc_c_cmd]
+    var rest = count
+    for rest > bc_len_tab {
+        bc_put(cmd, u8(c.book.match_cmd[bc_max_match_len]))
+        rest -= bc_max_match_len
+    }
+    for rest != 0 {
+        let j = c.prices.match_first[rest]
+        bc_put(cmd, u8(c.book.match_cmd[j]))
+        rest -= j
+    }
+}
+
+/// Turns the LZ instructions into the streams of `c.cur` for the block that starts at `src[start]`, and returns the repeat distance after them, given `rep` at the block's start.
+fn bc_emit(c: *BcCoder, src: u8[], start: i64, rep: i64) -> i64 {
+    let st = c.cur
+    bc_clear(st)
+    let book = c.book
+    let pt = c.prices
+    let lit0 = st.s[bc_c_lit]
+    let lit1 = st.s[bc_c_lit_sub]
+    var rep_dis = rep
+    var v = start
+    for k in 0..c.t_lits.len {
+        let lits = c.t_lits[k]
+        let len = c.t_len[k]
+        for x in v..v + lits {
+            bc_put(lit0, src[x])
+            bc_put(lit1, src[x] - src[x - rep_dis])
+        }
+        v += lits
+        if len == 0 {
+            bc_put_lit_cmds(c, st, lits)
+            break
+        }
+        let kind = c.t_kind[k]
+        let len_t = math.min(len, bc_len_tab)
+        let run_t = math.min(lits, bc_run_tab)
+        let cm = pt.carry_cmd[(bc_class_of(kind) * bc_lens + len_t) * bc_runs + run_t]
+        bc_put_lit_cmds(c, st, lits - book.lit[cm])
+        bc_put(st.s[bc_c_cmd], u8(cm))
+        let dis = c.t_dist[k]
+        let off = dis - entropy_min_dis
+        if kind == bc_tk_mo1 {
+            bc_put(st.s[bc_c_o1], u8(off))
+            bc_put(st.f1, 0)
+        } else if kind == bc_tk_mo2 {
+            bc_put(st.s[bc_c_o2l], u8(off))
+            bc_put(st.s[bc_c_o2h], u8(off >> 8))
+            bc_put(st.f1, 1)
+            bc_put(st.f2, 0)
+        } else if kind == bc_tk_mo3 {
+            bc_put(st.s[bc_c_o3l], u8(off))
+            bc_put(st.s[bc_c_o3m], u8(off >> 8))
+            bc_put(st.s[bc_c_o3h], u8(off >> 16))
+            bc_put(st.f1, 1)
+            bc_put(st.f2, 1)
+        }
+        bc_put_match_cmds(c, st, len - book.len[cm])
+        if kind != bc_tk_rep {
+            rep_dis = dis
+        }
+        st.token_cnt[kind * bc_lens + len_t] += 1
+        v += len
+    }
+    rep_dis
+}
+
+fn bc_pack_flags(flags: *BcStream, out: *BcStream) {
+    out.n = (flags.n + 7) / 8
+    for k in 0..out.n {
+        out.v[k] = 0
+    }
+    for i in 0..flags.n {
+        out.v[i >> 3] |= flags.v[i] << u8(i & 7)
+    }
+}
+
+/// Fills the histogram and Huffman code of each stream of `c.cur`, and decides how the block writes each one and whether its literals are SUB coded.
+fn bc_analyse(c: *BcCoder) {
+    let st = c.cur
+    bc_pack_flags(st.f1, st.s[bc_c_f1])
+    bc_pack_flags(st.f2, st.s[bc_c_f2])
+    for id in 0..bc_c_cnt {
+        let b = st.s[id]
+        let code = st.code[id]
+        for a in 0..256 {
+            code.hist[a] = 0
+        }
+        for i in 0..b.n {
+            code.hist[b.v[i]] += 1
+        }
+        let _ = huff_code_lengths(code.hist, code.lens)
+        code.n = b.n
+        code.huffman = false
+        code.size = b.n
+        code.cost = f64(b.n)
+        let coded = huff_coded_size(b.v, b.n, code.lens)
+        let coded_cost = f64(coded) + f64(bc_lambda) * (bc_cyc_huf * f64(b.n) + bc_huf_setup) / 1000.0
+        if coded_cost < code.cost {
+            code.huffman = true
+            code.size = coded
+            code.cost = coded_cost
+        }
+    }
+    st.sub = st.code[bc_c_lit_sub].cost < st.code[bc_c_lit].cost
+}
+
+fn bc_stream_ids(st: *BcStreams) -> i64[] {
+    [bc_c_cmd, if st.sub { bc_c_lit_sub } else { bc_c_lit }, bc_c_o1, bc_c_o2l, bc_c_o2h, bc_c_o3l, bc_c_o3m, bc_c_o3h, bc_c_f1, bc_c_f2]
+}
+
+/// Returns the size of the coded block that `bc_write_block` writes for the analysed streams `st`.
+fn bc_block_size(st: *BcStreams) -> i64 {
+    var size = entropy_block_header_size
+    for id in bc_stream_ids(st) {
+        let code = st.code[id]
+        size += code.size
+        if code.huffman {
+            size += 3
+        }
+    }
+    size
+}
+
+/// Writes the analysed streams `st` as one coded block at `out[at..]` and returns the block's end.
+fn bc_write_block(st: *BcStreams, out: u8[], at: i64) -> i64 {
+    let ids = bc_stream_ids(st)
+    var coded = 0
+    for s in 0..entropy_streams {
+        if st.code[ids[s]].huffman {
+            coded |= 1 << s
+        }
+    }
+    out[at] = u8(if st.sub { entropy_mode_sub } else { 0 })
+    io.set_le24(out, at + 1, st.s[bc_c_cmd].n)
+    io.set_le24(out, at + 4, st.s[bc_c_lit].n)
+    io.set_le24(out, at + 7, st.s[bc_c_o1].n)
+    io.set_le24(out, at + 10, st.s[bc_c_o2l].n)
+    io.set_le24(out, at + 13, st.s[bc_c_o3l].n)
+    io.set_le16(out, at + 16, coded)
+    var p = at + entropy_block_header_size
+    for id in ids {
+        if st.code[id].huffman {
+            io.set_le24(out, p, st.code[id].size)
+            p += 3
+        }
+    }
+    for id in ids {
+        let b = st.s[id]
+        let code = st.code[id]
+        if code.huffman {
+            p += huff_write_table(out, p, code.lens)
+            p += huff_write_streams(out, p, b.v, b.n, code.lens)
+        } else {
+            let _ = io.copy(out[p..p + b.n], b.v[..b.n])
+            p += b.n
+        }
+    }
+    p
+}
+
+/// Codes the block `src[start..start + len]` from the LZ instructions at `out[at..]`, as a stored block when coding saves too little, and returns the block's end.
+fn bc_finish(c: *BcCoder, src: u8[], start: i64, len: i64, out: u8[], at: i64) -> i64 {
+    let end_rep = bc_emit(c, src, start, c.rep_dis)
+    bc_analyse(c)
+    let st = c.cur
+    let size = bc_block_size(st)
+    c.cur = c.prev
+    c.prev = st
+    c.have_prices = true
+    if size >= len + 1 || f64(len) + 1.0 - f64(size) < bc_store_gain * f64(len) {
+        out[at] = u8(entropy_mode_stored)
+        let _ = io.copy(out[at + 1..at + 1 + len], src[start..start + len])
+        return at + 1 + len
+    }
+    let end = bc_write_block(st, out, at)
+    c.rep_dis = end_rep
+    end
+}
+
+/// Returns the largest block of the entropy stream of `n` bytes.
+fn bc_cap(n: i64) -> i64 {
+    math.min(entropy_block_size, n - entropy_suffix_size - entropy_prefix_size)
+}
+
+/// Returns the entropy stream of `src`, longer than `entropy_small_lim`, whose blocks `block` writes: it codes `src[bs..be]` at `out[at..]` and returns the block's end.
+fn bc_encode(src: u8[], block: fn(i64, i64, u8[], i64) -> i64) -> u8[] {
+    let n = src.len
+    let out = io.buffer(header_size + 1 + n + n / entropy_block_size)
+    write_header(out, n, format_entropy)
+    let body_end = n - entropy_suffix_size
+    var at = header_size
+    var bs = entropy_prefix_size
+    for bs < body_end {
+        let be = math.min((bs / entropy_block_size + 1) * entropy_block_size, body_end)
+        at = block(bs, be, out, at)
+        bs = be
+    }
+    let _ = io.copy(out[at..at + entropy_prefix_size], src[..entropy_prefix_size])
+    let end = at + entropy_raw_size
+    let _ = io.copy(out[at + entropy_prefix_size..end], src[body_end..])
+    out[..end]
+}

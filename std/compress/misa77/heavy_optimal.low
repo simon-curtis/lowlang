@@ -1,0 +1,551 @@
+import std/io
+
+const hopt_block_size = 1 << 18
+const hopt_far_window = 1 << 20
+const hopt_segment_size = 1 << 20
+const hopt_unit = 256
+const hopt_token_cost = hopt_unit + 1
+const hopt_near_dis = 64
+const hopt_near_cost = 2 * hopt_unit
+const hopt_cost_inf = 0x7FFFFFFF
+const hopt_carry_max = 1 << 16
+const hopt_reuse_min = 1024
+const hopt_windows = 3
+const hopt_short_len = 32
+const hopt_max_lit = 16
+const hopt_lit_slots = hopt_max_lit + 1
+const hopt_len_slots = hopt_short_len + 1
+const hopt_s_lim = 1 << 18
+
+/// A codebook rearranged for the parse: the L codes by literal count, the short R codes per literal count by length, the long R codes by length, and per new-distance window (F, N, S) the lengths with codes and, per length, the literal counts that have one.
+struct HoptBook {
+    l_lit: i64[]
+    l_code: i64[]
+    r_cnt: i64[]
+    r_len: i64[]
+    r_code: i64[]
+    r_lits: u64
+    has_r: bool
+    big_len: i64[]
+    big_code: i64[]
+    m_cnt: i64[]
+    m_len: i64[]
+    lits: u32[]
+    code: u8[]
+    has_window: bool[]
+    shifted: u32[]
+    shifted0: u32[]
+    r_shifted: u64[]
+    history: i64
+    full_lit: i64[]
+    full_len: i64[]
+    obs: i64[]
+}
+
+/// One distance class of the match finder: the live suffixes of its window, the match carried to the next position, and the longest match found at each block position.
+struct HoptWindow {
+    reach: i64
+    live: *SaisLive
+    carry: i64
+    carry_dis: i64
+    len: u8[]
+    dis: u32[]
+}
+
+/// The shortest-path state of one block: the cheapest cost of each position, the token that reaches it, and the repeat distance after it.
+struct HoptParse {
+    cost: i64[]
+    from: i64[]
+    code: u8[]
+    dis: i64[]
+    rep_at: i64[]
+}
+
+/// The last repeat length measured, so the next position at the same distance starts from it.
+struct HoptMemo {
+    p: i64
+    dis: i64
+    len: i64
+    cap: i64
+}
+
+fn hopt_window_kind(w: i64) -> u8 {
+    match w {
+        0 => 'F'
+        1 => 'N'
+        _ => 'S'
+    }
+}
+
+fn hopt_window_of(kind: u8) -> i64 {
+    match kind {
+        'F' => 0
+        'N' => 1
+        _ => 2
+    }
+}
+
+fn hopt_window_reach(w: i64) -> i64 {
+    match w {
+        0 => hopt_far_window
+        1 => heavy_min_dis + (1 << 16) - 1
+        _ => heavy_min_dis + (1 << 8) - 1
+    }
+}
+
+fn hopt_insert(mut vals: i64[], mut codes: i64[], v: i64, c: i64) {
+    vals.push(v)
+    codes.push(c)
+    var j = vals.len - 1
+    for j > 0 && vals[j - 1] > v {
+        vals[j] = vals[j - 1]
+        codes[j] = codes[j - 1]
+        j -= 1
+    }
+    vals[j] = v
+    codes[j] = c
+}
+
+fn hopt_book(cb: Codebook) -> *HoptBook {
+    let b = new(HoptBook {
+        l_lit: []
+        l_code: []
+        r_cnt: __make(hopt_lit_slots)
+        r_len: __make(hopt_lit_slots * hopt_short_len)
+        r_code: __make(hopt_lit_slots * hopt_short_len)
+        r_lits: 0
+        has_r: false
+        big_len: []
+        big_code: []
+        m_cnt: __make(hopt_windows)
+        m_len: __make(hopt_windows * hopt_short_len)
+        lits: __make(hopt_windows * (hopt_short_len + 2))
+        code: __make(hopt_windows * hopt_lit_slots * hopt_len_slots)
+        has_window: __make(hopt_windows)
+        shifted: __make(hopt_windows * hopt_len_slots)
+        shifted0: __make(hopt_windows * hopt_len_slots)
+        r_shifted: __make(hopt_lit_slots)
+        history: 0
+        full_lit: __make(256)
+        full_len: __make(256)
+        obs: __make(256)
+    })
+    var l_lit: i64[] = []
+    var l_code: i64[] = []
+    var big_len: i64[] = []
+    var big_code: i64[] = []
+    for c in 0..256 {
+        let kind = cb.kinds[c]
+        let lit = i64(cb.lits[c])
+        let len = i64(cb.lens[c])
+        b.full_lit[c] = lit
+        b.full_len[c] = len
+        b.obs[c] = offset_bytes(kind)
+        if kind == 'L' {
+            hopt_insert(mut l_lit, mut l_code, lit, c)
+        } else if kind == 'R' && len > hopt_short_len {
+            hopt_insert(mut big_len, mut big_code, len, c)
+        } else if kind == 'R' {
+            var j = b.r_cnt[lit]
+            b.r_cnt[lit] += 1
+            let row = lit * hopt_short_len
+            for j > 0 && b.r_len[row + j - 1] > len {
+                b.r_len[row + j] = b.r_len[row + j - 1]
+                b.r_code[row + j] = b.r_code[row + j - 1]
+                j -= 1
+            }
+            b.r_len[row + j] = len
+            b.r_code[row + j] = c
+            b.r_lits |= u64(1) << u64(lit)
+            b.has_r = true
+        } else {
+            let w = hopt_window_of(kind)
+            b.code[(w * hopt_lit_slots + lit) * hopt_len_slots + len] = u8(c)
+            b.lits[w * (hopt_short_len + 2) + len] |= u32(1) << u32(lit)
+        }
+    }
+    b.l_lit = l_lit
+    b.l_code = l_code
+    b.big_len = big_len
+    b.big_code = big_code
+    for w in 0..hopt_windows {
+        let row = w * (hopt_short_len + 2)
+        for len in 1..hopt_short_len + 1 {
+            if b.lits[row + len] != 0 {
+                b.m_len[w * hopt_short_len + b.m_cnt[w]] = len
+                b.m_cnt[w] += 1
+                b.shifted[w * hopt_len_slots + len] = (b.lits[row + len + 1] << 1) & b.lits[row + len]
+                b.shifted0[w * hopt_len_slots + len] = b.lits[row + len + 1] & b.lits[row + len] & 1
+            }
+        }
+        b.has_window[w] = b.m_cnt[w] > 0
+        if b.has_window[w] && hopt_window_reach(w) > b.history {
+            b.history = hopt_window_reach(w)
+        }
+    }
+    for l in 1..hopt_lit_slots {
+        for j in 0..b.r_cnt[l] {
+            for i in 0..b.r_cnt[l - 1] {
+                if b.r_len[(l - 1) * hopt_short_len + i] == b.r_len[l * hopt_short_len + j] + 1 {
+                    b.r_shifted[l] |= u64(1) << u64(b.r_len[l * hopt_short_len + j])
+                }
+            }
+        }
+    }
+    b
+}
+
+fn hopt_lcp(src: u8[], a: i64, b: i64, max: i64) -> i64 {
+    var i = 0
+    for i < max && src[a + i] == src[b + i] {
+        i += 1
+    }
+    i
+}
+
+fn hopt_relax(ps: *HoptParse, x: i64, c: i64, from: i64, code: i64, dis: i64) {
+    if c <= ps.cost[x] {
+        ps.cost[x] = c
+        ps.from[x] = from
+        ps.code[x] = u8(code)
+        ps.dis[x] = dis
+    }
+}
+
+fn hopt_rep_len(src: u8[], memo: *HoptMemo, p: i64, d: i64, cap: i64) -> i64 {
+    var known = 0
+    if memo.p + 1 == p && memo.dis == d && memo.len > 0 {
+        known = if memo.len - 1 < cap { memo.len - 1 } else { cap }
+    }
+    var len = known
+    if known == 0 || memo.len >= memo.cap {
+        len += hopt_lcp(src, p + known, p + known - d, cap - known)
+    }
+    memo.p = p
+    memo.dis = d
+    memo.len = len
+    memo.cap = cap
+    len
+}
+
+/// Compresses `src` in the heavy format with a shortest-path parse of each 256 KiB block over all the codebook's tokens, finding matches through a suffix array of 1 MiB segments and their window (level 6).
+fn heavy_optimal(src: u8[]) -> u8[] {
+    let n = src.len
+    let flags = if n <= hopt_s_lim { heavy_flags_s } else { heavy_flags_a }
+    if n <= heavy_small_lim {
+        return stored_stream(src, flags)
+    }
+    let book = hopt_book(heavy_codebook(flags))
+    let out = io.buffer(n + header_size + heavy_block_header_size * (n / (1 << 16) + 1))
+    write_header(out, n, flags)
+    var at = header_size
+    let match_end_limit = n - heavy_literal_suffix
+    var wins: *HoptWindow[] = []
+    for w in 0..hopt_windows {
+        wins.push(new(HoptWindow { reach: hopt_window_reach(w), live: sais_live([], 0, -1), carry: 0, carry_dis: 0, len: [], dis: [] }))
+    }
+    let qs: i64[] = __make(2 * hopt_windows)
+    let poss: i64[] = __make(2 * hopt_windows)
+    let lens: i64[] = __make(2 * hopt_windows)
+    let search: bool[] = __make(hopt_windows)
+    let pre: i64[] = __make(hopt_lit_slots)
+    let pre_lit: i64[] = __make(hopt_lit_slots)
+    let memo = new(HoptMemo { p: -2, dis: 0, len: 0, cap: 0 })
+    var rep = 0
+    var ss = 0
+    for ss < n {
+        let se = if ss + hopt_segment_size < n { ss + hopt_segment_size } else { n }
+        let seg0 = if ss > book.history { ss - book.history } else { 0 }
+        let arrays = sais_build(src[seg0..se])
+        let sa = arrays.sa
+        let rank = arrays.rank
+        for k in 0..hopt_windows {
+            if book.has_window[k] {
+                let w = wins[k]
+                w.live = sais_live(sa, ss - w.reach - seg0, ss - heavy_min_dis - seg0)
+                w.carry = 0
+            }
+        }
+        var bs = ss
+        for bs < se {
+            let be = if bs + hopt_block_size < se { bs + hopt_block_size } else { se }
+            let blen = be - bs
+            let hard = if be < match_end_limit { be } else { match_end_limit }
+            let lim = if hard > bs { hard - bs } else { 0 }
+            for w in wins {
+                w.len = __make(blen)
+                w.dis = __make(blen)
+            }
+            for p in bs..be {
+                if p > ss {
+                    for k in 0..hopt_windows {
+                        if book.has_window[k] {
+                            let w = wins[k]
+                            if p >= seg0 + heavy_min_dis {
+                                sais_live_set(w.live, i64(rank[p - heavy_min_dis - seg0]))
+                            }
+                            if p >= seg0 + w.reach + 1 {
+                                sais_live_clear(w.live, i64(rank[p - w.reach - 1 - seg0]))
+                            }
+                        }
+                    }
+                }
+                if p >= hard {
+                    continue
+                }
+                let limit = if hard - p < hopt_short_len { hard - p } else { hopt_short_len }
+                let r = i64(rank[p - seg0])
+                for k in 0..hopt_windows {
+                    search[k] = book.has_window[k] && wins[k].carry < hopt_reuse_min
+                    qs[2 * k] = if search[k] { sais_live_prev(wins[k].live, r) } else { -1 }
+                    qs[2 * k + 1] = if search[k] { sais_live_next(wins[k].live, r) } else { -1 }
+                }
+                for j in 0..2 * hopt_windows {
+                    poss[j] = if qs[j] >= 0 { seg0 + i64(sa[qs[j]]) } else { 0 }
+                }
+                let cap = if match_end_limit - p < hopt_carry_max { match_end_limit - p } else { hopt_carry_max }
+                for j in 0..2 * hopt_windows {
+                    var t = 0
+                    for t < j && poss[t] != poss[j] {
+                        t += 1
+                    }
+                    if qs[j] < 0 {
+                        lens[j] = 0
+                    } else if t < j {
+                        lens[j] = lens[t]
+                    } else {
+                        lens[j] = hopt_lcp(src, p, poss[j], cap)
+                    }
+                }
+                let i = p - bs
+                for k in 0..hopt_windows {
+                    let w = wins[k]
+                    if search[k] {
+                        w.carry = 0
+                        w.carry_dis = 0
+                        for j in 2 * k..2 * k + 2 {
+                            let d = (p - poss[j]) & 0xFFFFFFFF
+                            if lens[j] > w.carry || (lens[j] == w.carry && lens[j] > 0 && d < w.carry_dis) {
+                                w.carry = lens[j]
+                                w.carry_dis = d
+                            }
+                        }
+                    }
+                    if w.carry >= 2 {
+                        w.len[i] = u8(if w.carry < limit { w.carry } else { limit })
+                        w.dis[i] = u32(w.carry_dis)
+                    }
+                    if w.carry > 0 {
+                        w.carry -= 1
+                    }
+                }
+            }
+            let ps = new(HoptParse { cost: __make(lim + 1), from: __make(lim + 1), code: __make(lim + 1), dis: __make(lim + 1), rep_at: __make(lim + 1) })
+            for x in 0..lim + 1 {
+                ps.cost[x] = hopt_cost_inf
+            }
+            ps.cost[0] = 0
+            memo.p = -2
+            for p in 0..lim {
+                hopt_visit(ps, book, wins, src, memo, pre, pre_lit, bs, p, lim, rep)
+            }
+            var commit = 0
+            var best_total = 1 << 62
+            for x in 0..lim + 1 {
+                if ps.cost[x] < hopt_cost_inf && ps.cost[x] + (blen - x) * hopt_unit < best_total {
+                    best_total = ps.cost[x] + (blen - x) * hopt_unit
+                    commit = x
+                }
+            }
+            var codes: i64[] = []
+            var dists: i64[] = []
+            var off_cnt = 0
+            var x = commit
+            for x > 0 {
+                codes.push(i64(ps.code[x]))
+                dists.push(ps.dis[x])
+                off_cnt += book.obs[ps.code[x]]
+                x = ps.from[x]
+            }
+            var tok_cnt = codes.len
+            var lit_cnt = blen
+            for c in codes {
+                lit_cnt -= book.full_len[c]
+            }
+            if tok_cnt + off_cnt + lit_cnt > blen {
+                codes = []
+                dists = []
+                tok_cnt = 0
+                off_cnt = 0
+                lit_cnt = blen
+            }
+            io.set_le24(out, at, tok_cnt)
+            io.set_le24(out, at + 3, off_cnt)
+            io.set_le24(out, at + 6, lit_cnt)
+            var cp = at + heavy_block_header_size
+            var op = cp + tok_cnt
+            var lp = op + off_cnt
+            at = lp + lit_cnt
+            var pos = bs
+            var k = codes.len
+            for k > 0 {
+                k -= 1
+                let c = codes[k]
+                let lit = book.full_lit[c]
+                let ob = book.obs[c]
+                out[cp] = u8(c)
+                cp += 1
+                let _ = io.copy(out[lp..lp + lit], src[pos..pos + lit])
+                lp += lit
+                if ob > 0 {
+                    let v = dists[k] - heavy_min_dis
+                    for b in 0..ob {
+                        out[op + b] = u8(v >> (8 * b))
+                    }
+                    op += ob
+                    rep = dists[k]
+                }
+                pos += lit + book.full_len[c]
+            }
+            let _ = io.copy(out[lp..lp + be - pos], src[pos..be])
+            bs += hopt_block_size
+        }
+        ss += hopt_segment_size
+    }
+    out[..at]
+}
+
+/// Relaxes every token that the parse can take from block position `p`: the new-distance tokens whose match starts at `p`, then the literal runs and repeats that start there.
+fn hopt_visit(ps: *HoptParse, book: *HoptBook, wins: *HoptWindow[], src: u8[], memo: *HoptMemo, pre: i64[], pre_lit: i64[], bs: i64, p: i64, lim: i64, rep: i64) {
+    let room = lim - p
+    let cost = ps.cost
+    let cp = cost[p]
+    var r = rep
+    if p > 0 {
+        r = if ps.dis[p] != 0 { ps.dis[p] } else { ps.rep_at[ps.from[p]] }
+    }
+    ps.rep_at[p] = r
+    var gathered = false
+    var w = hopt_windows
+    for w > 0 {
+        w -= 1
+        if !book.has_window[w] {
+            continue
+        }
+        let win = wins[w]
+        let wl = i64(win.len[p])
+        let ml = if wl < room { wl } else { room }
+        if ml < book.m_len[w * hopt_short_len] {
+            continue
+        }
+        if !gathered {
+            for l in 0..hopt_lit_slots {
+                let c = if l <= p { cost[p - l] + l * hopt_unit } else { hopt_cost_inf }
+                if l == 0 || c < pre[l - 1] {
+                    pre[l] = c
+                    pre_lit[l] = l
+                } else {
+                    pre[l] = pre[l - 1]
+                    pre_lit[l] = pre_lit[l - 1]
+                }
+            }
+            gathered = true
+        }
+        let d = i64(win.dis[p])
+        var same: u32 = 0
+        for v in w + 1..hopt_windows {
+            if book.has_window[v] && i64(wins[v].dis[p]) == d && wins[v].len[p] == win.len[p] {
+                same |= u32(1) << u32(v)
+            }
+        }
+        let extra = hopt_unit + hopt_token_cost + offset_bytes(hopt_window_kind(w)) * hopt_unit + (if d < hopt_near_dis { hopt_near_cost } else { 0 })
+        var prev_len = 0
+        if p > 0 && i64(win.dis[p - 1]) == d {
+            let pl = i64(win.len[p - 1])
+            prev_len = if pl < room + 1 { pl } else { room + 1 }
+        }
+        let prev_cheaper = p > 0 && cost[p - 1] <= cp
+        var j = 0
+        for j < book.m_cnt[w] && book.m_len[w * hopt_short_len + j] <= ml {
+            let len = book.m_len[w * hopt_short_len + j]
+            j += 1
+            var mask = book.lits[w * (hopt_short_len + 2) + len]
+            for v in w + 1..hopt_windows {
+                if (same >> u32(v)) & 1 != 0 {
+                    mask &= ~book.lits[v * (hopt_short_len + 2) + len]
+                }
+            }
+            if len + 1 <= prev_len {
+                mask &= ~(book.shifted[w * hopt_len_slots + len] | (if prev_cheaper { book.shifted0[w * hopt_len_slots + len] } else { 0 }))
+            }
+            if mask == 0 {
+                continue
+            }
+            let a = __ctz(u64(~mask))
+            var best = if a > 0 { pre[a - 1] } else { hopt_cost_inf }
+            var best_lit = if a > 0 { pre_lit[a - 1] } else { 0 }
+            var s = (mask >> u32(a)) << u32(a)
+            for s != 0 {
+                let l = __ctz(u64(s))
+                let c = if l <= p { cost[p - l] + l * hopt_unit } else { hopt_cost_inf }
+                if c < best {
+                    best = c
+                    best_lit = l
+                }
+                s &= s - 1
+            }
+            if best < hopt_cost_inf {
+                hopt_relax(ps, p + len, best + extra, p - best_lit, i64(book.code[(w * hopt_lit_slots + best_lit) * hopt_len_slots + len]), d)
+            }
+        }
+    }
+    let base = cp + hopt_unit + hopt_token_cost
+    var j = 0
+    for j < book.l_lit.len && book.l_lit[j] <= room {
+        hopt_relax(ps, p + book.l_lit[j], base + book.l_lit[j] * hopt_unit, p, book.l_code[j], 0)
+        j += 1
+    }
+    if r == 0 || !book.has_r {
+        return
+    }
+    let ap = bs + p
+    var miss: u64 = 0
+    for t in 0..48 {
+        if ap + t >= src.len || src[ap + t] != src[ap + t - r] {
+            miss |= u64(1) << u64(t)
+        }
+    }
+    let rep_base = base + (if r < hopt_near_dis { hopt_near_cost } else { 0 })
+    let room_lits = if room > hopt_max_lit { ~u64(0) } else { (u64(1) << u64(room)) - 1 }
+    var cand = ~miss & book.r_lits & room_lits
+    for cand != 0 {
+        let l = __ctz(cand)
+        cand &= cand - 1
+        let run = if miss >> u64(l) != 0 { __ctz(miss >> u64(l)) } else { 48 - l }
+        let ml = if run < room - l { run } else { room - l }
+        let c = rep_base + l * hopt_unit
+        var dom: u64 = 0
+        if l > 0 && (miss >> u64(l - 1)) & 1 == 0 {
+            dom = book.r_shifted[l]
+        }
+        let row = l * hopt_short_len
+        var k = 0
+        for k < book.r_cnt[l] && book.r_len[row + k] <= ml {
+            if (dom >> u64(book.r_len[row + k])) & 1 == 0 {
+                hopt_relax(ps, p + l + book.r_len[row + k], c, p, book.r_code[row + k], r)
+            }
+            k += 1
+        }
+    }
+    let bigs = book.big_len.len
+    if bigs > 0 && miss & ((u64(1) << 48) - 1) == 0 && room >= book.big_len[0] {
+        let top = book.big_len[bigs - 1]
+        let cap = if room < top { room } else { top }
+        let ml = hopt_rep_len(src, memo, ap, r, cap)
+        var k = 0
+        for k < bigs && book.big_len[k] <= ml {
+            hopt_relax(ps, p + book.big_len[k], rep_base, p, book.big_code[k], r)
+            k += 1
+        }
+    }
+}
