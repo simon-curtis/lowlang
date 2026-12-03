@@ -3514,6 +3514,7 @@ One sentence per module. Each name links to the module's page, which holds the r
 | `std/compress/brotli` | Brotli (RFC 7932). |
 | `std/compress/bzip2` | `compress(data, level)`, `decompress(data, limit)`, a streaming `decode` and an `Encoder`. |
 | `std/compress/snappy` | Raw blocks (`compress_block`, `decompress_block`, `decoded_length`) and the framing format with masked CRC-32C (`compress`, `decompress`, `decode`, `Encoder`). |
+| `std/compress/misa77` | misa77 0.9.0 streams, which decode fast and compress slowly: `compress(data, level)`, `decompress(data, limit)`, `decoded_length` and the `.misa77` file of the `misa` command (`compress_file`, `decompress_file`). |
 | `std/compress/codec` | The parts the compressors share. |
 | `std/hash` | One-shot and incremental forms of CRC-32, CRC-32C, Adler-32, CRC-64 and xxHash32/64. |
 | `std/bits` | Word operations (`popcount`, `trailing_zeros` on the processor bit scan, `leading_zeros`, `bit_length`, `select_in_word` and the 32 and 64-bit rotations `rotl32`, `rotr32`, `rotl64` and `rotr64`) and dense bitsets. |
@@ -8849,7 +8850,7 @@ A `Regex` carries an `Engine` of thread-start, step and skip functions with the 
 
 ### Compression
 
-`std/compress/codec` holds what the codecs share. Deflate, brotli, WebP lossless, zstd, LZ4, snappy, xz and bzip2 build on it where their formats agree.
+`std/compress/codec` holds what the codecs share. Deflate, brotli, WebP lossless, zstd, LZ4, snappy, xz, bzip2 and misa77 build on it where their formats agree.
 
 #### Shared codec pieces
 
@@ -8943,6 +8944,20 @@ Output collects in a ring buffer that starts at 64 KB and doubles up to the wind
 | From level 5 | They model literals in UTF-8 context mode with up to 3·level-11 clustered trees. |
 
 A block that would grow is stored. `flush` ends the meta-block and pads with an empty metadata block so everything sent decodes.
+
+#### misa77 codec
+
+`std/compress/misa77` reads and writes the stream format of misa77 0.9.0, under the MIT licence in `std/compress/misa77/LICENSE`. Levels 1 to 6 write the bytes the reference library writes for the same input. Levels 11 to 13 price with `log2`, so their bytes follow the reference's maths library. They match the reference on x86-64 glibc with fused multiply-add, whose `log2` is Arm's optimized-routines with the multiply-adds GCC fuses in it. `log2.low` repeats that build operation for operation and emulates each fused multiply-add by Boldo and Melquiond's method, so every target writes the same bytes. Its constants are under Arm's MIT licence in the same file.
+
+| Levels | Format | Encoder |
+| --- | --- | --- |
+| 1 to 5 | Light: byte-aligned tokens of up to 7 literals and a 4 to 32 byte match within 65,568 bytes, the literals in a second stream read from the end. | Hash tables of one slot per hash at 1 and 2, rows of 16 tagged slots at 3, rings of 20 positions per hash with lookahead at 4, and an optimal parse over a suffix array at 5. |
+| 6 | Heavy: blocks of one-byte commands from one of two 256-entry codebooks, with a repeat distance and offsets of one to three bytes. | An optimal parse over a suffix array. |
+| 11 to 13 | Entropy: 256 KiB blocks whose commands, literals, offset bytes and offset-size flags are ten streams, each raw or Huffman coded in 12 interleaved bit strings. A block may subtract the bytes at the repeat distance from its literals (SUB), delta-code 4 KiB cells by a stride (DELTA), or be stored. | Hash tables and a priced parse at 11 and 12, and a binary-tree match finder with a parse that keeps several arrivals per position at 13. |
+
+`compress` clamps the level to `1..13`, and the levels 7 to 10 that misa77 lacks act as 6. A stream starts with the decoded size in 56 bits and a flags byte that names the format.
+
+The decoder checks every bound before it writes. A stream that fails a check fails with `Malformed`. The output grows with the bytes decoded, up to the size in the header, so a short stream that claims a large size allocates little. The streams carry no checksum, so a light stream cut by a byte or two can still decode, to wrong bytes, as it does with the reference decoder.
 
 #### Bit sets
 
@@ -10230,7 +10245,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - instances of an edited generic function patched;
   - a kernel edit reloading the functions that launch it;
   - restarts on layout, signature and capture changes.
-- `compiler/stdfuzz` feeds mutated bytes to the parsers of the standard library through `std/fuzz`. It is built with `-c fuzz`. It has one target per parser: `json`, `yaml`, `toml`, `xml`, `msgpack`, `cbor`, `regex`, `url`, `http1`, `deflate`, `zstd`, `brotli`, `bzip2`, `lz4`, `snappy`, `xz`, `x509`, `x509_crl`, `x509_ocsp`, `x509_request`, `x509_key`, `der`, `protobuf`, `proto`, `qpack`, `huffman`, `sse`, `stun`, `sdp`, `mail`, `quic_frames`, `quic_header`, `quic_parameters`, `ssh_blob`, `ssh_certificate`, `ssh_line`, `ssh_known_hosts` and `ssh_authorized`. The `huffman`, `sse`, `quic_frames` and `quic_parameters` targets also panic when their output disagrees with itself: text that does not survive encoding and decoding, a stream that gives other events when fed in two pieces, and frames or parameters that do not parse after being written. Each target runs in a child process, so a panic ends the child and leaves its input in `running`. The parent keeps that input under `crashes/`, starts the next child and exits with status 1 when any target had a finding. A child that outlives its time by 30 seconds is killed and its input kept the same way. `-seeds` fails when a target rejects one of its own seeds. The `stdfuzz` workflow runs it each night.
+- `compiler/stdfuzz` feeds mutated bytes to the parsers of the standard library through `std/fuzz`. It is built with `-c fuzz`. It has one target per parser: `json`, `yaml`, `toml`, `xml`, `msgpack`, `cbor`, `regex`, `url`, `http1`, `deflate`, `zstd`, `brotli`, `bzip2`, `lz4`, `misa77`, `snappy`, `xz`, `x509`, `x509_crl`, `x509_ocsp`, `x509_request`, `x509_key`, `der`, `protobuf`, `proto`, `qpack`, `huffman`, `sse`, `stun`, `sdp`, `mail`, `quic_frames`, `quic_header`, `quic_parameters`, `ssh_blob`, `ssh_certificate`, `ssh_line`, `ssh_known_hosts` and `ssh_authorized`. The `huffman`, `sse`, `quic_frames` and `quic_parameters` targets also panic when their output disagrees with itself: text that does not survive encoding and decoding, a stream that gives other events when fed in two pieces, and frames or parameters that do not parse after being written. Each target runs in a child process, so a panic ends the child and leaves its input in `running`. The parent keeps that input under `crashes/`, starts the next child and exits with status 1 when any target had a finding. A child that outlives its time by 30 seconds is killed and its input kept the same way. `-seeds` fails when a target rejects one of its own seeds. The `stdfuzz` workflow runs it each night.
 - `compiler/lowfuzz` generates well-typed, terminating programs from a choice stream (`compiler/fuzz/gen`). It predicts their output with a reference interpreter (`compiler/fuzz/model`). It builds each program for the host with the release profile and with the dev profile. The profiles give the same optimisation and hot-reload code generation as `low build` and `low dev`. It runs both builds, and the release build a second time with `LOW_GC=every` as the `collect` run, and reports any of these (`compiler/fuzz/oracle`):
   - compiler panic;
   - rejected program;
