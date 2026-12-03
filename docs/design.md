@@ -3427,9 +3427,17 @@ Every public struct, enum, function, struct field and enum variant carries a doc
 - Identifiers and literals are in backticks. A `low` example block appears only where usage is not obvious from the signature, and it type-checks. It stays a few lines long. A program that shows how to use the module goes in the module's `examples` directory, where it runs.
 - A doc states the current behaviour as read from the code.
 
+The prose of the standard library is informal simplified technical English, for readers with English as a second language. That prose is its doc comments, its `docs/modules.md` sections and its module table cells:
+
+- Each sentence holds one idea in 20 words or fewer, and never more than 25. A code span counts as one word.
+- Sentences use the present tense and the active voice, and name who does what.
+- Words are short, common and literal, with one name for each thing. Plain words replace Latin abbreviations, "via", "thus" and "whilst", and full stops replace semicolons.
+- Articles stay in, contractions are fine and spelling is British.
+- A paragraph holds six sentences at most. A run of five or more items becomes a bulleted list after a lead-in that ends in a colon.
+
 ### Module table
 
-One sentence per module. Each name links to the module's page, which holds the rest.
+One sentence per module, of 25 words at most. Each name links to the module's page, which holds the rest.
 
 | Module | Contents |
 |---|---|
