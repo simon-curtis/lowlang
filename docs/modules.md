@@ -2835,7 +2835,7 @@ A `Zoned` comes from a civil time with a `Disambiguation` or with `strict`. The 
 | `plus_duration` | Moves by exact elapsed time. |
 | `until` and `since` | Take a `Diff`. |
 | `to_string` | Writes RFC 9557 text, such as `2026-11-11T10:00:00+00:00[Europe/London]`. |
-| `parse` | Uses an `OffsetPolicy` for a written offset that disagrees with the zone. |
+| `parse` | Rejects a written offset that disagrees with the zone. `parse_with_options` takes an `OffsetPolicy` for that case. |
 
 The module also has these functions:
 
@@ -3297,7 +3297,7 @@ Sorting:
 | `partition` and `zip` | Work over `Pair[A, B]`. |
 | `fill`, `swap`, `rotate`, `insert` and `remove` | Work in place. |
 
-They chain as calls on the slice: `xs.sort()`, `words.map(fn(w) w.len).sum()`.|> slices.sort()`.
+They chain as calls on the slice: `xs.sort()` and `words.map(fn(w) w.len).sum()`.
 
 ## std/os
 
@@ -3966,7 +3966,7 @@ These assertions render values of any type:
 
 The ten checks from `equal` to `close_to` record a failure and return nothing, so you write each one as a statement. The module also has `table` and `table_of`.
 
-`run` and `run_with` run each test on its own green thread with a timeout. `-run` filters the tests, `-v` prints each test, and a failure exits with status 1. A `Settings.timeout_ms` of `0` sets no limit, for a parent process that enforces the timeout. A generated list fills the `file` and `line` that `Test` carries for its function.
+`run` and `run_with` run each test on its own green thread with a timeout. `-run` filters the tests and `-v` prints each test. `run` exits with status 1 when a test fails. `run_with` returns the number of failed tests and does not exit. A `Settings.timeout_ms` of `0` sets no limit, for a parent process that enforces the timeout. A generated list fills the `file` and `line` that `Test` carries for its function.
 
 | Flag | Effect |
 | --- | --- |
@@ -3986,7 +3986,7 @@ The ten checks from `equal` to `close_to` record a failure and return nothing, s
 
 `-inputs <file>` with `-one` creates the file and starts `sys.record_inputs` on it just before the test runs. So the log does not hold the runner's own reads. A file that cannot be created leaves the test running without a log.
 
-The module also has `bench`, `bench_for` and `blackhole`. `golden` rewrites its file when `Settings.update_golden` is set, and `-update` sets it. `check_property`, `check_shrunk` and `check_ints` print the seed and shrink integers.
+The module also has `bench`, `bench_for` and `blackhole`. `golden` rewrites its file when `Settings.update_golden` is set, and `-update` sets it. `check_property`, `check_shrunk` and `check_ints` print the seed of a failing run. `check_shrunk` shrinks the input with the function you pass, and `check_ints` shrinks integers. `check_property` does not shrink.
 
 ## std/arrow
 
