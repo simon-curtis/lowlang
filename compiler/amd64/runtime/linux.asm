@@ -350,6 +350,9 @@ rt_heap_release:
 	pop rbx
 	ret
 
+rt_spawn_wake:
+	jmp rt_wakep
+
 rt_yield:
 	mov eax, 24
 	syscall
@@ -377,6 +380,15 @@ rt_sysblock:
 	mov [rcx+G_FP], rbp
 	mov [rcx+G_SCANLO], rsp
 	TLS_GET r11, TLS_M
+	mov rax, [r11+M_QHEAD]
+	cmp rax, [r11+M_QTAIL]
+	jne 1f
+	cmp qword ptr [r11+M_RUNNEXT], 0
+	je 2f
+1:
+	call rt_wakep_full
+	TLS_GET r11, TLS_M
+2:
 	mov ecx, INC
 	xchg [r11+M_STATE], rcx
 	mov rax, [rsp]

@@ -145,6 +145,9 @@ rt_heap_release:
 rt_heap_trim:
 	ret
 
+rt_spawn_wake:
+	jmp rt_wakep_full
+
 rt_release_floor:
 	mov qword ptr [rip+rt_release_bin], 256
 	ret

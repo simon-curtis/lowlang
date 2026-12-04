@@ -1036,6 +1036,7 @@ rt_spawn_start:
 	TLS_GET rax, TLS_M
 	mov rcx, [rax+M_QTAIL]
 	sub rcx, [rax+M_QHEAD]
+	mov r12, rcx
 	cmp rcx, SPAWN_LOCAL
 	jae 2f
 	call rt_runq_put
@@ -1043,7 +1044,13 @@ rt_spawn_start:
 2:
 	call rt_gq_put
 3:
+	test r12, r12
+	jnz 4f
+	call rt_spawn_wake
+	jmp 5f
+4:
 	call rt_wakep_full
+5:
 	call rt_sysmon_start
 	pop r13
 	pop r12
