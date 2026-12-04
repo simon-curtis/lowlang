@@ -1,0 +1,452 @@
+import std/slices
+import types
+
+const max_unboxed_words = 16
+
+struct Unboxer {
+    s: *Ssa
+    member: []bool
+    words: []i64
+    held: []i64
+    need: []i64
+    init: []bool
+    fields: [i64: *Value] = [:]
+    objects: i64 = 0
+    joins_open: bool = true
+}
+
+fn unbox_allocations(s: *Ssa) -> bool {
+    if !holds_objects(s.func) {
+        return false
+    }
+    let stacked = stack_objects(s)
+    let n = s.func.values + 1
+    let u = new(Unboxer { s, member: repeated(n, false), words: repeated(n, 0), held: repeated(n, 0), need: repeated(n, 0), init: repeated(n, false) })
+    u.seed()
+    if u.objects == 0 {
+        return stacked
+    }
+    for u.narrow() {}
+    if u.objects == 0 {
+        return stacked
+    }
+    u.admit_joins()
+    for u.narrow() {}
+    if u.objects == 0 {
+        return stacked
+    }
+    u.join_fields()
+    u.forward_fields()
+    u.drop_objects()
+    resolve_blocks(s)
+    true
+}
+
+fn stays_inside(v: *Value, object: *Value) -> bool {
+    let whole = match v.op {
+        OpLoad => v.args.len == 1
+        OpStore => v.args.len == 2 && resolve(v.args[1]) != object
+        _ => false
+    }
+    let bytes = match v.type {
+        some(t) => types.size(t)
+        none => 8
+    }
+    whole && v.aux >= 0 && v.aux + bytes <= 8 * fresh_object(object)
+}
+
+fn holds_objects(f: *Func) -> bool {
+    var found = false
+    for b in f.blocks {
+        for v in b.values {
+            if v.op != OpRuntime || v.forward != none {
+                continue
+            }
+            if v.runtime == RtRegionEnter {
+                return false
+            }
+            found = found || v.runtime == RtAlloc
+        }
+    }
+    found
+}
+
+fn stack_objects(s: *Ssa) -> bool {
+    let f = s.func
+    let n = f.values + 1
+    let held = repeated(n, false)
+    var found = 0
+    for b in f.blocks {
+        for v in b.values {
+            if v.forward == none && fresh_object(v) > 0 {
+                held[v.id] = true
+                found += 1
+            }
+        }
+    }
+    if found == 0 {
+        return false
+    }
+    for b in f.blocks {
+        for v in b.values {
+            if v.forward != none {
+                continue
+            }
+            for i, a in v.args {
+                let arg = resolve(a)
+                if held[arg.id] && !(i == 0 && stays_inside(v, arg)) {
+                    held[arg.id] = false
+                    found -= 1
+                }
+            }
+        }
+        match b.control {
+            some(c) => {
+                let v = resolve(c)
+                if held[v.id] {
+                    held[v.id] = false
+                    found -= 1
+                }
+            }
+            none => {}
+        }
+        for r in b.results {
+            let v = resolve(r)
+            if held[v.id] {
+                held[v.id] = false
+                found -= 1
+            }
+        }
+    }
+    if found == 0 {
+        return false
+    }
+    let gone = repeated(n, false)
+    for b in f.blocks {
+        for v in b.values {
+            if held[v.id] {
+                gone[resolve(v.args[0]).id] = true
+            }
+            if v.op == OpLoad && held[resolve(v.args[0]).id] {
+                v.mem = v.mem & ~mem_fixed
+            }
+        }
+    }
+    for b in f.blocks {
+        var kept: []*Value = []
+        for v in b.values {
+            if v.id < n && gone[v.id] {
+                continue
+            }
+            kept.push(v)
+            if v.id < n && held[v.id] {
+                let words = fresh_object(v)
+                v.op = OpSlot
+                v.aux = f.slots.len
+                v.args = []
+                v.scalar = true
+                f.slots.push(words)
+                for word in 0..words {
+                    let zero = new_value(f, b, OpConst, [])
+                    zero.scalar = true
+                    let cleared = new_value(f, b, OpStore, [])
+                    cleared.args.push(v)
+                    cleared.args.push(zero)
+                    cleared.aux = 8 * word
+                    kept.push(zero)
+                    kept.push(cleared)
+                }
+            }
+        }
+        b.values = kept
+    }
+    resolve_blocks(s)
+    true
+}
+
+fn field_key(v: *Value, word: i64) -> i64 {
+    v.id * max_unboxed_words + word
+}
+
+fn fresh_object(v: *Value) -> i64 {
+    if v.op != OpResult || v.args.len != 1 {
+        return 0
+    }
+    let call = resolve(v.args[0])
+    if call.op != OpRuntime || call.runtime != RtAlloc || call.args.len != 2 {
+        return 0
+    }
+    let size = resolve(call.args[0])
+    if size.op != OpConst || size.aux < 1 || size.aux > max_unboxed_words {
+        return 0
+    }
+    size.aux
+}
+
+fn seed(u: *Unboxer) {
+    for b in u.s.func.blocks {
+        for i, v in b.values {
+            if v.forward != none {
+                continue
+            }
+            let words = fresh_object(v)
+            if words > 0 {
+                u.member[v.id] = true
+                u.words[v.id] = words
+                u.objects += 1
+                u.take_stores(b, i, v)
+            }
+        }
+    }
+}
+
+fn admit_joins(u: *Unboxer) {
+    u.joins_open = false
+    for b in u.s.func.blocks {
+        for v in b.values {
+            if v.op == OpPhi && v.forward == none && v.args.len > 0 {
+                u.member[v.id] = true
+            }
+        }
+    }
+}
+
+fn take_stores(u: *Unboxer, b: *Block, at: i64, object: *Value) {
+    for i in at + 1..b.values.len {
+        let v = b.values[i]
+        if v.forward != none {
+            continue
+        }
+        if u.fills(v, object) {
+            let word = v.aux / 8
+            u.fields[field_key(object, word)] = resolve(v.args[1])
+            u.held[object.id] = u.held[object.id] | (1 << word)
+            u.init[v.id] = true
+            continue
+        }
+        for a in v.args {
+            if resolve(a) == object {
+                return
+            }
+        }
+    }
+}
+
+fn fills(u: *Unboxer, v: *Value, object: *Value) -> bool {
+    if v.op != OpStore || v.args.len != 2 || v.type != none || v.mem != 0 || resolve(v.args[0]) != object {
+        return false
+    }
+    let stored = resolve(v.args[1])
+    stored != object && stored.float_bits == 0 && v.aux >= 0 && v.aux % 8 == 0 && v.aux / 8 < u.words[object.id]
+}
+
+fn reads_field(v: *Value) -> bool {
+    v.op == OpLoad && v.args.len == 1 && v.type == none && plain_load(v) && v.scalar && v.float_bits == 0 && v.aux >= 0 && v.aux % 8 == 0 && v.aux / 8 < max_unboxed_words
+}
+
+fn permits(u: *Unboxer, user: *Value, at: i64) -> bool {
+    match user.op {
+        OpPhi => u.joins_open || u.member[user.id]
+        OpStore => at == 0 && u.init[user.id]
+        _ => reads_field(user)
+    }
+}
+
+fn expel(u: *Unboxer, v: *Value) {
+    u.member[v.id] = false
+    if u.words[v.id] > 0 {
+        u.objects -= 1
+    }
+}
+
+fn narrow(u: *Unboxer) -> bool {
+    var changed = false
+    for b in u.s.func.blocks {
+        for v in b.values {
+            if v.forward != none {
+                continue
+            }
+            if u.narrow_user(v) {
+                changed = true
+            }
+        }
+        match b.control {
+            some(c) => {
+                if u.expel_member(resolve(c)) {
+                    changed = true
+                }
+            }
+            none => {}
+        }
+        for r in b.results {
+            if u.expel_member(resolve(r)) {
+                changed = true
+            }
+        }
+    }
+    if changed {
+        return true
+    }
+    u.demand()
+    u.expel_unfilled()
+}
+
+fn expel_member(u: *Unboxer, v: *Value) -> bool {
+    if !u.member[v.id] {
+        return false
+    }
+    u.expel(v)
+    true
+}
+
+fn narrow_user(u: *Unboxer, user: *Value) -> bool {
+    var changed = false
+    var open = false
+    for i, a in user.args {
+        let arg = resolve(a)
+        if !u.member[arg.id] {
+            open = true
+            continue
+        }
+        if !u.permits(user, i) {
+            u.expel(arg)
+            changed = true
+        }
+    }
+    if open && user.op == OpPhi && u.member[user.id] {
+        u.expel(user)
+        changed = true
+    }
+    changed
+}
+
+fn demand(u: *Unboxer) {
+    for i in 0..u.need.len {
+        u.need[i] = 0
+    }
+    var phis: []*Value = []
+    for b in u.s.func.blocks {
+        for v in b.values {
+            if v.forward != none {
+                continue
+            }
+            if v.op == OpPhi && u.member[v.id] {
+                phis.push(v)
+            }
+            if v.op == OpLoad {
+                let from = resolve(v.args[0])
+                if u.member[from.id] {
+                    u.need[from.id] = u.need[from.id] | (1 << (v.aux / 8))
+                }
+            }
+        }
+    }
+    var changed = true
+    for changed {
+        changed = false
+        for p in phis {
+            for a in p.args {
+                let arg = resolve(a)
+                let wanted = u.need[arg.id] | u.need[p.id]
+                if wanted != u.need[arg.id] {
+                    u.need[arg.id] = wanted
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+fn expel_unfilled(u: *Unboxer) -> bool {
+    var changed = false
+    for b in u.s.func.blocks {
+        for v in b.values {
+            if u.member[v.id] && u.words[v.id] > 0 && u.need[v.id] & ~u.held[v.id] != 0 {
+                u.expel(v)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+struct FieldJoin {
+    phi: *Value
+    field: *Value
+    word: i64
+}
+
+fn join_fields(u: *Unboxer) {
+    var joins: []FieldJoin = []
+    for b in u.s.func.blocks {
+        var heads: []*Value = []
+        for v in b.values {
+            if v.op != OpPhi || v.forward != none || !u.member[v.id] {
+                continue
+            }
+            for word in 0..max_unboxed_words {
+                if u.need[v.id] & (1 << word) != 0 {
+                    let field = new_value(u.s.func, b, OpPhi, [])
+                    field.scalar = true
+                    u.fields[field_key(v, word)] = field
+                    heads.push(field)
+                    joins.push(FieldJoin { phi: v, field, word })
+                }
+            }
+        }
+        if heads.len > 0 {
+            b.values = slices.concat(heads, b.values)
+        }
+    }
+    for j in joins {
+        for a in j.phi.args {
+            let arg = u.fields[field_key(resolve(a), j.word)] ?? continue
+            j.field.args.push(arg)
+        }
+    }
+    var changed = true
+    for changed {
+        changed = false
+        for j in joins {
+            if j.field.scalar && slices.any(j.field.args, is_unscalar) {
+                j.field.scalar = false
+                changed = true
+            }
+        }
+    }
+}
+
+fn forward_fields(u: *Unboxer) {
+    for b in u.s.func.blocks {
+        for v in b.values {
+            if v.op != OpLoad || v.forward != none {
+                continue
+            }
+            let from = resolve(v.args[0])
+            if u.member[from.id] {
+                v.forward = u.fields[field_key(from, v.aux / 8)] ?? continue
+            }
+        }
+    }
+}
+
+fn drop_objects(u: *Unboxer) {
+    let gone = repeated(u.member.len, false)
+    for b in u.s.func.blocks {
+        for v in b.values {
+            if v.id < u.member.len && u.member[v.id] && u.words[v.id] > 0 {
+                gone[resolve(v.args[0]).id] = true
+            }
+        }
+    }
+    for b in u.s.func.blocks {
+        var kept: []*Value = []
+        for v in b.values {
+            if v.id < gone.len && (gone[v.id] || u.member[v.id] || (u.init[v.id] && u.member[resolve(v.args[0]).id])) {
+                continue
+            }
+            kept.push(v)
+        }
+        b.values = kept
+    }
+}
