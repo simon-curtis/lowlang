@@ -1362,11 +1362,24 @@ rt_envv:
 
 	.globl rt_alloc
 rt_alloc:
-	ENTER_RT
 	cmp rdi, 1
 	adc rdi, 0
 	cmp rdi, ALLOC_SMALL
-	jbe rt_alloc_small
+	ja 2f
+	lea rdx, [rdi+1]
+	TLS_GET r8, TLS_M
+	mov rax, [r8+M_ALLOC_CUR]
+	mov r9, [r8+M_ALLOC_END]
+	test rax, rax
+	jz 1f
+	lea rcx, [rax+8*rdx]
+	cmp rcx, r9
+	jbe rt_alloc_bump
+1:
+	ENTER_RT
+	jmp rt_alloc_small
+2:
+	ENTER_RT
 	cmp qword ptr [rax+G_REGION], 0
 	jne rt_region_alloc
 rt_alloc_large:
@@ -1388,6 +1401,7 @@ rt_alloc_small:
 	lea rcx, [rax+8*rdx]
 	cmp rcx, r9
 	ja 5f
+rt_alloc_bump:
 	lea r10, [rcx+8]
 	cmp r10, r9
 	jne 2f
