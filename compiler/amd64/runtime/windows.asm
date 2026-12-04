@@ -142,6 +142,7 @@ rt_mmap_sparse:
 	jmp rt_mmap
 
 rt_heap_release:
+rt_heap_trim:
 	ret
 
 rt_release_floor:

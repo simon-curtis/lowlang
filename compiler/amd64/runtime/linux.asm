@@ -222,6 +222,62 @@ rt_prefault:
 1:
 	ret
 
+rt_heap_trim:
+	mov rcx, [rip+rt_heap_bump]
+	mov rax, [rip+rt_heap_high]
+	cmp rax, rcx
+	cmova rcx, rax
+	sub rcx, [rip+rt_heap_start]
+	shr rcx, PAGE_SHIFT
+	add rcx, 63
+	shr rcx, 6
+	mov rdx, [rip+rt_dirty]
+	xor eax, eax
+1:
+	test rcx, rcx
+	jz 2f
+	popcnt r8, [rdx]
+	add rax, r8
+	add rdx, 8
+	dec rcx
+	jmp 1b
+2:
+	shl rax, PAGE_SHIFT-3
+	mov r9, [rip+rt_gc_threshold]
+	mov r8, [rip+rt_live_words]
+	lea r9, [r8+2*r9]
+	cmp rax, r9
+	ja 3f
+	ret
+3:
+	mov rdi, [rip+rt_heap_bump]
+	add rdi, 4095
+	and rdi, -4096
+	mov rsi, [rip+rt_heap_high]
+	add rsi, 4095
+	and rsi, -4096
+	mov qword ptr [rip+rt_heap_high], 0
+	sub rsi, rdi
+	jbe rt_heap_release
+	push rdi
+	push rsi
+	mov edx, 4
+	mov eax, 28
+	syscall
+	pop rsi
+	pop rdi
+	test rax, rax
+	jnz rt_heap_release
+	mov rcx, [rip+rt_heap_start]
+	add rsi, rdi
+	sub rdi, rcx
+	shr rdi, PAGE_SHIFT
+	sub rsi, rcx
+	shr rsi, PAGE_SHIFT
+	dec rsi
+	call rt_page_clear
+	jmp rt_heap_release
+
 rt_heap_release:
 	push rbx
 	push r12

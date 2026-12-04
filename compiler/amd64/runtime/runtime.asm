@@ -146,6 +146,8 @@ rt_gc_threshold:
 	.zero 8
 rt_dirty:
 	.zero 8
+rt_heap_high:
+	.zero 8
 rt_bins:
 	.zero 2048
 rt_bin_tails:
@@ -1770,7 +1772,7 @@ rt_gc:
 	call rt_world_start
 	mov edi, TICK_RESUMED
 	call rt_gc_stamp
-	call rt_heap_release
+	call rt_heap_trim
 	mov edi, TICK_RETURNED
 	call rt_gc_stamp
 	call rt_gcw_recruit
@@ -2909,6 +2911,11 @@ rt_sweep_combine:
 9:
 	test r12, r12
 	jz 11f
+	mov rax, [rip+rt_heap_bump]
+	cmp rax, [rip+rt_heap_high]
+	jbe 12f
+	mov [rip+rt_heap_high], rax
+12:
 	mov [rip+rt_heap_bump], r12
 	mov rdi, r12
 	call rt_clear_start
