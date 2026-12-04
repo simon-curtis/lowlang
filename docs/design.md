@@ -2846,7 +2846,7 @@ On `browser/wasm32` the branches interleave on one thread. The results are the s
 
 Forking has no sequential cutoff. A recursive function stops forking below a size it chooses, as `sum` does above.
 
-A fork of two trivial branches costs about 340 ns, measured by `bench/fork` on an Intel Core i7-8700K of 6 cores and 12 hardware threads. The same program computes `fib(40)` about 7 times as fast as the sequential one when it forks down to `fib(24)`.
+A fork of two trivial branches costs about 180 ns, measured by `bench/fork` on an Intel Core i7-8700K of 6 cores and 12 hardware threads. The same program computes `fib(40)` about 8 times as fast as the sequential one when it forks down to `fib(24)`.
 
 #### Channels
 
@@ -9100,7 +9100,8 @@ The contracts between the stages have one owner each:
   - `ready` puts the green thread in its OS thread's `runnext` slot, so it runs as soon as the current one parks. It bumps a per-thread `runnext` sequence. A green thread pushed out of that slot goes to the stealable run queue.
   - `ready` then calls `wakep`. `wakep` acts only when its OS thread has not woken anyone in the last 100,000 timestamp-counter ticks or has not scheduled since it last did. A pair of green threads that hand work to each other therefore stays on one OS thread, while a sender that keeps computing after `ready` always has an idle thread woken to steal its `runnext` within the 2,000-tick delay.
   - `wakep` does nothing while an OS thread is already spinning. Otherwise it wakes one idle thread, or starts a new one below the CPU limit. The woken thread counts as spinning until it finds work or gives up. A spinner that finds work while more is queued wakes a successor.
-  - `spawn` always wakes a thread without the interval.
+  - `spawn` wakes a thread without the interval when its OS thread's run queue already holds work. From an empty queue it uses `wakep` on Linux, so a green thread that spawns one thread and then waits for it runs that thread itself. On Windows it always wakes without the interval.
+  - On Linux an OS thread that enters a blocking system call with work in its run queue or `runnext` slot wakes a thread first, without the interval.
   - On Windows, where waking a thread is a system call that costs more, an OS thread that finds no work keeps checking the run queues as a spinner for up to 1,000,000 timestamp-counter ticks before it parks. It skips the spin while a descriptor wait is pending, stops spinning when a collection stops the world, and reruns the scheduler loop between checks while a timer is armed, so timers still fire. Work queued in that window is taken without a wake, and `wakep` sees the spinner and wakes no one.
   - The monitor thread moves the `runnext` and wakes a thread for the queue of an OS thread that sits in a C call or a blocking system call.
 - In-call threads:
@@ -9228,7 +9229,8 @@ The garbage collector is a non-moving mark-sweep collector in the runtime:
   - An allocation zeroes only the dirty pages of its range and then marks the whole range dirty. So a large zeroed object that is never written costs no resident memory.
   - Every free chunk of 256 KB or more whose interior pages are all clean is filed in a clean bin.
 - Returning memory:
-  - After a collection restarts the world, and before the heap end moves for an allocation, a walk of the dirty bins returns the whole interior pages of every dirty free chunk of at least 1 MB to the operating system on Linux with `madvise(MADV_DONTNEED)`, clears their dirty bits and files the chunk in a clean bin. While the last collection's live words are under half the heap, the floor is 256 KB. So a heap that has shrunk to a fraction of its size does not keep its free fragments resident.
+  - After a collection restarts the world on Linux, the collecting thread counts the dirty pages of the heap, up to the highest address the heap has reached. When they hold more words than the live words plus twice the collection threshold, it returns the pages above the heap end with `madvise(MADV_DONTNEED)` and runs the walk below. Otherwise every page stays resident, because the next cycle allocates from them. A heap that has shrunk therefore keeps at most its live size and twice its threshold resident. The walk also runs before the heap end moves for an allocation, without that test.
+  - A walk of the dirty bins returns the whole interior pages of every dirty free chunk of at least 1 MB to the operating system on Linux with `madvise(MADV_DONTNEED)`, clears their dirty bits and files the chunk in a clean bin. While the last collection's live words are under half the heap, the floor is 256 KB.
   - The walk runs on the thread that collected, so returning memory is not part of the pause. It takes one chunk out of its bin under the heap lock. It releases the lock for the `madvise` and takes it again to file the chunk. So other threads allocate while pages are returned. The walk stops once another collection has run. The thread of that collection walks the bins that collection rebuilt. The chunk in flight is recorded in its thread's `M_RETURNING`, and every collection sets its mark bit before marking, so a collection that runs during the `madvise` keeps it out of the free lists it rebuilds.
   - The walk starts at the first bin that can hold such a chunk and visits dirty bins only, so a chunk is advised once and not again until it is reused and freed.
   - Resident memory holds the live objects and the chunks too small to return, rather than also the garbage the last collection freed.
@@ -9350,7 +9352,7 @@ The derivations are generated as source:
   - A map `[K: V]` is a pointer to the prelude's generic `__Map[K, V]`, whose `entries` slice holds `__Entry[K, V]` records of a live flag, the key and the value.
   - An open-addressing index of entry numbers with linear probing finds them. Deleted entries leave tombstones until the next rebuild. The rebuild compacts the entries in order and resizes the index to keep it at most three quarters full.
   - Integer, `bool` and pointer keys hash their word and `str` keys their bytes, both with the seeded multiply of the Maps section.
-  - Every concrete map type instantiates `__map_new`, `__map_get`, `__map_set`, `__map_delete`, `__map_len`, `__map_next`, `__map_key` and `__map_value` for its key and value types. Map literals, lookups, assignments, `delete`, `.len` and loops become calls to them.
+  - Every concrete map type instantiates `__map_new`, `__map_get`, `__map_set`, `__map_find`, `__map_store`, `__map_delete`, `__map_len`, `__map_next`, `__map_key` and `__map_value` for its key and value types. Map literals, lookups, assignments, `delete`, `.len` and loops become calls to them. A compound assignment such as `m[k] += v` probes once with `__map_find`: a present key gets its new value through `__map_store`, and a missing key goes through `__map_set`.
   - A compound assignment such as `m[k] += v` is a get, the operation on the value or zero, and a set.
 - `push` and the formatting helpers call the runtime's grow routine and the prelude. The buffer behind an interpolation lives in a frame slot passed as a `mut` argument. A `push` that finds the slice full grows it to twice the capacity plus 4.
 - Counted push loops:
@@ -9448,6 +9450,8 @@ Optimiser:
     - costs at most 48, or at most 150 when the site is its only reference. A callee's cost counts its values besides constants, parameters, results, undefined values and loads read only by its returns, less one for every two of its parameter and result words, and is at least 1 when it counts any value;
     - has at most one loop and an entry block no jump returns to;
     - uses no vector instruction.
+  - A function that calls itself at two or more sites is expanded into those calls in its first two rounds, when it meets the other conditions and costs at most 64. Each of those rounds clones the function's body as the round found it, so a function such as a recursive tree walk covers four levels of the recursion in one frame. A function that calls itself at one site, and a cycle of several functions, are left as they are.
+
   - Frame slots, `ccall`s and runtime calls are cloned with the body, and the callee's slots are appended to the caller's.
   - A function's references are its call sites and address uses in the program, plus one for `main` and each runtime root. They are counted before inlining, and an inlined site gives its reference to the references the callee's body holds. The original of a callee inlined at its only reference becomes unreachable and is dropped. After inlining, the program keeps the functions reachable from its roots and empties the body of every other one.
   - A callee that costs at most 14, or one inlined at its only reference, is free. Any other site charges its cost to the caller, which grows by at most 240, and to the program, whose budget is a fifth of its value count before inlining, at least 6000 and at most 40000. The last quarter of the program budget is kept for call sites inside loops.
