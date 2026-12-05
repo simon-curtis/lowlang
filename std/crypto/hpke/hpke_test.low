@@ -1,212 +1,677 @@
+import std/crypto/aead
+import std/crypto/hash
+import std/crypto/mlkem
+import std/crypto/sha3
+import std/crypto/x25519
+import std/rand
 import std/testing
-import std/text
 
-struct ScheduleCase {
-    label: str
-    kem: Kem
-    aead: AeadId
-    info: str
-    ikm_r: str
-    ikm_e: str
-    ikm_s: str
-    psk: str
-    psk_id: str
-    shared_secret: str
-    key: str
-    base_nonce: str
-    exporter_secret: str
-}
-
-fn case_name(c: ScheduleCase) -> str {
-    c.label
-}
-
-fn credentials_of(c: ScheduleCase, sender_key: u8[]) -> Credentials {
-    auth_psk(sender_key, testing.hex(c.psk), testing.hex(c.psk_id))
-}
-
-fn test_encapsulation_and_key_schedule(t: *testing.T) {
-    t.table_of(schedule_cases(), case_name, fn(st, c) {
-        let suite = Suite { kem: c.kem, aead: c.aead }
-        let recipient = derive_key_pair(c.kem, testing.hex(c.ikm_r)) or KeyPair { private: [], public: [] }
-        var sender_private: u8[] = []
-        var sender_public: u8[] = []
-        if c.ikm_s != "" {
-            let sender = derive_key_pair(c.kem, testing.hex(c.ikm_s)) or KeyPair { private: [], public: [] }
-            sender_private = sender.private
-            sender_public = sender.public
+fn cat(parts: u8[][]) -> u8[] {
+    var out: u8[] = []
+    for part in parts {
+        for b in part {
+            out.push(b)
         }
-        let encapsulated = encap(c.kem, recipient.public, testing.hex(c.ikm_e), sender_private) or Encapsulated { shared: [], enc: [] }
-        st.equal(text.encode_hex(encapsulated.shared), c.shared_secret)
-        let decapsulated = decap(c.kem, encapsulated.enc, recipient.private, sender_public) or []
-        st.equal(text.encode_hex(decapsulated), c.shared_secret)
-        let derived = key_schedule(suite, credentials_of(c, sender_private), encapsulated.shared, testing.hex(c.info))
-        st.equal(text.encode_hex(derived.key), c.key)
-        st.equal(text.encode_hex(derived.base_nonce), c.base_nonce)
-        st.equal(text.encode_hex(derived.exporter_secret), c.exporter_secret)
+    }
+    out
+}
+
+fn two_bytes(n: i64) -> u8[] {
+    [u8(n / 256), u8(n % 256)]
+}
+
+fn sha256_of(data: u8[]) -> u8[] {
+    hash.sum(hash.sha256(), data)
+}
+
+fn model_hmac(key: u8[], message: u8[]) -> u8[] {
+    let block: u8[] = __make(64)
+    let short = if key.len > 64 { sha256_of(key) } else { key }
+    for i in 0..short.len {
+        block[i] = short[i]
+    }
+    let inner: u8[] = __make(64)
+    let outer: u8[] = __make(64)
+    for i in 0..64 {
+        inner[i] = block[i] ^ 0x36
+        outer[i] = block[i] ^ 0x5c
+    }
+    sha256_of(cat([outer, sha256_of(cat([inner, message]))]))
+}
+
+fn model_extract(salt: u8[], ikm: u8[]) -> u8[] {
+    let zeros: u8[] = __make(32)
+    model_hmac(if salt.len == 0 { zeros } else { salt }, ikm)
+}
+
+fn model_expand(prk: u8[], info: u8[], length: i64) -> u8[] {
+    var out: u8[] = []
+    var previous: u8[] = []
+    var counter = 1
+    for out.len < length {
+        previous = model_hmac(prk, cat([previous, info, [u8(counter)]]))
+        out = cat([out, previous])
+        counter += 1
+    }
+    out[..length]
+}
+
+fn version() -> u8[] {
+    bytes("HPKE-v1")
+}
+
+fn model_labeled_extract(suite: u8[], salt: u8[], label: str, ikm: u8[]) -> u8[] {
+    model_extract(salt, cat([version(), suite, bytes(label), ikm]))
+}
+
+fn model_labeled_expand(suite: u8[], prk: u8[], label: str, info: u8[], length: i64) -> u8[] {
+    model_expand(prk, cat([two_bytes(length), version(), suite, bytes(label), info]), length)
+}
+
+fn kem_number(kem: Kem) -> i64 {
+    match kem {
+        DhkemX25519 => 32
+        Mlkem768X25519 => 25722
+    }
+}
+
+fn aead_number(a: AeadId) -> i64 {
+    match a {
+        Aes256Gcm => 2
+        ChaCha20Poly1305 => 3
+        ExportOnly => 65535
+    }
+}
+
+fn kem_suite(kem: Kem) -> u8[] {
+    cat([bytes("KEM"), two_bytes(kem_number(kem))])
+}
+
+fn full_suite(suite: Suite) -> u8[] {
+    cat([bytes("HPKE"), two_bytes(kem_number(suite.kem)), two_bytes(1), two_bytes(aead_number(suite.aead))])
+}
+
+fn shake_of(data: u8[], length: i64) -> u8[] {
+    let sponge = sha3.shake256()
+    sha3.absorb(sponge, data)
+    sha3.squeeze(sponge, length)
+}
+
+struct ModelHybrid {
+    mlkem_private: u8[]
+    x25519_private: u8[]
+    x25519_public: u8[]
+    public: u8[]
+}
+
+fn model_hybrid(seed: u8[]) -> ModelHybrid {
+    let expanded = shake_of(seed, 96)
+    let keys = mlkem.generate_seeded(mlkem.Level.Kem768, expanded[0..32], expanded[32..64])
+    let x_private = expanded[64..96]
+    let x_public = x25519.public_key(x_private)
+    ModelHybrid { mlkem_private: keys.decapsulation, x25519_private: x_private, x25519_public: x_public, public: cat([keys.encapsulation, x_public]) }
+}
+
+fn model_key_pair(kem: Kem, ikm: u8[]) -> KeyPair {
+    match kem {
+        DhkemX25519 => {
+            let prk = model_labeled_extract(kem_suite(kem), [], "dkp_prk", ikm)
+            let private = model_labeled_expand(kem_suite(kem), prk, "sk", [], 32)
+            KeyPair { private, public: x25519.public_key(private) }
+        }
+        Mlkem768X25519 => {
+            let label = bytes("DeriveKeyPair")
+            let seed = shake_of(cat([ikm, version(), kem_suite(kem), two_bytes(label.len), label, two_bytes(32)]), 32)
+            KeyPair { private: seed, public: model_hybrid(seed).public }
+        }
+    }
+}
+
+struct ModelSetup {
+    shared: u8[]
+    enc: u8[]
+    key: u8[]
+    base_nonce: u8[]
+    exporter: u8[]
+}
+
+fn dh(private: u8[], public: u8[]) -> u8[] {
+    x25519.shared(private, public) or panic("model dh failed")
+}
+
+fn model_shared(kem: Kem, recipient_public: u8[], ikm_e: u8[], sender_private: u8[]) -> u8[][] {
+    match kem {
+        DhkemX25519 => {
+            let ephemeral = model_key_pair(kem, ikm_e)
+            var secret = dh(ephemeral.private, recipient_public)
+            var context = cat([ephemeral.public, recipient_public])
+            if sender_private.len != 0 {
+                secret = cat([secret, dh(sender_private, recipient_public)])
+                context = cat([context, x25519.public_key(sender_private)])
+            }
+            let prk = model_labeled_extract(kem_suite(kem), [], "eae_prk", secret)
+            [ephemeral.public, model_labeled_expand(kem_suite(kem), prk, "shared_secret", context, 32)]
+        }
+        Mlkem768X25519 => {
+            let sealed = mlkem.encapsulate_seeded(mlkem.Level.Kem768, recipient_public[0..1184], ikm_e[0..32]) or panic("model encapsulation failed")
+            let x_public = recipient_public[1184..]
+            let ct_x = x25519.public_key(ikm_e[32..64])
+            let shared = hash.sum(sha3.sha3_256(), cat([sealed.shared, dh(ikm_e[32..64], x_public), ct_x, x_public, bytes("\\.//^\\")]))
+            [cat([sealed.ciphertext, ct_x]), shared]
+        }
+    }
+}
+
+fn model_setup(suite: Suite, recipient_public: u8[], info: u8[], psk: u8[], psk_id: u8[], sender_private: u8[], ikm_e: u8[]) -> ModelSetup {
+    let pair = model_shared(suite.kem, recipient_public, ikm_e, sender_private)
+    let id = full_suite(suite)
+    var mode = 0
+    if psk.len != 0 {
+        mode += 1
+    }
+    if sender_private.len != 0 {
+        mode += 2
+    }
+    let context = cat([[u8(mode)], model_labeled_extract(id, [], "psk_id_hash", psk_id), model_labeled_extract(id, [], "info_hash", info)])
+    let secret = model_labeled_extract(id, pair[1], "secret", psk)
+    let sized = suite.aead != AeadId.ExportOnly
+    let key = model_labeled_expand(id, secret, "key", context, if sized { 32 } else { 0 })
+    let nonce = model_labeled_expand(id, secret, "base_nonce", context, if sized { 12 } else { 0 })
+    ModelSetup { shared: pair[1], enc: pair[0], key, base_nonce: nonce, exporter: model_labeled_expand(id, secret, "exp", context, 32) }
+}
+
+fn model_nonce(base_nonce: u8[], seq: u64) -> u8[] {
+    let out: u8[] = __make(base_nonce.len)
+    for i in 0..base_nonce.len {
+        let from_end = base_nonce.len - 1 - i
+        let b = if from_end < 8 { u8(seq / (u64(1) << u64(8 * from_end)) % 256) } else { 0 }
+        out[i] = base_nonce[i] ^ b
+    }
+    out
+}
+
+fn model_cipher(a: AeadId, key: u8[]) -> aead.Aead {
+    if a == AeadId.Aes256Gcm {
+        return aead.aes_gcm(key) or panic("model cipher refused its key")
+    }
+    aead.chacha20_poly1305(key) or panic("model cipher refused its key")
+}
+
+fn random_bytes(mut r: rand.Rng, low: i64, high: i64) -> u8[] {
+    let out: u8[] = __make(rand.between(mut r, low, high))
+    for i in 0..out.len {
+        out[i] = u8(rand.below(mut r, 256))
+    }
+    out
+}
+
+fn exactly(mut r: rand.Rng, size: i64) -> u8[] {
+    random_bytes(mut r, size, size)
+}
+
+fn same(a: u8[], b: u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+struct Exchange {
+    suite: Suite
+    ikm_r: u8[]
+    ikm_s: u8[]
+    ikm_e: u8[]
+    info: u8[]
+    psk: u8[]
+    psk_id: u8[]
+    authenticated: bool
+    messages: u8[][]
+    exports: u8[][]
+    lengths: i64[]
+}
+
+fn any_suite(mut r: rand.Rng) -> Suite {
+    let kem = if rand.chance(mut r, 0.6) { Kem.DhkemX25519 } else { Kem.Mlkem768X25519 }
+    Suite { kem, aead: rand.pick(mut r, [AeadId.Aes256Gcm, AeadId.ChaCha20Poly1305, AeadId.ExportOnly]) ?? AeadId.Aes256Gcm }
+}
+
+fn any_exchange(mut r: rand.Rng) -> Exchange {
+    let suite = any_suite(mut r)
+    let dhkem = suite.kem == Kem.DhkemX25519
+    let with_psk = rand.chance(mut r, 0.5)
+    var messages: u8[][] = []
+    var exports: u8[][] = []
+    var lengths: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        messages.push(random_bytes(mut r, 0, 80))
+        exports.push(random_bytes(mut r, 0, 20))
+        lengths.push(rand.pick(mut r, [0, 1, 31, 32, 33, 64, 65, 8160, rand.between(mut r, 0, 300)]) ?? 32)
+    }
+    Exchange {
+        suite,
+        ikm_r: random_bytes(mut r, 32, 64),
+        ikm_s: random_bytes(mut r, 32, 64),
+        ikm_e: if dhkem { random_bytes(mut r, 32, 64) } else { random_bytes(mut r, 64, 64) },
+        info: random_bytes(mut r, 0, 40),
+        psk: if with_psk { random_bytes(mut r, 1, 48) } else { [] },
+        psk_id: if with_psk { random_bytes(mut r, 1, 24) } else { [] },
+        authenticated: dhkem && rand.chance(mut r, 0.5),
+        messages,
+        exports,
+        lengths,
+    }
+}
+
+fn exchange_agrees(c: Exchange) -> bool {
+    let kem = c.suite.kem
+    let recipient = derive_key_pair(kem, c.ikm_r) or return false
+    let sender = derive_key_pair(kem, c.ikm_s) or return false
+    let want_recipient = model_key_pair(kem, c.ikm_r)
+    if !same(recipient.private, want_recipient.private) || !same(recipient.public, want_recipient.public) {
+        return false
+    }
+    let sending = if c.authenticated { auth_psk(sender.private, c.psk, c.psk_id) } else { psk(c.psk, c.psk_id) }
+    let receiving = if c.authenticated { auth_psk(sender.public, c.psk, c.psk_id) } else { psk(c.psk, c.psk_id) }
+    let model = model_setup(c.suite, recipient.public, c.info, c.psk, c.psk_id, if c.authenticated { sender.private } else { [] }, c.ikm_e)
+    let setup = setup_sender_seeded(c.suite, recipient.public, c.info, sending, c.ikm_e) or return false
+    let opener = setup_recipient(c.suite, setup.enc, recipient.private, c.info, receiving) or return false
+    let schedule = key_schedule(c.suite, sending, model.shared, c.info)
+    if !same(setup.enc, model.enc) || !same(schedule.key, model.key) || !same(schedule.base_nonce, model.base_nonce) || !same(schedule.exporter_secret, model.exporter) {
+        return false
+    }
+    for i in 0..c.messages.len {
+        let length = c.lengths[i]
+        let want = model_labeled_expand(full_suite(c.suite), model.exporter, "sec", c.exports[i], length)
+        let from_sender = export(setup.context, c.exports[i], length) or return false
+        let from_recipient = export(opener, c.exports[i], length) or return false
+        if !same(from_sender, want) || !same(from_recipient, want) {
+            return false
+        }
+        if c.suite.aead == AeadId.ExportOnly {
+            if seal_error(setup.context, c.exports[i], c.messages[i]) != "Unsupported" || open_error(opener, c.exports[i], c.messages[i]) != "Unsupported" {
+                return false
+            }
+            continue
+        }
+        let sealed = seal(setup.context, c.exports[i], c.messages[i]) or return false
+        let expected = model_cipher(c.suite.aead, model.key).seal(model_nonce(model.base_nonce, u64(i)), c.messages[i], c.exports[i])
+        let opened = open(opener, c.exports[i], sealed) or return false
+        if !same(sealed, expected) || !same(opened, c.messages[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn test_seeded_exchanges_follow_the_rfc_9180_key_schedule(t: *testing.T) {
+    let _ = t.check_property(60, 401, any_exchange, exchange_agrees)
+}
+
+fn seal_error(c: *Context, aad: u8[], plaintext: u8[]) -> str {
+    let _ = seal(c, aad, plaintext) catch {
+        e => return "{e}"
+    }
+    "sealed"
+}
+
+fn open_error(c: *Context, aad: u8[], ciphertext: u8[]) -> str {
+    let _ = open(c, aad, ciphertext) catch {
+        e => return "{e}"
+    }
+    "opened"
+}
+
+fn sender_error(suite: Suite, public: u8[], credentials: Credentials, ikm_e: u8[]) -> str {
+    let _ = setup_sender_seeded(suite, public, [], credentials, ikm_e) catch {
+        e => return "{e}"
+    }
+    "set up"
+}
+
+fn recipient_error(suite: Suite, enc: u8[], private: u8[], credentials: Credentials) -> str {
+    let _ = setup_recipient(suite, enc, private, [], credentials) catch {
+        e => return "{e}"
+    }
+    "set up"
+}
+
+fn single_error(suite: Suite, sealed: Sealed, private: u8[], info: u8[], credentials: Credentials, aad: u8[]) -> str {
+    let _ = open_single(suite, sealed.enc, private, info, credentials, aad, sealed.ciphertext) catch {
+        e => return "{e}"
+    }
+    "opened"
+}
+
+fn export_error(c: *Context, length: i64) -> str {
+    let out = export(c, [], length) catch {
+        e => return "{e}"
+    }
+    if out.len == length { "exported" } else { "wrong length" }
+}
+
+fn derive_error(kem: Kem, ikm: u8[]) -> str {
+    let _ = derive_key_pair(kem, ikm) catch {
+        e => return "{e}"
+    }
+    "derived"
+}
+
+fn serialize_error(kem: Kem, public: u8[]) -> str {
+    let a = serialize_public_key(kem, public) catch {
+        e => return "{e}"
+    }
+    let b = deserialize_public_key(kem, public) catch {
+        e => return "{e}"
+    }
+    if !same(a, public) || !same(b, public) {
+        return "changed"
+    }
+    if a.len > 0 {
+        a[0] ^= 1
+        if a[0] == public[0] {
+            return "shared"
+        }
+    }
+    "copied"
+}
+
+struct Shape {
+    suite: Suite
+    psk: u8[]
+    psk_id: u8[]
+    sender_private: u8[]
+    sender_public: u8[]
+    public: u8[]
+    private: u8[]
+    enc: u8[]
+    ikm_e: u8[]
+    ikm: u8[]
+    length: i64
+}
+
+fn public_length(kem: Kem) -> i64 {
+    if kem == Kem.DhkemX25519 { 32 } else { 1216 }
+}
+
+fn enc_length(kem: Kem) -> i64 {
+    if kem == Kem.DhkemX25519 { 32 } else { 1120 }
+}
+
+fn near(mut r: rand.Rng, size: i64) -> i64 {
+    if rand.chance(mut r, 0.6) { size } else { rand.pick(mut r, [0, 1, size - 1, size + 1, 31, 33, 63, 64, 65]) ?? size }
+}
+
+fn real_public(kem: Kem, ikm: u8[], size: i64) -> u8[] {
+    let pair = model_key_pair(kem, ikm)
+    if size == pair.public.len {
+        return pair.public
+    }
+    let out: u8[] = __make(size)
+    for i in 0..size {
+        out[i] = u8(i * 7 + 1)
+    }
+    out
+}
+
+fn any_shape(mut r: rand.Rng) -> Shape {
+    let suite = any_suite(mut r)
+    let kem = suite.kem
+    let key_size = near(mut r, 32)
+    let with_sender = rand.chance(mut r, 0.4)
+    let ikm = random_bytes(mut r, 32, 32)
+    Shape {
+        suite,
+        psk: random_bytes(mut r, 0, if rand.chance(mut r, 0.5) { 0 } else { 3 }),
+        psk_id: random_bytes(mut r, 0, if rand.chance(mut r, 0.5) { 0 } else { 3 }),
+        sender_private: if with_sender { random_bytes(mut r, key_size, key_size) } else { [] },
+        sender_public: if with_sender { real_public(Kem.DhkemX25519, ikm, near(mut r, 32)) } else { [] },
+        public: real_public(kem, ikm, near(mut r, public_length(kem))),
+        private: exactly(mut r, near(mut r, 32)),
+        enc: if kem == Kem.DhkemX25519 { real_public(kem, random_bytes(mut r, 32, 32), near(mut r, 32)) } else { exactly(mut r, near(mut r, 1120)) },
+        ikm_e: exactly(mut r, near(mut r, if kem == Kem.DhkemX25519 { 32 } else { 64 })),
+        ikm: random_bytes(mut r, rand.between(mut r, 0, 40), 40),
+        length: rand.pick(mut r, [-1, 0, 1, 8159, 8160, 8161, rand.between(mut r, -100000, 100000)]) ?? 0,
+    }
+}
+
+fn credentials_error(c: Shape, key: u8[], size: i64) -> str {
+    if (c.psk.len == 0) != (c.psk_id.len == 0) {
+        return "Invalid"
+    }
+    if key.len == 0 {
+        return ""
+    }
+    if c.suite.kem == Kem.Mlkem768X25519 {
+        return "Unsupported"
+    }
+    if key.len != size { "Invalid" } else { "" }
+}
+
+fn expected_sender(c: Shape) -> str {
+    let refused = credentials_error(c, c.sender_private, 32)
+    if refused != "" {
+        return refused
+    }
+    if c.public.len != public_length(c.suite.kem) {
+        return "Invalid"
+    }
+    let ephemeral_fits = if c.suite.kem == Kem.DhkemX25519 { c.ikm_e.len >= 32 } else { c.ikm_e.len == 64 }
+    if ephemeral_fits { "set up" } else { "Invalid" }
+}
+
+fn expected_recipient(c: Shape) -> str {
+    let refused = credentials_error(c, c.sender_public, public_length(c.suite.kem))
+    if refused != "" {
+        return refused
+    }
+    if c.enc.len != enc_length(c.suite.kem) || c.private.len != 32 { "Invalid" } else { "set up" }
+}
+
+fn test_setup_derivation_and_export_refuse_malformed_inputs_like_the_rfc(t: *testing.T) {
+    let _ = t.check_property(400, 402, any_shape, fn(c: Shape) -> bool {
+        let kem = c.suite.kem
+        let sending = auth_psk(c.sender_private, c.psk, c.psk_id)
+        let receiving = auth_psk(c.sender_public, c.psk, c.psk_id)
+        if sender_error(c.suite, c.public, sending, c.ikm_e) != expected_sender(c) || recipient_error(c.suite, c.enc, c.private, receiving) != expected_recipient(c) {
+            return false
+        }
+        let derived = if c.ikm.len >= 32 { "derived" } else { "Invalid" }
+        let serialized = if c.public.len == public_length(kem) { "copied" } else { "Invalid" }
+        if derive_error(kem, c.ikm) != derived || serialize_error(kem, c.public) != serialized {
+            return false
+        }
+        let keys = model_key_pair(kem, random_ikm(c.ikm))
+        let setup = setup_sender(c.suite, keys.public, [], base()) or return false
+        let exported = if c.length < 0 || c.length > 8160 { "Invalid" } else { "exported" }
+        export_error(setup.context, c.length) == exported
     })
 }
 
-fn sender_and_recipient() -> *Context[] {
-    let suite = Suite { kem: Kem.DhkemX25519, aead: AeadId.Aes256Gcm }
-    let keys = derive_key_pair(suite.kem, testing.hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")) or KeyPair { private: [], public: [] }
-    let setup = setup_sender(suite, keys.public, [], base()) or return []
-    let receiver = setup_recipient(suite, setup.enc, keys.private, [], base()) or return []
-    [setup.context, receiver]
-}
-
-fn test_nonce_is_base_nonce_xor_sequence(t: *testing.T) {
-    let pair = sender_and_recipient()
-    let c = pair[0]
-    c.base_nonce = testing.hex("000000000000000000000000")
-    c.seq = 0x0102030405060708
-    let nonce = next_nonce(c) or []
-    equal_hex(t, nonce, "000000000102030405060708")
-    c.base_nonce = testing.hex("ffffffffffffffffffffffff")
-    c.seq = 1
-    let flipped = next_nonce(c) or []
-    equal_hex(t, flipped, "fffffffffffffffffffffffe")
-}
-
-fn equal_hex(t: *testing.T, got: u8[], want: str) {
-    t.equal(text.encode_hex(got), want)
-}
-
-fn test_sequence_advances_after_success_only(t: *testing.T) {
-    let pair = sender_and_recipient()
-    let sender = pair[0]
-    let receiver = pair[1]
-    let first = seal(sender, [], testing.hex("01")) or []
-    let second = seal(sender, [], testing.hex("02")) or []
-    t.equal(sender.seq, 2)
-    t.equal(open_status(receiver, second), "Open")
-    t.equal(receiver.seq, 0)
-    t.equal(open_status(receiver, first), "ok")
-    t.equal(receiver.seq, 1)
-}
-
-fn open_status(c: *Context, ciphertext: u8[]) -> str {
-    open(c, [], ciphertext) catch {
-        Open => return "Open"
-        Limit => return "Limit"
-        _ => return "other"
+fn random_ikm(seed: u8[]) -> u8[] {
+    let out: u8[] = __make(32)
+    for i in 0..seed.len {
+        out[i % 32] ^= seed[i]
     }
-    "ok"
+    out
 }
 
-fn seal_status(c: *Context) -> str {
-    seal(c, [], testing.hex("00")) catch {
-        Limit => return "Limit"
-        _ => return "other"
+fn test_a_dhkem_exchange_with_a_low_order_point_fails_to_encapsulate_and_decapsulate(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> u8[][] {
+        let low_order: u8[] = __make(32)
+        low_order[0] = rand.pick(mut r, [u8(0), 1]) ?? 0
+        [random_bytes(mut r, 32, 32), low_order, random_bytes(mut r, 32, 64)]
     }
-    "ok"
+    let _ = t.check_property(40, 403, gen, fn(c: u8[][]) -> bool {
+        let suite = Suite { kem: Kem.DhkemX25519, aead: AeadId.ChaCha20Poly1305 }
+        let keys = model_key_pair(suite.kem, c[0])
+        let to_low = sender_error(suite, c[1], base(), c[2])
+        let from_low = recipient_error(suite, c[1], keys.private, base())
+        let sender_low = sender_error(suite, keys.public, auth(keys.private), c[2])
+        let authenticated_low = recipient_error(suite, keys.public, keys.private, auth(c[1]))
+        to_low == "Encap" && from_low == "Decap" && sender_low == "set up" && authenticated_low == "Decap"
+    })
 }
 
-fn test_sequence_limit_is_rejected(t: *testing.T) {
-    let pair = sender_and_recipient()
-    let sender = pair[0]
-    let receiver = pair[1]
-    sender.seq = sequence_limit - 1
-    receiver.seq = sequence_limit - 1
-    let last = seal(sender, [], testing.hex("00")) or []
-    t.equal(sender.seq, sequence_limit)
-    t.equal(seal_status(sender), "Limit")
-    t.equal(open_status(receiver, last), "ok")
-    t.equal(receiver.seq, sequence_limit)
-    t.equal(open_status(receiver, last), "Limit")
+fn test_generated_keys_and_single_shot_messages_round_trip(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Exchange { any_exchange(mut r) }
+    let _ = t.check_property(30, 404, gen, fn(c: Exchange) -> bool {
+        let kem = c.suite.kem
+        let keys = generate_key_pair(kem)
+        let sender = generate_key_pair(kem)
+        if keys.private.len != 32 || keys.public.len != public_length(kem) {
+            return false
+        }
+        let rebuilt = if kem == Kem.DhkemX25519 { x25519.public_key(keys.private) } else { model_hybrid(keys.private).public }
+        if !same(rebuilt, keys.public) {
+            return false
+        }
+        let sending = if c.authenticated { auth_psk(sender.private, c.psk, c.psk_id) } else { psk(c.psk, c.psk_id) }
+        let receiving = if c.authenticated { auth_psk(sender.public, c.psk, c.psk_id) } else { psk(c.psk, c.psk_id) }
+        let message = c.messages.len > 0 && c.suite.aead != AeadId.ExportOnly
+        if message {
+            let sealed = seal_single(c.suite, keys.public, c.info, sending, c.ikm_s, c.ikm_r) or return false
+            let opened = open_single(c.suite, sealed.enc, keys.private, c.info, receiving, c.ikm_s, sealed.ciphertext) or return false
+            if !same(opened, c.ikm_r) || single_error(c.suite, sealed, keys.private, cat([c.info, [1]]), receiving, c.ikm_s) != "Open" || sealed.enc.len != enc_length(kem) || sealed.ciphertext.len != c.ikm_r.len + 16 {
+                return false
+            }
+        }
+        let setup = setup_sender(c.suite, keys.public, c.info, sending) or return false
+        let opener = setup_recipient(c.suite, setup.enc, keys.private, c.info, receiving) or return false
+        let a = export(setup.context, c.info, 48) or return false
+        let b = export(opener, c.info, 48) or return false
+        let wrong_way = if c.suite.aead == AeadId.ExportOnly { "Unsupported" } else { open_error(setup.context, [], []) }
+        same(a, b) && seal_error(opener, [], []) == "Unsupported" && wrong_way == "Unsupported"
+    })
 }
 
-fn schedule_cases() -> ScheduleCase[] {
-    [
-        ScheduleCase {
-            label: "dhkem base aes-256-gcm"
-            kem: Kem.DhkemX25519
-            aead: AeadId.Aes256Gcm
-            info: "4f6465206f6e2061204772656369616e2055726e"
-            ikm_r: "dac33b0e9db1b59dbbea58d59a14e7b5896e9bdf98fad6891e99d1686492b9ee"
-            ikm_e: "2cd7c601cefb3d42a62b04b7a9041494c06c7843818e0ce28a8f704ae7ab20f9"
-            ikm_s: ""
-            psk: ""
-            psk_id: ""
-            shared_secret: "3101c54c3a4f87439eaac080699ed9bbcc726ffe44e860c0424ccb7e3e2ead7b"
-            key: "f50b0609186798729ed0564b36ef2ef8044f1f9d05636874d1f46c819c7a669f"
-            base_nonce: "151d9929e2449747889bc923"
-            exporter_secret: "86017151bbff6a1940e8abae2ac9e0e7032e33df1eaaecc02ca6259b130d62df"
+fn test_a_tampered_hybrid_encapsulation_sets_up_a_context_that_cannot_open(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 0, 1119), rand.between(mut r, 0, 7), i64(rand.next(mut r) >> 1) | 1] }
+    let _ = t.check_property(12, 405, gen, fn(c: i64[]) -> bool {
+        var r = rand.seeded(u64(c[2]))
+        let suite = Suite { kem: Kem.Mlkem768X25519, aead: AeadId.Aes256Gcm }
+        let keys = model_key_pair(suite.kem, random_bytes(mut r, 32, 32))
+        let setup = setup_sender_seeded(suite, keys.public, [], base(), random_bytes(mut r, 64, 64)) or return false
+        let sealed = seal(setup.context, [], bytes("message")) or return false
+        let enc = cat([setup.enc])
+        enc[c[0]] ^= u8(1) << u8(c[1])
+        let opener = setup_recipient(suite, enc, keys.private, [], base()) or return false
+        let shared = decap(suite.kem, enc, keys.private, []) or return false
+        let model = model_hybrid(keys.private)
+        let from_mlkem = mlkem.decapsulate(mlkem.Level.Kem768, model.mlkem_private, enc[0..1088]) or return false
+        let ct_x = enc[1088..]
+        let from_x25519 = x25519.shared(model.x25519_private, ct_x) or __make(32)
+        let want = hash.sum(sha3.sha3_256(), cat([from_mlkem, from_x25519, ct_x, model.x25519_public, bytes("\\.//^\\")]))
+        open_error(opener, [], sealed) == "Open" && same(shared, want)
+    })
+}
+
+enum Step {
+    Send(u8[], u8[])
+    Deliver
+    Tamper(i64)
+    Skip
+    Jump(i64)
+}
+
+struct Pending {
+    aad: u8[]
+    plaintext: u8[]
+    sealed: u8[]
+}
+
+fn any_step(mut r: rand.Rng) -> Step {
+    match rand.below(mut r, 9) {
+        0 | 1 | 2 => Step.Send(random_bytes(mut r, 0, 12), random_bytes(mut r, 0, 40))
+        3 | 4 | 5 => Step.Deliver
+        6 => Step.Tamper(rand.between(mut r, 0, 1000))
+        7 => Step.Skip
+        _ => Step.Jump(rand.between(mut r, 0, 3))
+    }
+}
+
+fn test_contexts_number_their_messages_in_order_up_to_the_sequence_limit(t: *testing.T) {
+    let suites = [Suite { kem: Kem.DhkemX25519, aead: AeadId.Aes256Gcm }, Suite { kem: Kem.DhkemX25519, aead: AeadId.ChaCha20Poly1305 }]
+    let _ = t.check_commands(80, 406, 30, any_step, fn(steps: Step[]) -> bool {
+        let suite = suites[steps.len % 2]
+        let keys = model_key_pair(suite.kem, bytes("a recipient keying material of thirty-two bytes or more"))
+        let ikm_e = bytes("an ephemeral keying material of thirty-two bytes")
+        let model = model_setup(suite, keys.public, [], [], [], [], ikm_e)
+        let setup = setup_sender_seeded(suite, keys.public, [], base(), ikm_e) or return false
+        let sender = setup.context
+        let receiver = setup_recipient(suite, setup.enc, keys.private, [], base()) or return false
+        let cipher = model_cipher(suite.aead, model.key)
+        var pending: Pending[] = []
+        var sent: u64 = 0
+        var received: u64 = 0
+        for step in steps {
+            match step {
+                Send(aad, plaintext) => {
+                    if sent == 0xffffffffffffffff {
+                        if seal_error(sender, aad, plaintext) != "Limit" {
+                            return false
+                        }
+                    } else {
+                        let sealed = seal(sender, aad, plaintext) or return false
+                        let expected = cipher.seal(model_nonce(model.base_nonce, sent), plaintext, aad)
+                        if !same(sealed, expected) {
+                            return false
+                        }
+                        pending.push(Pending { aad, plaintext, sealed })
+                        sent += 1
+                    }
+                }
+                Deliver => {
+                    if pending.len > 0 {
+                        let next = pending[0]
+                        if received == 0xffffffffffffffff {
+                            if open_error(receiver, next.aad, next.sealed) != "Limit" {
+                                return false
+                            }
+                        } else {
+                            let opened = open(receiver, next.aad, next.sealed) or return false
+                            if !same(opened, next.plaintext) {
+                                return false
+                            }
+                            received += 1
+                        }
+                        pending = pending[1..]
+                    }
+                }
+                Tamper(at) => {
+                    if pending.len > 0 {
+                        let next = pending[0]
+                        let bad = cat([next.sealed])
+                        bad[at % bad.len] ^= 0x80
+                        let want = if received == 0xffffffffffffffff { "Limit" } else { "Open" }
+                        if open_error(receiver, next.aad, bad) != want {
+                            return false
+                        }
+                    }
+                }
+                Skip => {
+                    if pending.len > 1 && received != 0xffffffffffffffff {
+                        if open_error(receiver, pending[1].aad, pending[1].sealed) != "Open" {
+                            return false
+                        }
+                    }
+                }
+                Jump(left) => {
+                    sent = 0xffffffffffffffff - u64(left)
+                    received = sent
+                    sender.seq = sent
+                    receiver.seq = sent
+                    pending = []
+                }
+            }
+            if sender.seq != sent || receiver.seq != received {
+                return false
+            }
         }
-        ScheduleCase {
-            label: "dhkem psk chacha20-poly1305"
-            kem: Kem.DhkemX25519
-            aead: AeadId.ChaCha20Poly1305
-            info: "4f6465206f6e2061204772656369616e2055726e"
-            ikm_r: "26b923eade72941c8a85b09986cdfa3f1296852261adedc52d58d2930269812b"
-            ikm_e: "35706a0b09fb26fb45c39c2f5079c709c7cf98e43afa973f14d88ece7e29c2e3"
-            ikm_s: ""
-            psk: "0247fd33b913760fa1fa51e1892d9f307fbe65eb171e8132c2af18555a738b82"
-            psk_id: "456e6e796e20447572696e206172616e204d6f726961"
-            shared_secret: "4be079c5e77779d0215b3f689595d59e3e9b0455d55662d1f3666ec606e50ea7"
-            key: "600d2fdb0313a7e5c86a9ce9221cd95bed069862421744cfb4ab9d7203a9c019"
-            base_nonce: "112e0465562045b7368653e7"
-            exporter_secret: "73b506dc8b6b4269027f80b0362def5cbb57ee50eed0c2873dac9181f453c5ac"
-        }
-        ScheduleCase {
-            label: "dhkem auth aes-256-gcm"
-            kem: Kem.DhkemX25519
-            aead: AeadId.Aes256Gcm
-            info: "4f6465206f6e2061204772656369616e2055726e"
-            ikm_r: "f59761a1e479c2a291b91a5af2b35dd2cace1b2042b570f88a16b226f6f30774"
-            ikm_e: "734369ab3061f71ee85e090fae308553cac8e7b3fbd45b4ba83d05e0cd05b1c4"
-            ikm_s: "87137373fe6b28a72534f38048b9467a614d3566fb3a16a50fcaf11c76051392"
-            psk: ""
-            psk_id: ""
-            shared_secret: "6579475ca739247fad60b7713b0077f1e966e0eaf6f95bff8fa41e446db4b226"
-            key: "db0218adcafe73ee2e320bd08146d232cedfbd45c7e43d1fae3f1c79dc179b40"
-            base_nonce: "41da94323642095905a34938"
-            exporter_secret: "ca56d3b4d84d60bc3cd4a0749adeb578ff9c19c9d49a5848632c23c5c912c5ea"
-        }
-        ScheduleCase {
-            label: "dhkem auth-psk chacha20-poly1305"
-            kem: Kem.DhkemX25519
-            aead: AeadId.ChaCha20Poly1305
-            info: "4f6465206f6e2061204772656369616e2055726e"
-            ikm_r: "f3304ddcf15848488271f12b75ecaf72301faabf6ad283654a14c398832eb184"
-            ikm_e: "49d6eac8c6c558c953a0a252929a818745bb08cd3d29e15f9f5db5eb2e7d4b84"
-            ikm_s: "20ade1d5203de1aadfb261c4700b6432e260d0d317be6ebbb8d7fffb1f86ad9d"
-            psk: "0247fd33b913760fa1fa51e1892d9f307fbe65eb171e8132c2af18555a738b82"
-            psk_id: "456e6e796e20447572696e206172616e204d6f726961"
-            shared_secret: "86a6c0ed17714f11d2951747e660857a5fd7616c933ef03207808b7a7123fe67"
-            key: "49c7e6d7d2d257aded2a746fe6a9bf12d4de8007c4862b1fdffe8c35fb65054c"
-            base_nonce: "abac79931e8c1bcb8a23960a"
-            exporter_secret: "7c6cc1bb98993cd93e2599322247a58fd41fdecd3db895fb4c5fd8d6bbe606b5"
-        }
-        ScheduleCase {
-            label: "dhkem auth-psk export-only"
-            kem: Kem.DhkemX25519
-            aead: AeadId.ExportOnly
-            info: "4f6465206f6e2061204772656369616e2055726e"
-            ikm_r: "4dfde6fadfe5cb50fced4034e84e6d3a104aa4bf2971360032c1c0580e286663"
-            ikm_e: "94efae91e96811a3a49fd1b20eb0344d68ead6ac01922c2360779aa172487f40"
-            ikm_s: "26c12fef8d71d13bbbf08ce8157a283d5e67ecf0f345366b0e90341911110f1b"
-            psk: "0247fd33b913760fa1fa51e1892d9f307fbe65eb171e8132c2af18555a738b82"
-            psk_id: "456e6e796e20447572696e206172616e204d6f726961"
-            shared_secret: "d69246bcd767e579b1eec80956d7e7dfbd2902dad920556f0de69bd54054a2d1"
-            key: ""
-            base_nonce: ""
-            exporter_secret: "695b1faa479c0e0518b6414c3b46e8ef5caea04c0a192246843765ae6a8a78e0"
-        }
-        ScheduleCase {
-            label: "mlkem768-x25519 base chacha20-poly1305"
-            kem: Kem.Mlkem768X25519
-            aead: AeadId.ChaCha20Poly1305
-            info: "34663634363532303666366532303631323034373732363536333639363136653230353537323665"
-            ikm_r: "c8575d137deab99ac98fb0873048c83c3a1f47ef5b409f609c0ca652f58c83e0"
-            ikm_e: "c82228383c9fb887f7d8b332c28262024eda5b6b0ecd2325fe662daffc0594fad4990e7c8d13812137d06ba7017453de675ab0388d418853617f3ca58cc5daf3"
-            ikm_s: ""
-            psk: ""
-            psk_id: ""
-            shared_secret: "e059d39125d1f09a7232413a13ec5cb18a37417675442c962700d59da46d105a"
-            key: "100a6260ae1a2660dd575fd4f8bf8ebddda22b8bdb0f1bca9fcb26c0aa12418e"
-            base_nonce: "b55542ef5c7fc75d075bbfde"
-            exporter_secret: "2838515658ae0c04e99391c0bad9a45613254bad20f7cdd80a70b25f71fec22d"
-        }
-    ]
+        true
+    })
 }

@@ -1,16 +1,225 @@
+import std/io
+import std/rand
+import std/slices
 import std/testing
-import std/text
 
-fn test_wipe_zeroes_the_round_keys(t: *testing.T) {
-    let key = aes_key(testing.hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")) or return t.fatal("the 256-bit key was refused")
-    let block = testing.hex("00112233445566778899aabbccddeeff")
-    let out = testing.hex("00000000000000000000000000000000")
-    encrypt_block_into(key, block, 0, out, 0)
-    t.equal(text.encode_hex(out), "8ea2b7ca516745bfeafc49904b496089")
-    aes_wipe(key)
-    for w in key.rk {
-        t.equal(w, 0)
+const runs = 200
+
+fn gf_mul(a: u8, b: u8) -> u8 {
+    var x = u32(a)
+    var y = u32(b)
+    var p: u32 = 0
+    for _ in 0..8 {
+        if (y & 1) != 0 {
+            p ^= x
+        }
+        x = x << 1
+        if (x & 0x100) != 0 {
+            x ^= 0x11b
+        }
+        y = y >> 1
     }
-    encrypt_block_into(key, block, 0, out, 0)
-    t.not_equal(text.encode_hex(out), "8ea2b7ca516745bfeafc49904b496089")
+    u8(p)
+}
+
+fn gf_inverse(a: u8) -> u8 {
+    var result: u8 = 1
+    for _ in 0..254 {
+        result = gf_mul(result, a)
+    }
+    result
+}
+
+fn rotate8(b: u8, n: u8) -> u8 {
+    (b << n) | (b >> (8 - n))
+}
+
+fn model_sbox() -> u8[] {
+    var out: u8[] = []
+    for x in 0..256 {
+        let b = gf_inverse(u8(x))
+        out.push(b ^ rotate8(b, 1) ^ rotate8(b, 2) ^ rotate8(b, 3) ^ rotate8(b, 4) ^ 0x63)
+    }
+    out
+}
+
+fn model_round_keys(key: u8[], sbox: u8[]) -> u8[] {
+    let nk = key.len / 4
+    let rounds = nk + 6
+    var w = slices.clone(key)
+    var rcon: u8 = 1
+    var i = nk
+    for w.len < 16 * (rounds + 1) {
+        let last = w[w.len - 4..]
+        var temp: u8[] = [last[0], last[1], last[2], last[3]]
+        if i % nk == 0 {
+            temp = [sbox[last[1]] ^ rcon, sbox[last[2]], sbox[last[3]], sbox[last[0]]]
+            rcon = gf_mul(rcon, 2)
+        } else if nk == 8 && i % nk == 4 {
+            temp = [sbox[last[0]], sbox[last[1]], sbox[last[2]], sbox[last[3]]]
+        }
+        let base = w.len - 4 * nk
+        for j in 0..4 {
+            w.push(w[base + j] ^ temp[j])
+        }
+        i += 1
+    }
+    w
+}
+
+fn add_round_key(s: u8[], rk: u8[], round: i64) -> u8[] {
+    var out: u8[] = []
+    for i in 0..16 {
+        out.push(s[i] ^ rk[16 * round + i])
+    }
+    out
+}
+
+fn sub_bytes(s: u8[], sbox: u8[]) -> u8[] {
+    var out: u8[] = []
+    for b in s {
+        out.push(sbox[b])
+    }
+    out
+}
+
+fn shift_rows(s: u8[]) -> u8[] {
+    var out: u8[] = []
+    for c in 0..4 {
+        for r in 0..4 {
+            out.push(s[r + 4 * ((c + r) % 4)])
+        }
+    }
+    out
+}
+
+fn mix_columns(s: u8[]) -> u8[] {
+    var out: u8[] = []
+    for c in 0..4 {
+        let a = s[4 * c..4 * c + 4]
+        out.push(gf_mul(a[0], 2) ^ gf_mul(a[1], 3) ^ a[2] ^ a[3])
+        out.push(a[0] ^ gf_mul(a[1], 2) ^ gf_mul(a[2], 3) ^ a[3])
+        out.push(a[0] ^ a[1] ^ gf_mul(a[2], 2) ^ gf_mul(a[3], 3))
+        out.push(gf_mul(a[0], 3) ^ a[1] ^ a[2] ^ gf_mul(a[3], 2))
+    }
+    out
+}
+
+fn model_encrypt_with(sbox: u8[], rk: u8[], rounds: i64, block: u8[]) -> u8[] {
+    var s = add_round_key(block, rk, 0)
+    for round in 1..rounds + 1 {
+        s = shift_rows(sub_bytes(s, sbox))
+        if round < rounds {
+            s = mix_columns(s)
+        }
+        s = add_round_key(s, rk, round)
+    }
+    s
+}
+
+struct ModelKey {
+    sbox: u8[]
+    rk: u8[]
+    rounds: i64
+}
+
+fn model_key(key: u8[]) -> ModelKey {
+    let sbox = model_sbox()
+    ModelKey { sbox, rk: model_round_keys(key, sbox), rounds: key.len / 4 + 6 }
+}
+
+fn model_encrypt(k: ModelKey, block: u8[]) -> u8[] {
+    model_encrypt_with(k.sbox, k.rk, k.rounds, block)
+}
+
+fn random_bytes(mut r: rand.Rng, n: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..n {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+struct BlockCase {
+    key: u8[]
+    block: u8[]
+}
+
+fn random_block_case(mut r: rand.Rng) -> BlockCase {
+    let size = rand.pick(mut r, [16, 24, 32]) ?? 16
+    BlockCase { key: random_bytes(mut r, size), block: random_bytes(mut r, 16) }
+}
+
+fn test_encrypt_block_agrees_with_a_byte_oriented_model(t: *testing.T) {
+    let _ = t.check_property(60, 61, random_block_case, fn(c: BlockCase) -> bool {
+        let a = aes_key(c.key) or return false
+        slices.equal(encrypt_block(a, c.block), model_encrypt(model_key(c.key), c.block))
+    })
+}
+
+fn accepts(n: i64, strict: bool) -> bool {
+    let key: u8[] = __make(n)
+    if strict {
+        let _ = aes(key) or return false
+        return true
+    }
+    let _ = aes_key(key) or return false
+    true
+}
+
+fn test_key_lengths_are_accepted_as_documented(t: *testing.T) {
+    let _ = t.check_ints(runs, 63, 0, 48, fn(n: i64) -> bool {
+        accepts(n, false) == (n == 16 || n == 24 || n == 32) && accepts(n, true) == (n == 16 || n == 32)
+    })
+}
+
+fn test_decrypt_block_inverts_encrypt_block_both_ways(t: *testing.T) {
+    let _ = t.check_property(runs, 64, random_block_case, fn(c: BlockCase) -> bool {
+        let a = aes_key(c.key) or return false
+        let inverse = aes_inverse(a)
+        slices.equal(decrypt_block(inverse, encrypt_block(a, c.block)), c.block) && slices.equal(encrypt_block(a, decrypt_block(inverse, c.block)), c.block)
+    })
+}
+
+fn test_block_into_at_any_offset_matches_the_block_functions(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> BlockCase {
+        let c = random_block_case(mut r)
+        BlockCase { key: c.key, block: random_bytes(mut r, rand.between(mut r, 16, 48)) }
+    }
+    let _ = t.check_property(runs, 65, gen, fn(c: BlockCase) -> bool {
+        let a = aes_key(c.key) or return false
+        let inverse = aes_inverse(a)
+        let from = c.block.len - 16
+        let plain = c.block[from..]
+        let out = slices.clone(c.block)
+        encrypt_block_into(a, c.block, from, out, 0)
+        let sealed = slices.equal(out[..16], encrypt_block(a, plain)) && slices.equal(out[16..], c.block[16..])
+        let back = slices.clone(out)
+        decrypt_block_into(inverse, back, 0, back, 0)
+        let opened = slices.equal(back[..16], plain)
+        let aliased = slices.clone(c.block)
+        encrypt_block_into(a, aliased, from, aliased, from)
+        sealed && opened && slices.equal(aliased[from..], encrypt_block(a, plain))
+    })
+}
+
+fn test_a_wiped_key_encrypts_with_zero_round_keys(t: *testing.T) {
+    let _ = t.check_property(40, 66, random_block_case, fn(c: BlockCase) -> bool {
+        let a = aes_key(c.key) or return false
+        aes_wipe(a)
+        let rounds = c.key.len / 4 + 6
+        let zeros: u8[] = __make(16 * (rounds + 1))
+        a.rk.all(fn(w) { w == 0 }) && slices.equal(encrypt_block(a, c.block), model_encrypt_with(model_sbox(), zeros, rounds, c.block))
+    })
+}
+
+fn test_round_keys_begin_with_the_key_words(t: *testing.T) {
+    let _ = t.check_property(runs, 67, random_block_case, fn(c: BlockCase) -> bool {
+        let a = aes_key(c.key) or return false
+        var ok = a.rk.len == 4 * (c.key.len / 4 + 7)
+        for i in 0..c.key.len / 4 {
+            ok = ok && a.rk[i] == io.u32_be(c.key, 4 * i)
+        }
+        ok
+    })
 }

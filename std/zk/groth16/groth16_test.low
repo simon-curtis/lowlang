@@ -1,29 +1,706 @@
+import std/big
+import std/crypto/nistec
 import std/crypto/pairing
+import std/rand
 import std/testing
+import std/text
 
-fn cube_circuit(c: *pairing.Curve, x: u64) -> *Builder {
-    let b = builder(c)
-    let out = b.input([x * x * x + x + 5])
-    let w = b.secret([x])
-    let square = b.product(w, w)
-    let cube = b.product(square, w)
-    b.constrain([b.term(cube), b.term(w), b.scaled(one(), 5)], [b.term(one())], [b.term(out)])
-    b
+fn limbs_int(limbs: u64[]) -> big.Int {
+    var out = big.zero()
+    var i = limbs.len - 1
+    for i >= 0 {
+        out = big.add(big.shl(out, 64), big.from_u64(limbs[i]))
+        i -= 1
+    }
+    out
 }
 
-fn refusal(c: *pairing.Curve, pk: ProvingKey, s: System, assignment: u64[][]) -> Error? {
-    prove(c, pk, s, assignment) catch { e => return e }
-    none
+fn int_limbs(x: big.Int, count: i64) -> u64[] {
+    let out: u64[] = __make(count)
+    var rest = x
+    for i in 0..count {
+        out[i] = big.to_u64(big.bit_and(rest, big.from_u64(0xFFFFFFFFFFFFFFFF))) or 0
+        rest = big.shr(rest, 64)
+    }
+    out
 }
 
-fn test_refusals(t: *testing.T) {
-    let c = pairing.bn254()
-    let b = cube_circuit(c, 3)
-    let s = b.system()
-    let pk = setup(c, s) or return t.fatal("setup")
-    let assignment = b.assignment()
-    t.is_true(refusal(c, pk, s, assignment[1..]) == Assignment)
-    let other = builder(c)
-    other.input([1])
-    t.is_true(refusal(c, pk, other.system(), other.assignment()) == Key)
+fn order(f: *nistec.Field) -> big.Int {
+    limbs_int(f.m)
+}
+
+fn reduce(f: *nistec.Field, x: big.Int) -> big.Int {
+    big.modulo(x, order(f)) or big.zero()
+}
+
+fn value(f: *nistec.Field, mont: u64[]) -> big.Int {
+    let plain = nistec.element(f)
+    nistec.from_mont(f, plain, mont)
+    limbs_int(plain)
+}
+
+fn mont(f: *nistec.Field, x: big.Int) -> u64[] {
+    let out = int_limbs(reduce(f, x), f.m.len)
+    nistec.to_mont(f, out, out)
+    out
+}
+
+fn fpow(f: *nistec.Field, a: big.Int, e: big.Int) -> big.Int {
+    big.modpow(reduce(f, a), e, order(f)) or big.zero()
+}
+
+fn finv(f: *nistec.Field, a: big.Int) -> big.Int {
+    big.mod_inverse(reduce(f, a), order(f)) or big.zero()
+}
+
+fn scalar_field() -> *nistec.Field {
+    pairing.bn254().fr
+}
+
+fn trailing_zero_bits(x: big.Int) -> i64 {
+    var n = 0
+    for !big.bit(x, n) {
+        n += 1
+    }
+    n
+}
+
+fn test_two_adic_roots_have_exact_order(t: *testing.T) {
+    let _ = t.check_ints(2, 951, 0, 1, fn(which: i64) -> bool {
+        let f = if which == 0 { pairing.bn254().fr } else { pairing.bls12_381().fr }
+        let m = order(f)
+        let s = trailing_zero_bits(big.sub(m, big.one()))
+        let root = value(f, two_adic_root(f))
+        two_adicity(f.m) == s && big.equal(fpow(f, root, big.shl(big.one(), s)), big.one()) && big.equal(fpow(f, root, big.shl(big.one(), s - 1)), big.sub(m, big.one()))
+    })
+}
+
+fn test_domains_are_the_smallest_power_of_two_subgroup(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 { if rand.chance(mut r, 0.1) { rand.pick(mut r, [1 << 27, (1 << 27) + 1, 1 << 28, 1 << 40]) ?? 1 } else { rand.between(mut r, 1, 300) } }
+    let _ = t.check_property(300, 952, gen, fn(count: i64) -> bool {
+        let f = scalar_field()
+        let m = order(f)
+        var log = 0
+        for (1 << log) < count {
+            log += 1
+        }
+        let s = trailing_zero_bits(big.sub(m, big.one()))
+        match domain(f, count) {
+            some(d) => {
+                let n = big.from_i64(d.size)
+                let root = value(f, d.root)
+                let shift = value(f, d.shift)
+                let minus_one = big.sub(m, big.one())
+                let half_ok = d.size < 2 || big.equal(fpow(f, root, big.from_i64(d.size / 2)), minus_one)
+                log + 1 <= s && log2_ceiling(count) == log && d.log == log && d.size == 1 << log && big.equal(fpow(f, root, n), big.one()) && half_ok && big.equal(reduce(f, big.mul(shift, shift)), root) && big.equal(fpow(f, shift, n), minus_one) && big.equal(reduce(f, big.mul(value(f, d.root_inverse), root)), big.one()) && big.equal(reduce(f, big.mul(value(f, d.size_inverse), n)), big.one())
+            }
+            none => log + 1 > s
+        }
+    })
+}
+
+fn random_values(mut r: rand.Rng, f: *nistec.Field, n: i64) -> big.Int[] {
+    var out: big.Int[] = []
+    for _ in 0..n {
+        out.push(reduce(f, big.from_u64(rand.next(mut r))))
+    }
+    out
+}
+
+fn monts(f: *nistec.Field, xs: big.Int[]) -> u64[][] {
+    var out: u64[][] = []
+    for x in xs {
+        out.push(mont(f, x))
+    }
+    out
+}
+
+fn evaluations(f: *nistec.Field, coefficients: big.Int[], points: big.Int[]) -> big.Int[] {
+    var out: big.Int[] = []
+    for x in points {
+        var sum = big.zero()
+        var power = big.one()
+        for c in coefficients {
+            sum = reduce(f, big.add(sum, big.mul(c, power)))
+            power = reduce(f, big.mul(power, x))
+        }
+        out.push(sum)
+    }
+    out
+}
+
+fn matches(f: *nistec.Field, got: u64[][], want: big.Int[]) -> bool {
+    if got.len != want.len {
+        return false
+    }
+    for i in 0..got.len {
+        if !big.equal(value(f, got[i]), want[i]) {
+            return false
+        }
+    }
+    true
+}
+
+struct Values {
+    log: i64
+    xs: big.Int[]
+}
+
+fn any_values(mut r: rand.Rng) -> Values {
+    let log = rand.between(mut r, 0, 5)
+    Values { log, xs: random_values(mut r, scalar_field(), 1 << log) }
+}
+
+fn test_transforms_evaluate_on_the_subgroup_and_its_odd_coset(t: *testing.T) {
+    let _ = t.check_property(60, 953, any_values, fn(v: Values) -> bool {
+        let f = scalar_field()
+        let d = domain(f, 1 << v.log) ?? return false
+        let root = value(f, d.root)
+        let shift = value(f, d.shift)
+        var subgroup: big.Int[] = []
+        var coset: big.Int[] = []
+        var x = big.one()
+        for _ in 0..d.size {
+            subgroup.push(x)
+            coset.push(reduce(f, big.mul(x, shift)))
+            x = reduce(f, big.mul(x, root))
+        }
+        let forward = monts(f, v.xs)
+        evaluate(f, d, forward)
+        let back = monts(f, v.xs)
+        evaluate(f, d, back)
+        interpolate(f, d, back)
+        let odd = monts(f, evaluations(f, v.xs, subgroup))
+        to_odd_points(f, d, odd)
+        matches(f, forward, evaluations(f, v.xs, subgroup)) && matches(f, back, v.xs) && matches(f, odd, evaluations(f, v.xs, coset))
+    })
+}
+
+fn test_inversion_and_bit_reversal_act_elementwise(t: *testing.T) {
+    let _ = t.check_property(200, 954, any_values, fn(v: Values) -> bool {
+        let f = scalar_field()
+        var nonzero: big.Int[] = []
+        for x in v.xs {
+            nonzero.push(if big.is_zero(x) { big.one() } else { x })
+        }
+        let inverted = monts(f, nonzero)
+        invert_all(f, inverted)
+        var inverses: big.Int[] = []
+        for x in nonzero {
+            inverses.push(finv(f, x))
+        }
+        let permuted = monts(f, v.xs)
+        bit_reverse(permuted, v.log)
+        var reversed: big.Int[] = []
+        for i in 0..v.xs.len {
+            var j = 0
+            for b in 0..v.log {
+                if (i >> b) & 1 == 1 {
+                    j += 1 << (v.log - 1 - b)
+                }
+            }
+            reversed.push(v.xs[j])
+        }
+        matches(f, inverted, inverses) && matches(f, permuted, reversed)
+    })
+}
+
+struct Basis {
+    log: i64
+    tau: big.Int
+    odd: bool
+}
+
+fn test_lagrange_basis_matches_the_product_formula(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Basis { Basis { log: rand.between(mut r, 0, 4), tau: reduce(scalar_field(), big.from_u64(rand.next(mut r))), odd: rand.chance(mut r, 0.5) } }
+    let _ = t.check_property(100, 955, gen, fn(b: Basis) -> bool {
+        let f = scalar_field()
+        let d = domain(f, 1 << b.log) ?? return false
+        let total = if b.odd { 2 * d.size } else { d.size }
+        let generator = if b.odd { value(f, d.shift) } else { value(f, d.root) }
+        var all: big.Int[] = []
+        var x = big.one()
+        for _ in 0..total {
+            all.push(x)
+            x = reduce(f, big.mul(x, generator))
+        }
+        let first = if b.odd { d.shift } else { f.one }
+        let got = lagrange(f, mont(f, b.tau), first, d.root, d.size, total)
+        var want: big.Int[] = []
+        for j in 0..d.size {
+            let at = if b.odd { 2 * j + 1 } else { j }
+            var product = big.one()
+            for k in 0..total {
+                if k != at {
+                    product = reduce(f, big.mul(product, big.mul(big.sub(b.tau, all[k]), finv(f, big.sub(all[at], all[k])))))
+                }
+            }
+            want.push(product)
+        }
+        matches(f, got, want)
+    })
+}
+
+struct Circuit {
+    bn: bool
+    inputs: big.Int[]
+    secrets: big.Int[]
+    links: i64[]
+    weights: i64[]
+}
+
+fn any_circuit(mut r: rand.Rng) -> Circuit {
+    let f = scalar_field()
+    var links: i64[] = []
+    var weights: i64[] = []
+    for _ in 0..rand.between(mut r, 1, 6) {
+        links.push(rand.below(mut r, 1000))
+        weights.push(rand.between(mut r, -9, 9))
+    }
+    Circuit { bn: rand.chance(mut r, 0.75), inputs: random_values(mut r, f, rand.between(mut r, 0, 3)), secrets: random_values(mut r, f, rand.between(mut r, 1, 3)), links, weights }
+}
+
+struct Built {
+    builder: *Builder
+    curve: *pairing.Curve
+    publics: Variable[]
+}
+
+fn build(c: Circuit) -> Built {
+    let curve = if c.bn { pairing.bn254() } else { pairing.bls12_381() }
+    let f = curve.fr
+    let b = builder(curve)
+    var wires: Variable[] = [one()]
+    var values: big.Int[] = [big.one()]
+    var products: big.Int[] = []
+    for s in c.secrets {
+        wires.push(b.secret(int_limbs(reduce(f, s), f.m.len)))
+        values.push(reduce(f, s))
+    }
+    for i in 0..c.links.len {
+        let x = c.links[i] % wires.len
+        let y = c.links[i] / 7 % wires.len
+        wires.push(b.product(wires[x], wires[y]))
+        let p = reduce(f, big.mul(values[x], values[y]))
+        values.push(p)
+        products.push(p)
+    }
+    var publics: Variable[] = []
+    for i in 0..c.inputs.len {
+        let k = c.weights[i % c.weights.len]
+        let source = c.links[i % c.links.len] % values.len
+        let out = reduce(f, big.mul(big.from_i64(k), values[source]))
+        let v = b.input(int_limbs(out, f.m.len))
+        publics.push(v)
+        b.constrain([b.scaled(wires[source], k)], [b.term(one())], [b.term(v)])
+    }
+    Built { builder: b, curve, publics }
+}
+
+fn entry_sum(f: *nistec.Field, entries: Entry[], z: big.Int[]) -> big.Int {
+    var sum = big.zero()
+    for e in entries {
+        sum = reduce(f, big.add(sum, big.mul(value(f, e.coefficient), z[e.at])))
+    }
+    sum
+}
+
+fn test_builders_record_satisfied_rank_one_constraints(t: *testing.T) {
+    let _ = t.check_property(100, 956, any_circuit, fn(c: Circuit) -> bool {
+        let built = build(c)
+        let b = built.builder
+        let f = built.curve.fr
+        let s = b.system()
+        let z = b.assignment()
+        var values: big.Int[] = []
+        for x in z {
+            values.push(limbs_int(x))
+        }
+        var satisfied = true
+        for row in s.rows {
+            satisfied = satisfied && big.equal(reduce(f, big.mul(entry_sum(f, row.a, values), entry_sum(f, row.b, values))), entry_sum(f, row.c, values))
+        }
+        let inputs = b.inputs_of()
+        var inputs_ok = inputs.len == c.inputs.len
+        for i in 0..inputs.len {
+            inputs_ok = inputs_ok && big.equal(limbs_int(inputs[i]), values[1 + i])
+        }
+        let negative = b.scaled(one(), -3)
+        s.inputs == c.inputs.len && s.variables == 1 + c.inputs.len + c.secrets.len + c.links.len && s.rows.len == c.links.len + c.inputs.len && z.len == s.variables && big.equal(values[0], big.one()) && satisfied && inputs_ok && big.equal(value(f, negative.coefficient), big.sub(order(f), big.from_i64(3)))
+    })
+}
+
+fn prove_refusal(c: *pairing.Curve, pk: ProvingKey, s: System, assignment: u64[][]) -> str {
+    let _ = prove(c, pk, s, assignment) catch {
+        e => return "{e}"
+    }
+    "ok"
+}
+
+fn test_honest_proofs_verify_and_altered_statements_do_not(t: *testing.T) {
+    let _ = t.check_property(4, 957, any_circuit, fn(c: Circuit) -> bool {
+        let built = build(c)
+        let curve = built.curve
+        let b = built.builder
+        let s = b.system()
+        let pk = setup(curve, s) or return false
+        let z = b.assignment()
+        let proof = prove(curve, pk, s, z) or return false
+        let inputs = b.inputs_of()
+        let vk = pk.verifying
+        var wrong_inputs: u64[][] = []
+        for x in inputs {
+            wrong_inputs.push(x)
+        }
+        wrong_inputs.push([1])
+        var altered = true
+        if inputs.len > 0 {
+            var copy: u64[][] = []
+            for x in inputs {
+                copy.push(x)
+            }
+            copy[0] = int_limbs(reduce(curve.fr, big.add(limbs_int(inputs[0]), big.one())), curve.fr.m.len)
+            altered = !verify(curve, vk, copy, proof) && !verify(curve, vk, inputs[1..], proof)
+        }
+        let swapped = Proof { a: proof.c, b: proof.b, c: proof.a }
+        let shifted = Proof { a: pairing.add(curve, proof.a, curve.g1), b: proof.b, c: proof.c }
+        let second = prove(curve, pk, s, z) or return false
+        let rerandomised = !pairing.equal(curve, second.a, proof.a) && verify(curve, vk, inputs, second)
+        let over = int_limbs(order(curve.fr), curve.fr.m.len)
+        var with_over: u64[][] = [over]
+        for x in inputs {
+            with_over.push(x)
+        }
+        let over_ok = inputs.len == 0 || !verify(curve, vk, with_over[..inputs.len], proof)
+        verify(curve, vk, inputs, proof) && altered && !verify(curve, vk, wrong_inputs, proof) && !verify(curve, vk, inputs, swapped) && !verify(curve, vk, inputs, shifted) && rerandomised && over_ok
+    })
+}
+
+fn test_proving_refuses_bad_assignments_and_keys(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Circuit {
+        let c = any_circuit(mut r)
+        Circuit { bn: true, inputs: c.inputs, secrets: c.secrets, links: c.links, weights: c.weights }
+    }
+    let _ = t.check_property(3, 958, gen, fn(c: Circuit) -> bool {
+        let built = build(c)
+        let curve = built.curve
+        let f = curve.fr
+        let b = built.builder
+        let s = b.system()
+        let pk = setup(curve, s) or return false
+        let z = b.assignment()
+        var broken: u64[][] = []
+        for x in z {
+            broken.push(x)
+        }
+        let last = broken.len - 1
+        broken[last] = int_limbs(reduce(f, big.add(limbs_int(z[last]), big.one())), f.m.len)
+        var unit: u64[][] = []
+        for x in z {
+            unit.push(x)
+        }
+        unit[0] = [2]
+        var over: u64[][] = []
+        for x in z {
+            over.push(x)
+        }
+        over[last] = int_limbs(order(f), f.m.len)
+        var long_limbs: u64[][] = []
+        for x in z {
+            long_limbs.push(x)
+        }
+        long_limbs[last] = __make(f.m.len + 1)
+        let other = builder(curve)
+        let _ = other.input([1])
+        let assignment_errors = prove_refusal(curve, pk, s, z[1..]) == "Assignment" && prove_refusal(curve, pk, s, unit) == "Assignment" && prove_refusal(curve, pk, s, over) == "Assignment" && prove_refusal(curve, pk, s, long_limbs) == "Assignment"
+        prove_refusal(curve, pk, s, z) == "ok" && prove_refusal(curve, pk, s, broken) == "Unsatisfied" && assignment_errors && prove_refusal(curve, pk, other.system(), other.assignment()) == "Key"
+    })
+}
+
+fn same_system(f: *nistec.Field, a: System, b: System) -> bool {
+    if a.inputs != b.inputs || a.variables != b.variables || a.rows.len != b.rows.len {
+        return false
+    }
+    for i in 0..a.rows.len {
+        for pair in [[a.rows[i].a, b.rows[i].a], [a.rows[i].b, b.rows[i].b], [a.rows[i].c, b.rows[i].c]] {
+            if pair[0].len != pair[1].len {
+                return false
+            }
+            for k in 0..pair[0].len {
+                if pair[0][k].at != pair[1][k].at || !big.equal(value(f, pair[0][k].coefficient), value(f, pair[1][k].coefficient)) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+fn test_iden3_files_round_trip(t: *testing.T) {
+    let _ = t.check_property(100, 959, any_circuit, fn(c: Circuit) -> bool {
+        let built = build(c)
+        let curve = built.curve
+        let f = curve.fr
+        let s = built.builder.system()
+        let z = built.builder.assignment()
+        let r1cs = write_r1cs(curve, s)
+        let wtns = write_witness(curve, z)
+        let read = read_r1cs(curve, r1cs) or return false
+        let witness = read_witness(curve, wtns) or return false
+        var same_witness = witness.len == z.len
+        for i in 0..z.len {
+            same_witness = same_witness && big.equal(limbs_int(witness[i]), limbs_int(z[i]))
+        }
+        let other = if c.bn { pairing.bls12_381() } else { pairing.bn254() }
+        let wrong_curve = r1cs_outcome(other, r1cs)
+        let header = r1cs[..12]
+        same_system(f, read, s) && same_witness && wrong_curve == "Curve" && r1cs.len > 12 && header[0] == 'r' && header[4] == 1 && header[8] == 2
+    })
+}
+
+fn r1cs_outcome(c: *pairing.Curve, data: u8[]) -> str {
+    let s = read_r1cs(c, data) catch {
+        e => return "{e}"
+    }
+    let again = read_r1cs(c, write_r1cs(c, s)) or return "unstable"
+    if same_system(c.fr, s, again) { "ok" } else { "unstable" }
+}
+
+fn witness_outcome(c: *pairing.Curve, data: u8[]) -> str {
+    let w = read_witness(c, data) catch {
+        e => return "{e}"
+    }
+    let again = read_witness(c, write_witness(c, w)) or return "unstable"
+    if again.len == w.len { "ok" } else { "unstable" }
+}
+
+fn test_iden3_readers_refuse_or_round_trip_any_bytes(t: *testing.T) {
+    let curve = pairing.bn254()
+    var seeds: u8[][] = []
+    var r = rand.seeded(960)
+    for _ in 0..3 {
+        let built = build(any_circuit(mut r))
+        seeds.push(write_r1cs(curve, built.builder.system()))
+        seeds.push(write_witness(curve, built.builder.assignment()))
+    }
+    let _ = t.check_bytes(3000, 961, 600, seeds, fn(data: u8[]) -> bool {
+        let a = r1cs_outcome(curve, data)
+        let b = witness_outcome(curve, data)
+        a != "unstable" && b != "unstable"
+    })
+}
+
+fn json_outcome(c: *pairing.Curve, text: str) -> str {
+    let _ = proof_from_json(c, text) catch {
+        e => return "{e}"
+    }
+    "ok"
+}
+
+fn key_outcome(c: *pairing.Curve, text: str) -> str {
+    let _ = verifying_key_from_json(c, text) catch {
+        e => return "{e}"
+    }
+    "ok"
+}
+
+fn test_snarkjs_json_round_trips_and_refuses_altered_documents(t: *testing.T) {
+    let _ = t.check_property(3, 962, any_circuit, fn(c: Circuit) -> bool {
+        let built = build(c)
+        let curve = built.curve
+        let s = built.builder.system()
+        let pk = setup(curve, s) or return false
+        let proof = prove(curve, pk, s, built.builder.assignment()) or return false
+        let inputs = built.builder.inputs_of()
+        let proof_text = proof_to_json(curve, proof)
+        let key_text = verifying_key_to_json(curve, pk.verifying)
+        let public_text = public_to_json(inputs)
+        let proof_back = proof_from_json(curve, proof_text) or return false
+        let key_back = verifying_key_from_json(curve, key_text) or return false
+        let inputs_back = public_from_json(curve, public_text) or return false
+        let infinity = Proof { a: pairing.g1_infinity(curve), b: pairing.g2_infinity(curve), c: pairing.g1_infinity(curve) }
+        let infinity_back = proof_from_json(curve, proof_to_json(curve, infinity)) or return false
+        let other = if c.bn { pairing.bls12_381() } else { pairing.bn254() }
+        let name = if c.bn { "bn128" } else { "bls12381" }
+        let refusals = json_outcome(other, proof_text) == "Curve" && json_outcome(curve, text_replace(proof_text, "groth16", "plonk")) == "Malformed" && json_outcome(curve, "[") == "Malformed" && key_outcome(curve, text_replace(key_text, "\"nPublic\": {inputs.len}", "\"nPublic\": {inputs.len + 1}")) == "Malformed" && json_outcome(curve, text_replace(proof_text, "\"1\"", "\"2\"")) == "Malformed" && public_outcome(curve, "[\"x\"]") == "Malformed" && public_outcome(curve, "[\"{big.to_str(order(curve.fr), 10)}\"]") == "Malformed"
+        verify(curve, key_back, inputs_back, proof_back) && pairing.is_infinity(infinity_back.a) && pairing.is_infinity(infinity_back.b) && text_contains(proof_text, name) && refusals
+    })
+}
+
+fn public_outcome(c: *pairing.Curve, text: str) -> str {
+    let _ = public_from_json(c, text) catch {
+        e => return "{e}"
+    }
+    "ok"
+}
+
+fn text_contains(s: str, part: str) -> bool {
+    for i in 0..s.len - part.len + 1 {
+        if s[i..i + part.len] == part {
+            return true
+        }
+    }
+    false
+}
+
+fn text_replace(s: str, old: str, new: str) -> str {
+    for i in 0..s.len - old.len + 1 {
+        if s[i..i + old.len] == old {
+            return "{s[..i]}{new}{s[i + old.len..]}"
+        }
+    }
+    s
+}
+
+fn read_le(data: u8[], at: i64, width: i64) -> i64 {
+    var out = 0
+    for i in 0..width {
+        out += i64(data[at + i]) << (8 * i)
+    }
+    out
+}
+
+fn write_le(data: u8[], at: i64, width: i64, value: i64) {
+    for i in 0..width {
+        data[at + i] = u8((value >> (8 * i)) & 255)
+    }
+}
+
+fn last_section_header(data: u8[]) -> i64 {
+    var at = 12
+    var last = at
+    for _ in 0..read_le(data, 8, 4) {
+        last = at
+        at += 12 + read_le(data, at + 4, 8)
+    }
+    last
+}
+
+fn with_section(data: u8[], kind: i64) -> u8[] {
+    var out: u8[] = []
+    for b in data {
+        out.push(b)
+    }
+    write_le(out, 8, 4, read_le(data, 8, 4) + 1)
+    for b in [u8(kind), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+        out.push(b)
+    }
+    out
+}
+
+fn cut_last_section(data: u8[], cut: i64) -> u8[] {
+    var out: u8[] = []
+    for b in data[..data.len - cut] {
+        out.push(b)
+    }
+    let header = last_section_header(data)
+    write_le(out, header + 4, 8, read_le(data, header + 4, 8) - cut)
+    out
+}
+
+struct Damage {
+    circuit: Circuit
+    kind: i64
+    section: i64
+    cut: i64
+    extra: i64
+}
+
+fn test_iden3_readers_skip_unknown_sections_and_refuse_cut_or_inconsistent_ones(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Damage { Damage { circuit: any_circuit(mut r), kind: rand.below(mut r, 4), section: rand.pick(mut r, [3, 6, 7, 99, 1 << 20]) ?? 3, cut: rand.between(mut r, 1, 40), extra: rand.between(mut r, 0, 3) } }
+    let _ = t.check_property(120, 963, gen, fn(d: Damage) -> bool {
+        let built = build(d.circuit)
+        let curve = built.curve
+        let s = built.builder.system()
+        let r1cs = write_r1cs(curve, s)
+        let wtns = write_witness(curve, built.builder.assignment())
+        match d.kind {
+            0 => {
+                let read = read_r1cs(curve, with_section(r1cs, d.section)) or return false
+                let witness = read_witness(curve, with_section(wtns, d.section)) or return false
+                same_system(curve.fr, read, s) && witness.len == s.variables
+            }
+            1 => r1cs_outcome(curve, with_section(r1cs, 4 + d.extra % 2)) == "Unsupported"
+            2 => {
+                let r1cs_cut = d.cut % read_le(r1cs, last_section_header(r1cs) + 4, 8) + 1
+                let wtns_cut = d.cut % read_le(wtns, last_section_header(wtns) + 4, 8) + 1
+                r1cs_outcome(curve, cut_last_section(r1cs, r1cs_cut)) == "Malformed" && witness_outcome(curve, cut_last_section(wtns, wtns_cut)) == "Malformed"
+            }
+            _ => {
+                let changed = with_section(r1cs, 3)
+                let wires = read_le(changed, 60, 4)
+                write_le(changed, 68, 4, wires - read_le(changed, 64, 4) + d.extra)
+                r1cs_outcome(curve, changed) == "Malformed" && r1cs_outcome(curve, r1cs) == "ok"
+            }
+        }
+    })
+}
+
+fn quoted(items: str[]) -> str {
+    var parts: str[] = []
+    for item in items {
+        parts.push("\"{item}\"")
+    }
+    "[{text.join(parts, ", ")}]"
+}
+
+fn proof_document(name: str, a: str[], b: str[][], c: str[]) -> str {
+    var rows: str[] = []
+    for row in b {
+        rows.push(quoted(row))
+    }
+    "{{\"pi_a\": {quoted(a)}, \"pi_b\": [{text.join(rows, ", ")}], \"pi_c\": {quoted(c)}, \"protocol\": \"groth16\", \"curve\": \"{name}\"}}"
+}
+
+struct Encoded {
+    bn: bool
+    g2: bool
+    rows: str[][]
+}
+
+fn test_snarkjs_points_at_infinity_need_the_exact_infinity_coordinates(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Encoded {
+        let g2 = rand.below(mut r, 2) == 0
+        let rows: str[][] = if g2 { [["0", "0"], ["1", "0"], ["0", "0"]] } else { [["0"], ["1"], ["0"]] }
+        if rand.below(mut r, 4) == 0 {
+            rows[2] = if g2 { ["1", "0"] } else { ["1"] }
+        }
+        if rand.below(mut r, 4) != 0 {
+            let row = rand.below(mut r, 3)
+            rows[row][rand.below(mut r, rows[row].len)] = rand.pick(mut r, ["0", "1", "2", "7", "00"]) ?? "0"
+        }
+        Encoded { bn: rand.below(mut r, 2) == 0, g2, rows }
+    }
+    let _ = t.check_property(300, 964, gen, fn(e: Encoded) -> bool {
+        let curve = if e.bn { pairing.bn254() } else { pairing.bls12_381() }
+        let name = if e.bn { "bn128" } else { "bls12381" }
+        let flat = if e.g2 { [e.rows[0][0], e.rows[0][1], e.rows[1][0], e.rows[1][1], e.rows[2][0], e.rows[2][1]] } else { [e.rows[0][0], e.rows[1][0], e.rows[2][0]] }
+        let width = flat.len / 3
+        let x = flat[..width]
+        let y = flat[width..2 * width]
+        let z = flat[2 * width..]
+        let zero = if e.g2 { ["0", "0"] } else { ["0"] }
+        let unit = if e.g2 { ["1", "0"] } else { ["1"] }
+        let document = if e.g2 { proof_document(name, ["0", "1", "0"], e.rows, ["0", "1", "0"]) } else { proof_document(name, flat, [["0", "0"], ["1", "0"], ["0", "0"]], ["0", "1", "0"]) }
+        let outcome = json_outcome(curve, document)
+        if slices_equal(z, zero) {
+            return outcome == if slices_equal(x, zero) && slices_equal(y, unit) { "ok" } else { "Malformed" }
+        }
+        if slices_equal(z, unit) {
+            return outcome == "ok" || outcome == "Point"
+        }
+        outcome == "Malformed"
+    })
+}
+
+fn slices_equal(a: str[], b: str[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
 }

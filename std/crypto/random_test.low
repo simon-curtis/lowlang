@@ -1,14 +1,123 @@
 import std/io
+import std/rand
+import std/slices
 import std/sync
 import std/testing
 import std/text
 
-fn known_key() -> u8[] {
-    testing.hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+enum Command {
+    Seed(u8[], i64)
+    Take(i64)
 }
 
-fn known_stream() -> u8[] {
-    testing.hex("39fd2b7dd9c5196a8dbd0377b8dc4a498a35d86fbcde6accb2cc7d4cd8ea24922b23cce7a26023ab3f0eef693ac87f64258235eab1f7a32dc22762a0485b410c18b84231ade6a6d113615c61af434e27f8b1f3f5e1ad5b5cecf8fc122a35755c7208086dd1ee3c5d9d815824640e003c9ba0f65ede5d59ce0d2a4a7f31955acd42f22ddca74a92d56ca78aef298e723b60237f3647eabeb7f3e09c30ce80e3e284a8021b8a5c0b2494cd3c8d5b13507ec7e7a0784df4a3e2ea8162d261c59d23e7ab11c0f73c3b7eb0983950b3e2c4a08f843da95fb7fcb3f13456816b51b7824df2f9bd5613d4b4ed952fd858cd1b984acbf8ff1fd1a7c806d81ca8e4ae3b2c")
+struct Model {
+    key: u8[]
+    buffer: u8[]
+    pos: i64
+    budget: i64
+}
+
+fn word_of(b: u8[], at: i64) -> u32 {
+    u32(b[at]) | u32(b[at + 1]) << 8 | u32(b[at + 2]) << 16 | u32(b[at + 3]) << 24
+}
+
+fn rotate(x: u32, n: u32) -> u32 {
+    x << n | x >> (32 - n)
+}
+
+fn quarter(s: u32[], a: i64, b: i64, c: i64, d: i64) {
+    s[a] += s[b]
+    s[d] = rotate(s[d] ^ s[a], 16)
+    s[c] += s[d]
+    s[b] = rotate(s[b] ^ s[c], 12)
+    s[a] += s[b]
+    s[d] = rotate(s[d] ^ s[a], 8)
+    s[c] += s[d]
+    s[b] = rotate(s[b] ^ s[c], 7)
+}
+
+fn model_block(key: u8[], counter: u32) -> u8[] {
+    let sigma = bytes("expand 32-byte k")
+    var input: u32[] = []
+    for i in 0..4 {
+        input.push(word_of(sigma, 4 * i))
+    }
+    for i in 0..8 {
+        input.push(word_of(key, 4 * i))
+    }
+    input.push(counter)
+    for _ in 0..3 {
+        input.push(0)
+    }
+    let w = slices.clone(input)
+    for _ in 0..10 {
+        quarter(w, 0, 4, 8, 12)
+        quarter(w, 1, 5, 9, 13)
+        quarter(w, 2, 6, 10, 14)
+        quarter(w, 3, 7, 11, 15)
+        quarter(w, 0, 5, 10, 15)
+        quarter(w, 1, 6, 11, 12)
+        quarter(w, 2, 7, 8, 13)
+        quarter(w, 3, 4, 9, 14)
+    }
+    var out: u8[] = []
+    for i in 0..16 {
+        let v = w[i] + input[i]
+        for shift in [0, 8, 16, 24] {
+            out.push(u8((v >> u32(shift)) & 0xff))
+        }
+    }
+    out
+}
+
+fn model_refill(m: *Model) {
+    var stream: u8[] = []
+    for counter in 0..12 {
+        stream = slices.concat(stream, model_block(m.key, u32(counter)))
+    }
+    m.key = slices.clone(stream[..32])
+    for i in 0..32 {
+        stream[i] = 0
+    }
+    m.buffer = stream
+    m.pos = 32
+}
+
+fn refills_needed(m: *Model, n: i64) -> i64 {
+    var pos = m.pos
+    var left = n
+    var count = 0
+    for left > 0 {
+        if pos == 768 {
+            count += 1
+            pos = 32
+        }
+        let k = if left < 768 - pos { left } else { 768 - pos }
+        left -= k
+        pos += k
+    }
+    count
+}
+
+fn model_take(m: *Model, n: i64) -> u8[]? {
+    if m.budget <= 0 {
+        return none
+    }
+    let count = refills_needed(m, n)
+    if count > m.budget {
+        return none
+    }
+    m.budget -= count
+    var out: u8[] = []
+    for out.len < n {
+        if m.pos == 768 {
+            model_refill(m)
+        }
+        out.push(m.buffer[m.pos])
+        m.buffer[m.pos] = 0
+        m.pos += 1
+    }
+    out
 }
 
 fn seed_state(key: u8[], refills: i64) {
@@ -27,6 +136,15 @@ fn seed_state(key: u8[], refills: i64) {
     __unlock(mut words[lock_word])
 }
 
+fn seeded_model(key: u8[], refills: i64) -> *Model {
+    seed_state(key, refills)
+    var zeros: u8[] = []
+    for _ in 0..768 {
+        zeros.push(0)
+    }
+    new(Model { key: slices.clone(key), buffer: zeros, pos: 768, budget: refills })
+}
+
 fn state_key() -> u8[] {
     let cipher = state_cipher()
     let copy = io.buffer(key_size)
@@ -36,150 +154,185 @@ fn state_key() -> u8[] {
     copy
 }
 
-fn buffer_copy(from: i64, n: i64) -> u8[] {
-    let copy = io.buffer(n)
-    __memmove(copy, state_bytes()[buffer_at + from..buffer_at + from + n])
-    copy
+fn state_matches(m: *Model) -> bool {
+    let words = state_words()
+    slices.equal(state_key(), m.key) && words[pos_word] == m.pos && words[refills_word] == m.budget && slices.equal(state_bytes()[buffer_at..buffer_at + buffer_size], m.buffer)
 }
 
-fn all_zero(b: u8[]) -> bool {
-    for x in b {
-        if x != 0 {
+fn random_bytes(mut r: rand.Rng, n: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..n {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn key_from(seed: u64) -> u8[] {
+    var r = rand.seeded(seed)
+    random_bytes(mut r, 32)
+}
+
+fn random_length(mut r: rand.Rng) -> i64 {
+    match rand.below(mut r, 4) {
+        0 => rand.between(mut r, 0, 40)
+        1 => rand.between(mut r, 700, 800)
+        2 => rand.between(mut r, 1400, 1600)
+        _ => rand.between(mut r, 0, 3000)
+    }
+}
+
+fn random_command(mut r: rand.Rng) -> Command {
+    if rand.chance(mut r, 0.15) {
+        return Command.Seed(random_bytes(mut r, 32), rand.between(mut r, 0, 5))
+    }
+    Command.Take(random_length(mut r))
+}
+
+fn test_take_agrees_with_a_chacha20_buffer_model(t: *testing.T) {
+    let _ = t.check_commands(300, 41, 12, random_command, fn(commands: Command[]) -> bool {
+        var m = seeded_model(key_from(7), 4)
+        for c in commands {
+            match c {
+                Seed(key, refills) => { m = seeded_model(key, refills) }
+                Take(n) => {
+                    let out = io.buffer(n)
+                    let served = take(out)
+                    match model_take(m, n) {
+                        some(want) => {
+                            if !served || !slices.equal(out, want) {
+                                return false
+                            }
+                        }
+                        none => {
+                            if served {
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+            if !state_matches(m) {
+                return false
+            }
+        }
+        true
+    })
+}
+
+fn contains_run(haystack: u8[], needle: u8[]) -> bool {
+    text.contains(text.encode_hex(haystack), text.encode_hex(needle))
+}
+
+fn test_the_state_holds_neither_returned_bytes_nor_the_key_that_made_them(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> u8[] { random_bytes(mut r, 32) }
+    let _ = t.check_property(60, 42, gen, fn(key: u8[]) -> bool {
+        seed_state(key, 4)
+        let out = io.buffer(100)
+        if !take(out) {
             return false
         }
-    }
-    true
+        let state = state_bytes()
+        for at in 0..out.len - 8 {
+            if contains_run(state, out[at..at + 8]) {
+                return false
+            }
+        }
+        !contains_run(state, key)
+    })
 }
 
-fn test_a_request_serves_the_first_block_after_the_next_key(t: *testing.T) {
-    seed_state(known_key(), reseed_after)
-    let out = io.buffer(100)
-    t.is_true(take(out))
-    t.equal_slice(out, known_stream()[32..132])
-    t.equal_slice(state_key(), known_stream()[..32])
-    t.equal(state_words()[pos_word], 132)
-    t.equal(state_words()[refills_word], reseed_after - 1)
+fn test_a_refused_request_leaves_the_state_unchanged(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 0, 3), rand.between(mut r, 0, 4000)] }
+    let _ = t.check_property(200, 43, gen, fn(c: i64[]) -> bool {
+        let m = seeded_model(key_from(u64(c[1] + 1)), c[0])
+        let out = io.buffer(c[1])
+        let served = take(out)
+        let wanted = model_take(m, c[1])
+        served == (wanted != none) && state_matches(m)
+    })
 }
 
-fn test_unread_keystream_stays_in_the_buffer(t: *testing.T) {
-    seed_state(known_key(), reseed_after)
-    let out = io.buffer(100)
-    t.is_true(take(out))
-    t.equal_slice(buffer_copy(132, 124), known_stream()[132..256])
+fn test_a_foreign_process_id_refuses_and_draw_reseeds_from_the_system(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 { rand.between(mut r, 1, 64) }
+    let _ = t.check_property(40, 44, gen, fn(n: i64) -> bool {
+        let key = key_from(u64(n))
+        let m = seeded_model(key, 4)
+        state_words()[pid_word] = process_id() + n
+        let out = io.buffer(n)
+        if take(out) {
+            return false
+        }
+        draw(out)
+        let stale = model_take(m, n) ?? []
+        !slices.equal(out, stale) && state_words()[pid_word] == process_id() && state_words()[refills_word] == reseed_after - 1
+    })
 }
 
-fn test_consumed_bytes_and_the_old_key_are_erased(t: *testing.T) {
-    seed_state(known_key(), reseed_after)
-    let out = io.buffer(100)
-    t.is_true(take(out))
-    t.is_true(all_zero(buffer_copy(0, 132)))
-    let bytes = text.encode_hex(state_bytes())
-    t.is_false(text.contains(bytes, text.encode_hex(known_key())))
+fn test_a_spent_budget_refuses_and_draw_reseeds_from_the_system(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 { rand.between(mut r, 737, 3000) }
+    let _ = t.check_property(40, 45, gen, fn(n: i64) -> bool {
+        let m = seeded_model(key_from(u64(n)), 1)
+        let out = io.buffer(n)
+        if take(out) {
+            return false
+        }
+        draw(out)
+        let stale = model_take(seeded_model(m.key, 8), n) ?? []
+        !slices.equal(out[..32], stale[..32]) && state_words()[refills_word] > 0
+    })
 }
 
-fn test_the_state_holds_no_returned_bytes(t: *testing.T) {
-    let out = random(64)
-    let state = text.encode_hex(state_bytes())
-    for at in 0..57 {
-        t.is_false(text.contains(state, text.encode_hex(out[at..at + 8])))
-    }
-}
-
-fn test_consecutive_requests_continue_the_buffer(t: *testing.T) {
-    seed_state(known_key(), reseed_after)
-    let first = io.buffer(40)
-    let second = io.buffer(40)
-    t.is_true(take(first))
-    t.is_true(take(second))
-    t.equal_slice(first, known_stream()[32..72])
-    t.equal_slice(second, known_stream()[72..112])
-    t.equal(state_words()[refills_word], reseed_after - 1)
-}
-
-fn test_a_request_across_a_refill_takes_the_next_key_each_time(t: *testing.T) {
-    seed_state(known_key(), reseed_after)
-    let out = io.buffer(buffer_size - key_size + 10)
-    t.is_true(take(out))
-    t.equal_slice(out[..224], known_stream()[32..256])
-    t.equal(state_words()[refills_word], reseed_after - 2)
-    t.equal(state_words()[pos_word], key_size + 10)
-    t.is_false(text.encode_hex(state_key()) == text.encode_hex(known_stream()[..32]))
-}
-
-fn test_spent_refills_reseed_from_the_operating_system(t: *testing.T) {
-    seed_state(known_key(), 1)
-    let out = io.buffer(buffer_size)
-    t.is_false(take(out))
-    draw(out)
-    t.not_equal(text.encode_hex(out[..32]), text.encode_hex(known_stream()[32..64]))
-    t.is_true(state_words()[refills_word] > 0)
-}
-
-fn test_another_process_id_reseeds_from_the_operating_system(t: *testing.T) {
-    seed_state(known_key(), reseed_after)
-    state_words()[pid_word] = process_id() + 1
-    let out = io.buffer(20)
-    t.is_false(take(out))
-    draw(out)
-    t.not_equal(text.encode_hex(out), text.encode_hex(known_stream()[32..52]))
-    t.equal(state_words()[pid_word], process_id())
-}
-
-fn test_a_cleared_fork_marker_reseeds_from_the_operating_system(t: *testing.T) {
-    let first = random(16)
-    t.equal(first.len, 16)
+fn test_a_cleared_fork_marker_refuses_until_draw_sets_it_again(t: *testing.T) {
+    let _ = random(16)
     let guard = state_words()[guard_word]
     if guard < 0 {
         t.skip("the target has no fork marker")
         return
     }
     let marker: ptr[i64] = ptr(guard)
-    store(marker, 0)
-    let out = io.buffer(16)
-    t.is_false(take(out))
-    draw(out)
-    t.equal(load(marker), 1)
-    t.is_true(take(out))
-}
-
-fn test_a_fresh_process_seeds_on_the_first_request(t: *testing.T) {
-    let out = random(16)
-    t.equal(out.len, 16)
-    t.is_true(state_words()[refills_word] > 0)
-}
-
-fn test_lengths(t: *testing.T) {
-    for n in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 735, 736, 737, 4095, 4096, 4097, 8192, 10000] {
-        t.equal(random(n).len, n)
-    }
-}
-
-fn test_chunks_cross_the_reseed_budget(t: *testing.T) {
-    seed_state(known_key(), 10)
-    let out = random(12000)
-    t.equal(out.len, 12000)
-    t.is_true(state_words()[refills_word] > 0)
-}
-
-fn test_outputs_differ(t: *testing.T) {
-    var seen: [str: bool] = [:]
-    for _ in 0..200 {
-        let key = text.encode_hex(random(16))
-        t.is_false(seen[key] ?? false)
-        seen[key] = true
-    }
-}
-
-fn test_no_long_zero_runs(t: *testing.T) {
-    let out = random(65536)
-    var zeros = 0
-    for b in out {
-        if b == 0 {
-            zeros += 1
+    let _ = t.check_ints(30, 46, 1, 200, fn(n: i64) -> bool {
+        store(marker, 0)
+        let out = io.buffer(n)
+        if take(out) {
+            return false
         }
-    }
-    t.is_true(zeros > 65536 / 256 / 2)
-    t.is_true(zeros < 65536 / 256 * 2)
+        draw(out)
+        load(marker) == 1 && take(out)
+    })
+}
+
+fn test_random_returns_the_requested_length_across_chunks_and_reseeds(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 0, 12000), rand.between(mut r, 0, 12)] }
+    let _ = t.check_property(60, 47, gen, fn(c: i64[]) -> bool {
+        seed_state(key_from(u64(c[0] + 3)), c[1])
+        random(c[0]).len == c[0] && state_words()[refills_word] >= 0
+    })
+}
+
+fn test_random_never_repeats_a_draw(t: *testing.T) {
+    let _ = t.check_ints(5, 48, 50, 400, fn(n: i64) -> bool {
+        let seen: [str: bool] = [:]
+        for _ in 0..n {
+            let key = text.encode_hex(random(16))
+            if seen[key] ?? false {
+                return false
+            }
+            seen[key] = true
+        }
+        true
+    })
+}
+
+fn test_random_bytes_take_zero_about_one_time_in_256(t: *testing.T) {
+    let _ = t.check_ints(10, 49, 32768, 65536, fn(n: i64) -> bool {
+        var zeros = 0
+        for b in random(n) {
+            if b == 0 {
+                zeros += 1
+            }
+        }
+        zeros > n / 512 && zeros < n / 128
+    })
 }
 
 fn draw_many(count: i64, out: chan[str], group: sync.WaitGroup) {
@@ -189,44 +342,61 @@ fn draw_many(count: i64, out: chan[str], group: sync.WaitGroup) {
     group.done()
 }
 
-fn test_concurrent_green_threads_draw_distinct_bytes(t: *testing.T) {
-    let out = chan[str](4096)
+fn concurrent_draws_are_distinct(threads: i64, each: i64) -> bool {
+    let out = chan[str](threads * each)
     let group = sync.wait_group()
-    let threads = 16
-    let each = 250
     for _ in 0..threads {
         group.add(1)
         spawn draw_many(each, out, group)
     }
     group.wait()
     close(out)
-    var seen: [str: bool] = [:]
+    let seen: [str: bool] = [:]
     var total = 0
     for item in out {
-        t.is_false(seen[item] ?? false)
+        if seen[item] ?? false {
+            return false
+        }
         seen[item] = true
         total += 1
     }
-    t.equal(total, threads * each)
+    total == threads * each
 }
 
-fn test_concurrent_requests_across_the_reseed_budget(t: *testing.T) {
-    seed_state(known_key(), 30)
-    let out = chan[str](4096)
-    let group = sync.wait_group()
-    for _ in 0..8 {
-        group.add(1)
-        spawn draw_many(200, out, group)
-    }
-    group.wait()
-    close(out)
-    var seen: [str: bool] = [:]
-    var total = 0
-    for item in out {
-        t.is_false(seen[item] ?? false)
-        seen[item] = true
-        total += 1
-    }
-    t.equal(total, 1600)
-    t.is_true(state_words()[refills_word] > 0)
+fn test_concurrent_green_threads_draw_distinct_bytes(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 2, 16), rand.between(mut r, 1, 200)] }
+    let _ = t.check_property(4, 50, gen, fn(c: i64[]) -> bool { concurrent_draws_are_distinct(c[0], c[1]) })
+}
+
+fn test_concurrent_draws_across_a_small_reseed_budget_are_distinct(t: *testing.T) {
+    let _ = t.check_ints(4, 51, 1, 30, fn(budget: i64) -> bool {
+        seed_state(key_from(u64(budget)), budget)
+        concurrent_draws_are_distinct(8, 200) && state_words()[refills_word] > 0
+    })
+}
+
+fn test_wipe_zeroes_every_byte(t: *testing.T) {
+    let _ = t.check_bytes(300, 52, 200, [], fn(data: u8[]) -> bool {
+        let copy = slices.clone(data)
+        wipe(copy)
+        copy.len == data.len && copy.all(fn(b) { b == 0 })
+    })
+}
+
+fn test_random_serves_chunks_from_the_seeded_generator(t: *testing.T) {
+    let _ = t.check_ints(60, 53, 0, 9000, fn(n: i64) -> bool {
+        let m = seeded_model(key_from(u64(n + 5)), 40)
+        var want: u8[] = []
+        var left = n
+        for left > 0 {
+            let part = if left > 4096 { 4096 } else { left }
+            want = slices.concat(want, model_take(m, part) ?? [])
+            left -= part
+        }
+        slices.equal(random(n), want) && state_matches(m)
+    })
+}
+
+fn test_random_of_a_small_length_returns_that_many_bytes(t: *testing.T) {
+    let _ = t.check_ints(40, 54, 0, 20, fn(n: i64) -> bool { random(n).len == n })
 }

@@ -1,66 +1,321 @@
-import std/io
+import std/crypto/aead
+import std/rand
+import std/slices
 import std/testing
 
-fn pattern(start: i64, n: i64) -> u8[] {
+enum Command {
+    Generate(i64, u8[])
+    Reseed(u8[], u8[])
+    Exhaust
+    Erase
+    Wrap(u8[])
+}
+
+struct Model {
+    key: u8[]
+    v: u8[]
+    counter: i64
+    live: bool
+    derived: bool
+}
+
+fn zeros(n: i64) -> u8[] {
+    let out: u8[] = __make(n)
+    out
+}
+
+fn encrypt(key: u8[], block: u8[]) -> u8[] {
+    let k = aead.aes_key(key) catch {
+        _ => return []
+    }
+    aead.encrypt_block(k, block)
+}
+
+fn xor(a: u8[], b: u8[]) -> u8[] {
     var out: u8[] = []
-    for i in 0..n {
-        out.push(u8(start + i))
+    for i in 0..a.len {
+        out.push(a[i] ^ (if i < b.len { b[i] } else { 0 }))
     }
     out
 }
 
-fn fresh() -> *CtrDrbg {
-    instantiate(pattern(1, 32), pattern(100, 16), []) catch {
-        e => panic("instantiate failed")
+fn be32(n: i64) -> u8[] {
+    [u8((n >> 24) & 0xff), u8((n >> 16) & 0xff), u8((n >> 8) & 0xff), u8(n & 0xff)]
+}
+
+fn successor(v: u8[]) -> u8[] {
+    var hi: u64 = 0
+    var lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | u64(v[i])
+        lo = (lo << 8) | u64(v[8 + i])
+    }
+    lo += 1
+    if lo == 0 {
+        hi += 1
+    }
+    var out: u8[] = []
+    for word in [hi, lo] {
+        for i in 0..8 {
+            out.push(u8((word >> u64(56 - 8 * i)) & 0xff))
+        }
+    }
+    out
+}
+
+fn chained(key: u8[], data: u8[]) -> u8[] {
+    var chain = zeros(16)
+    var at = 0
+    for at < data.len {
+        chain = encrypt(key, xor(chain, data[at..at + 16]))
+        at += 16
+    }
+    chain
+}
+
+fn block_cipher_df(input: u8[]) -> u8[] {
+    var s = slices.concat(slices.concat(be32(input.len), be32(48)), input)
+    s.push(0x80)
+    for s.len % 16 != 0 {
+        s.push(0)
+    }
+    var k: u8[] = []
+    for i in 0..32 {
+        k.push(u8(i))
+    }
+    var temp: u8[] = []
+    var i = 0
+    for temp.len < 48 {
+        let iv = slices.concat(be32(i), zeros(12))
+        temp = slices.concat(temp, chained(k, slices.concat(iv, s)))
+        i += 1
+    }
+    let key = temp[..32]
+    var x = temp[32..48]
+    var out: u8[] = []
+    for out.len < 48 {
+        x = encrypt(key, x)
+        out = slices.concat(out, x)
+    }
+    out
+}
+
+fn model_update(m: *Model, provided: u8[]) {
+    var temp: u8[] = []
+    var v = m.v
+    for temp.len < 48 {
+        v = successor(v)
+        temp = slices.concat(temp, encrypt(m.key, v))
+    }
+    temp = xor(temp, provided)
+    m.key = temp[..32]
+    m.v = temp[32..]
+}
+
+fn model_new(derived: bool, entropy: u8[], nonce: u8[], personal: u8[]) -> *Model {
+    let m = new(Model { key: zeros(32), v: zeros(16), counter: 1, live: true, derived })
+    let seed = if derived { block_cipher_df(slices.concat(slices.concat(entropy, nonce), personal)) } else { xor(entropy, personal) }
+    model_update(m, seed)
+    m
+}
+
+fn model_reseed(m: *Model, entropy: u8[], additional: u8[]) -> str {
+    if !m.live {
+        return "Uninstantiated"
+    }
+    if m.derived && entropy.len < 32 || !m.derived && entropy.len != 48 {
+        return "InvalidEntropy"
+    }
+    if !m.derived && additional.len > 48 {
+        return "InputTooLong"
+    }
+    let seed = if m.derived { block_cipher_df(slices.concat(entropy, additional)) } else { xor(entropy, additional) }
+    model_update(m, seed)
+    m.counter = 1
+    "ok"
+}
+
+struct Outcome {
+    verdict: str
+    out: u8[]
+}
+
+fn refusal(verdict: str) -> Outcome {
+    Outcome { verdict, out: [] }
+}
+
+fn model_generate(m: *Model, n: i64, additional: u8[]) -> Outcome {
+    if !m.live {
+        return refusal("Uninstantiated")
+    }
+    if n < 0 {
+        return refusal("InvalidLength")
+    }
+    if n > 65536 {
+        return refusal("RequestTooLarge")
+    }
+    if m.counter > 281474976710656 {
+        return refusal("ReseedRequired")
+    }
+    if !m.derived && additional.len > 48 {
+        return refusal("InputTooLong")
+    }
+    var provided = zeros(48)
+    if additional.len > 0 {
+        provided = if m.derived { block_cipher_df(additional) } else { xor(zeros(48), additional) }
+        model_update(m, provided)
+    }
+    let k = aead.aes_key(m.key) catch {
+        _ => return refusal("key")
+    }
+    var out: u8[] = []
+    for out.len < n {
+        m.v = successor(m.v)
+        for b in aead.encrypt_block(k, m.v) {
+            out.push(b)
+        }
+    }
+    model_update(m, provided)
+    m.counter += 1
+    Outcome { verdict: "ok", out: out[..n] }
+}
+
+fn random_bytes(mut r: rand.Rng, n: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..n {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn random_command(mut r: rand.Rng) -> Command {
+    let kind = rand.below(mut r, 20)
+    if kind < 11 {
+        let n = match rand.below(mut r, 8) {
+            0 => rand.between(mut r, -3, -1)
+            1 => rand.pick(mut r, [65536, 65537, 70000]) ?? 65536
+            _ => rand.between(mut r, 0, 100)
+        }
+        let additional = random_bytes(mut r, rand.pick(mut r, [0, 0, 0, 16, 47, 48, 49, rand.between(mut r, 1, 60)]) ?? 0)
+        return Command.Generate(n, additional)
+    }
+    if kind < 17 {
+        let entropy = random_bytes(mut r, rand.pick(mut r, [30, 31, 32, 40, 47, 48, 49, 64]) ?? 48)
+        let additional = if rand.chance(mut r, 0.5) { [] } else { random_bytes(mut r, rand.between(mut r, 1, 60)) }
+        return Command.Reseed(entropy, additional)
+    }
+    if kind < 18 {
+        return Command.Exhaust
+    }
+    if kind < 19 {
+        var v: u8[] = []
+        let tail = rand.between(mut r, 0, 3)
+        for i in 0..16 {
+            v.push(if i < 16 - tail { 0xff } else { u8(rand.between(mut r, 250, 255)) })
+        }
+        return Command.Wrap(v)
+    }
+    Command.Erase
+}
+
+fn same_state(d: *CtrDrbg, m: *Model) -> bool {
+    slices.equal(d.key, m.key) && slices.equal(d.v, m.v) && d.counter == (if m.live { m.counter } else { 0 }) && d.live == m.live
+}
+
+fn apply(d: *CtrDrbg, m: *Model, c: Command) -> bool {
+    match c {
+        Generate(n, additional) => {
+            let want = model_generate(m, n, additional)
+            let got = generate(d, n, additional) catch {
+                e => return "{e}" == want.verdict
+            }
+            want.verdict == "ok" && slices.equal(got, want.out)
+        }
+        Reseed(entropy, additional) => {
+            let want = model_reseed(m, entropy, additional)
+            reseed(d, entropy, additional) catch {
+                got => return "{got}" == want
+            }
+            want == "ok"
+        }
+        Exhaust => {
+            if m.live {
+                m.counter = 281474976710656 + m.counter % 2
+                d.counter = m.counter
+            }
+            true
+        }
+        Wrap(v) => {
+            if m.live {
+                m.v = slices.clone(v)
+                __memmove(d.v, v)
+            }
+            true
+        }
+        Erase => {
+            uninstantiate(d)
+            m.key = zeros(32)
+            m.v = zeros(16)
+            m.live = false
+            true
+        }
     }
 }
 
-fn test_counter_starts_at_one_and_counts_requests(t: *testing.T) {
-    let d = fresh()
-    t.equal(d.counter, 1)
-    let out = generate(d, 16, []) or []
-    t.equal(out.len, 16)
-    t.equal(d.counter, 2)
-    reseed(d, pattern(5, 32), []) or return t.fatal("reseed failed")
-    t.equal(d.counter, 1)
-}
-
-fn test_reseed_is_required_after_2_to_the_48_requests(t: *testing.T) {
-    let d = fresh()
-    d.counter = 281474976710656
-    let last = generate(d, 16, []) or []
-    t.equal(last.len, 16)
-    t.equal(d.counter, 281474976710657)
-    let refused = generate(d, 16, []) catch {
-        ReseedRequired => bytes("reseed required")
-        _ => bytes("other error")
+fn sequence_agrees(derived: bool, commands: Command[]) -> bool {
+    var r = rand.seeded(u64(commands.len) + 17)
+    let entropy = random_bytes(mut r, if derived { 32 + commands.len } else { 48 })
+    let nonce = random_bytes(mut r, 16 + commands.len % 5)
+    let personal = random_bytes(mut r, if derived { commands.len % 7 } else { commands.len % 49 })
+    let d = if derived { instantiate(entropy, nonce, personal) } else { instantiate_without_df(entropy, personal) } catch {
+        _ => return false
     }
-    t.equal(str(refused), "reseed required")
-    reseed(d, pattern(9, 32), []) or return t.fatal("reseed failed")
-    t.equal(d.counter, 1)
-    let again = generate(d, 16, []) or []
-    t.equal(again.len, 16)
+    let m = model_new(derived, entropy, nonce, personal)
+    if !same_state(d, m) {
+        return false
+    }
+    for c in commands {
+        if !apply(d, m, c) || !same_state(d, m) {
+            return false
+        }
+    }
+    true
 }
 
-fn test_refusal_leaves_the_state_unchanged(t: *testing.T) {
-    let d = fresh()
-    d.counter = 281474976710657
-    let key = io.buffer(32)
-    io.copy(key, d.key)
-    let v = io.buffer(16)
-    io.copy(v, d.v)
-    let refused = generate(d, 16, pattern(3, 20)) or []
-    t.equal(refused.len, 0)
-    t.equal_slice(d.key, key)
-    t.equal_slice(d.v, v)
-    t.equal(d.counter, 281474976710657)
+fn test_the_derivation_function_generator_agrees_with_an_sp_800_90a_model(t: *testing.T) {
+    let _ = t.check_commands(60, 131, 10, random_command, fn(cs: Command[]) -> bool { sequence_agrees(true, cs) })
 }
 
-fn test_uninstantiate_erases_the_state(t: *testing.T) {
-    let d = fresh()
-    uninstantiate(d)
-    t.equal_slice(d.key, io.buffer(32))
-    t.equal_slice(d.v, io.buffer(16))
-    t.equal(d.counter, 0)
-    t.is_false(d.live)
+fn test_the_full_entropy_generator_agrees_with_an_sp_800_90a_model(t: *testing.T) {
+    let _ = t.check_commands(60, 132, 10, random_command, fn(cs: Command[]) -> bool { sequence_agrees(false, cs) })
+}
+
+fn instantiate_verdict(entropy: u8[], nonce: u8[]) -> str {
+    let _ = instantiate(entropy, nonce, []) catch {
+        e => return "{e}"
+    }
+    "ok"
+}
+
+fn without_df_verdict(entropy: u8[], personal: u8[]) -> str {
+    let _ = instantiate_without_df(entropy, personal) catch {
+        e => return "{e}"
+    }
+    "ok"
+}
+
+fn test_instantiate_refuses_short_entropy_then_a_short_nonce(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 0, 64), rand.between(mut r, 0, 32)] }
+    let _ = t.check_property(300, 133, gen, fn(n: i64[]) -> bool {
+        let want = if n[0] < 32 { "InvalidEntropy" } else if n[1] < 16 { "InvalidNonce" } else { "ok" }
+        instantiate_verdict(zeros(n[0]), zeros(n[1])) == want
+    })
+}
+
+fn test_instantiate_without_df_takes_exactly_48_bytes_and_at_most_48_more(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 40, 56), rand.between(mut r, 40, 56)] }
+    let _ = t.check_property(300, 134, gen, fn(n: i64[]) -> bool {
+        let want = if n[0] != 48 { "InvalidEntropy" } else if n[1] > 48 { "InputTooLong" } else { "ok" }
+        without_df_verdict(zeros(n[0]), zeros(n[1])) == want
+    })
 }

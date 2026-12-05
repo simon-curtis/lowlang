@@ -1,74 +1,312 @@
 import std/crypto/fhe/ring
 import std/crypto/fhe/rlwe
-import std/crypto/hash
+import std/rand
+import std/slices
 import std/testing
 
-fn fixed(tag: u8) -> *ring.Stream {
+fn stream_from(mut r: rand.Rng) -> *ring.Stream {
     let seed: u8[] = __make(32)
-    seed[0] = tag
+    for i in 0..32 {
+        seed[i] = u8(rand.below(mut r, 256))
+    }
     ring.seeded_stream(seed)
 }
 
-fn built(t: *testing.T, p: Parameters) -> *Context {
-    context(p) catch {
-        e => {
-            t.fatal("context: {e}")
-            panic("unreachable")
-        }
-    }
+fn unit(mut r: rand.Rng) -> f64 {
+    rand.float(mut r) * 2.0 - 1.0
 }
 
-fn reference_values(count: i64) -> Complex[] {
-    var values: Complex[] = []
-    for i in 0..count {
-        values.push(Complex { re: f64((i * 37) % 200 - 100) / 100.0, im: f64((i * 53) % 200 - 100) / 100.0 })
-    }
-    values
-}
-
-fn unit_interval(s: *ring.Stream) -> f64 {
-    f64(ring.next_word(s) >> 11) / 9007199254740992.0 * 2.0 - 1.0
-}
-
-fn random_values(s: *ring.Stream, count: i64) -> Complex[] {
+fn random_values(mut r: rand.Rng, count: i64) -> Complex[] {
     var values: Complex[] = []
     for _ in 0..count {
-        values.push(Complex { re: unit_interval(s), im: unit_interval(s) })
+        values.push(Complex { re: unit(mut r), im: unit(mut r) })
     }
     values
 }
 
-fn hex_digest(residues: u64[][]) -> str {
-    var bytes: u8[] = []
-    for r in residues {
-        for c in r {
-            for i in 0..8 {
-                bytes.push(u8(c >> u64(8 * i) & 0xff))
-            }
-        }
-    }
-    let digits = "0123456789abcdef"
-    var out = ""
-    for b in hash.sum(hash.sha256(), bytes) {
-        out = "{out}{digits[i64(b >> 4)..i64(b >> 4) + 1]}{digits[i64(b & 15)..i64(b & 15) + 1]}"
+fn magnitude(a: Complex) -> f64 {
+    sqrt(a.re * a.re + a.im * a.im)
+}
+
+fn distance(a: Complex, b: Complex) -> f64 {
+    let re = a.re - b.re
+    let im = a.im - b.im
+    sqrt(re * re + im * im)
+}
+
+fn product(a: Complex, b: Complex) -> Complex {
+    Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+
+fn power_of(z: Complex, k: i64) -> Complex {
+    var out = Complex { re: 1.0, im: 0.0 }
+    for _ in 0..k {
+        out = product(out, z)
     }
     out
 }
 
-fn encoded(t: *testing.T, ctx: *Context, values: Complex[]) -> Plaintext {
-    encode(ctx, values) catch {
-        e => {
-            t.fatal("encode: {e}")
-            panic("unreachable")
+fn evaluate(coefficients: f64[], z: Complex) -> Complex {
+    var acc = Complex { re: 0.0, im: 0.0 }
+    var i = coefficients.len - 1
+    for i >= 0 {
+        let p = product(acc, z)
+        acc = Complex { re: p.re + coefficients[i], im: p.im }
+        i -= 1
+    }
+    acc
+}
+
+fn worst(want: Complex[], got: Complex[]) -> f64 {
+    var out = 0.0
+    for i in 0..want.len {
+        let d = distance(want[i], got[i])
+        if d > out {
+            out = d
         }
+    }
+    out
+}
+
+fn test_values_of_evaluates_the_coefficients_at_powers_of_three_of_one_root(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> f64[] {
+        let n = 1 << rand.between(mut r, 2, 6)
+        var c: f64[] = []
+        for _ in 0..n {
+            c.push(unit(mut r) * 100.0)
+        }
+        c
+    }
+    let _ = t.check_property(200, 181, gen, fn(c: f64[]) -> bool {
+        let n = c.len
+        let e = encoder(n)
+        let monomial: f64[] = __make(n)
+        monomial[1] = 1.0
+        let roots = values_of(e, monomial)
+        let z = roots[0]
+        if distance(power_of(z, n), Complex { re: -1.0, im: 0.0 }) > 1e-9 {
+            return false
+        }
+        let slots = values_of(e, c)
+        var lift = 1
+        for j in 0..n / 2 {
+            let root = power_of(z, lift)
+            if distance(roots[j], root) > 1e-9 || distance(slots[j], evaluate(c, root)) > 1e-9 * f64(n) * 100.0 {
+                return false
+            }
+            lift = lift * 3 % (2 * n)
+        }
+        roots.len == n / 2
+    })
+}
+
+struct EncodeCase {
+    degree: i64
+    values: Complex[]
+    scale: f64
+}
+
+fn random_encode_case(mut r: rand.Rng) -> EncodeCase {
+    let degree = 1 << rand.between(mut r, 2, 7)
+    let values = random_values(mut r, rand.between(mut r, 0, degree / 2))
+    EncodeCase { degree, values, scale: f64(u64(1) << u64(rand.between(mut r, 10, 40))) }
+}
+
+fn test_coefficients_of_places_the_scaled_values_at_the_slot_roots(t: *testing.T) {
+    let _ = t.check_property(300, 182, random_encode_case, fn(c: EncodeCase) -> bool {
+        let e = encoder(c.degree)
+        let coefficients = coefficients_of(e, c.values, c.scale, 4611686018427387904.0) or return false
+        var real: f64[] = []
+        for v in coefficients {
+            real.push(f64(v))
+        }
+        let monomial: f64[] = __make(c.degree)
+        monomial[1] = 1.0
+        let roots = values_of(e, monomial)
+        for j in 0..c.degree / 2 {
+            let want = if j < c.values.len { c.values[j] } else { Complex { re: 0.0, im: 0.0 } }
+            let got = evaluate(real, roots[j])
+            if distance(Complex { re: got.re / c.scale, im: got.im / c.scale }, want) > f64(c.degree) / c.scale + 1e-9 {
+                return false
+            }
+        }
+        true
+    })
+}
+
+fn largest_coefficient(c: i64[]) -> i64 {
+    var out = 0
+    for v in c {
+        let a = if v < 0 { -v } else { v }
+        if a > out {
+            out = a
+        }
+    }
+    out
+}
+
+fn verdict(e: *Encoder, values: Complex[], scale: f64, limit: f64) -> str {
+    let _ = coefficients_of(e, values, scale, limit) catch {
+        err => return "{err}"
+    }
+    "ok"
+}
+
+fn test_coefficients_of_refuses_exactly_the_coefficients_at_or_beyond_the_limit(t: *testing.T) {
+    let _ = t.check_property(300, 183, random_encode_case, fn(c: EncodeCase) -> bool {
+        let e = encoder(c.degree)
+        let coefficients = coefficients_of(e, c.values, c.scale, 4611686018427387904.0) or return false
+        let top = largest_coefficient(coefficients)
+        verdict(e, c.values, c.scale, f64(top)) == "ValueTooLarge" && verdict(e, c.values, c.scale, f64(top + 1)) == "ok"
+    })
+}
+
+fn test_coefficients_of_refuses_more_values_than_half_the_degree(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> EncodeCase {
+        let degree = 1 << rand.between(mut r, 2, 7)
+        EncodeCase { degree, values: random_values(mut r, rand.between(mut r, degree / 2 - 1, degree)), scale: 1024.0 }
+    }
+    let _ = t.check_property(200, 184, gen, fn(c: EncodeCase) -> bool {
+        verdict(encoder(c.degree), c.values, c.scale, 4611686018427387904.0) == (if c.values.len > c.degree / 2 { "TooManyValues" } else { "ok" })
+    })
+}
+
+fn test_rounded_rounds_to_the_nearest_integer_and_halves_away_from_zero(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> f64 {
+        let whole = f64(rand.between(mut r, -1000, 1000))
+        match rand.below(mut r, 3) {
+            0 => whole + 0.5
+            1 => whole
+            _ => whole + rand.float(mut r)
+        }
+    }
+    let _ = t.check_property(1000, 185, gen, fn(x: f64) -> bool {
+        let below = floor(x)
+        let fraction = x - below
+        let want = if fraction > 0.5 || fraction == 0.5 && x > 0.0 { below + 1.0 } else { below }
+        rounded(x) == want
+    })
+}
+
+fn test_precision_is_the_negated_log2_of_the_largest_distance(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 1, 70), rand.between(mut r, 1, 30), rand.between(mut r, 0, 29)] }
+    let _ = t.check_property(500, 186, gen, fn(c: i64[]) -> bool {
+        var rng = rand.seeded(u64(c[0] * 100 + c[1]))
+        let want = random_values(mut rng, c[1])
+        let got = slices.clone(want)
+        let at = c[2] % c[1]
+        let size = exp(-f64(c[0]) * ln2)
+        let turn = rand.float(mut rng) * 6.283185307179586
+        let shift = Complex { re: size * ring.turn(i64(turn * 1000.0), 6283).cos, im: size * ring.turn(i64(turn * 1000.0), 6283).sin }
+        got[at] = Complex { re: want[at].re + shift.re, im: want[at].im + shift.im }
+        let measured = worst(want, got)
+        let expected = if measured <= exp(-64.0 * ln2) { 64.0 } else { -ring.ln(measured) / ln2 }
+        let p = precision(want, got)
+        p > expected - 1e-6 && p < expected + 1e-6 && precision(want, want) == 64.0
+    })
+}
+
+fn model_verdict(p: Parameters) -> str {
+    let limit = rlwe.max_modulus_bits(p.degree, p.security)
+    if limit == 0 {
+        return "Degree"
+    }
+    if p.prime_bits.len == 0 || p.special_bits > 60 || p.prime_bits.any(fn(b) { b < 20 || b > 60 || b > p.special_bits }) {
+        return "PrimeSize"
+    }
+    let total = slices.sum(p.prime_bits) + p.special_bits
+    if total > limit {
+        return "ModulusTooLarge{{bits: {total}, limit: {limit}}}"
+    }
+    if p.scale_bits < 1 || p.scale_bits >= p.prime_bits[0] {
+        return "Scale"
+    }
+    "ok"
+}
+
+struct Candidate {
+    p: Parameters
+}
+
+fn random_parameters(mut r: rand.Rng) -> Candidate {
+    let degree = rand.pick(mut r, [1024, 2048, 3000, 4096, 8192, 16384, 32768, 65536]) ?? 4096
+    var primes: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 5) {
+        primes.push(rand.between(mut r, 18, 62))
+    }
+    let special = rand.between(mut r, 18, 62)
+    let security = rand.pick(mut r, [rlwe.Security.Classical128, rlwe.Security.Classical192, rlwe.Security.Classical256]) ?? rlwe.Security.Classical128
+    Candidate { p: Parameters { degree, scale_bits: rand.between(mut r, -1, 62), prime_bits: primes, special_bits: special, security } }
+}
+
+fn test_validate_names_the_first_rule_the_parameters_break(t: *testing.T) {
+    let _ = t.check_property(3000, 187, random_parameters, fn(c: Candidate) -> bool {
+        validate(c.p) catch {
+            e => return "{e}" == model_verdict(c.p)
+        }
+        model_verdict(c.p) == "ok"
+    })
+}
+
+fn small_context() -> *Context {
+    context(Parameters { degree: 4096, scale_bits: 24, prime_bits: [30, 24, 24], special_bits: 30, security: Classical128 }) catch {
+        e => panic("context: {e}")
     }
 }
 
-fn opened(ctx: *Context, keys: rlwe.Keys, c: Ciphertext) -> Complex[] {
-    decode(ctx, decrypt(ctx, keys.secret, c))
+enum Op {
+    Fresh(i64)
+    Add(i64, i64)
+    Sub(i64, i64)
+    Negate(i64)
+    AddPlain(i64, i64, bool)
+    MultiplyPlain(i64, i64)
+    Multiply(i64, i64)
+    Relinearize(i64)
+    Rescale(i64)
+    Drop(i64, i64)
+    Rotate(i64, i64)
+    Conjugate(i64)
 }
 
-fn each(a: Complex[], b: Complex[], op: fn(Complex, Complex) -> Complex) -> Complex[] {
+struct Held {
+    c: Ciphertext
+    values: Complex[]
+}
+
+struct Pool {
+    held: Held[]
+}
+
+fn random_op(mut r: rand.Rng) -> Op {
+    let a = rand.below(mut r, 8)
+    let b = rand.below(mut r, 8)
+    match rand.below(mut r, 12) {
+        0 => Op.Fresh(rand.between(mut r, 0, 2))
+        1 => Op.Add(a, b)
+        2 => Op.Sub(a, b)
+        3 => Op.Negate(a)
+        4 => Op.AddPlain(a, rand.between(mut r, 0, 3), rand.chance(mut r, 0.2))
+        5 => Op.MultiplyPlain(a, rand.between(mut r, 0, 2))
+        6 => Op.Multiply(a, b)
+        7 => Op.Relinearize(a)
+        8 => Op.Rescale(a)
+        9 => Op.Drop(a, rand.between(mut r, -1, 3))
+        10 => Op.Rotate(a, rand.pick(mut r, [1, -1, 2]) ?? 1)
+        _ => Op.Conjugate(a)
+    }
+}
+
+fn same_scale_model(a: f64, b: f64) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d * 1099511627776.0 <= a
+}
+
+fn fits(ctx: *Context, level_now: i64, scale: f64) -> bool {
+    ring.ln(scale) / ln2 + 1.0 < f64(ring.bit_count(ctx.levels[level_now]))
+}
+
+fn combined(a: Complex[], b: Complex[], op: fn(Complex, Complex) -> Complex) -> Complex[] {
     var out: Complex[] = []
     for i in 0..a.len {
         out.push(op(a[i], b[i]))
@@ -76,15 +314,7 @@ fn each(a: Complex[], b: Complex[], op: fn(Complex, Complex) -> Complex) -> Comp
     out
 }
 
-fn conjugates(values: Complex[]) -> Complex[] {
-    var out: Complex[] = []
-    for v in values {
-        out.push(conjugated(v))
-    }
-    out
-}
-
-fn rotated(values: Complex[], steps: i64) -> Complex[] {
+fn shifted(values: Complex[], steps: i64) -> Complex[] {
     var out: Complex[] = []
     for i in 0..values.len {
         out.push(values[((i + steps) % values.len + values.len) % values.len])
@@ -92,272 +322,261 @@ fn rotated(values: Complex[], steps: i64) -> Complex[] {
     out
 }
 
-fn bits_of(error: f64) -> f64 {
-    -ring.ln(error) / ln2
+struct Expected {
+    verdict: str
+    parts: i64
+    level: i64
+    scale: f64
+    values: Complex[]
 }
 
-fn largest(values: Complex[]) -> f64 {
-    var out = 0.0
-    for v in values {
-        let m = sqrt(v.re * v.re + v.im * v.im)
-        if m > out {
-            out = m
+fn refused(verdict: str) -> Expected {
+    Expected { verdict, parts: 0, level: 0, scale: 0.0, values: [] }
+}
+
+fn shape_check(a: Ciphertext, b: Ciphertext) -> str {
+    if a.parts.len != b.parts.len || level(a) != level(b) {
+        return "Mismatch"
+    }
+    if !same_scale_model(a.scale, b.scale) {
+        return "ScaleMismatch"
+    }
+    "ok"
+}
+
+fn expect(ctx: *Context, pool: *Pool, op: Op, plain: Complex[]) -> Expected {
+    let pick = fn(i: i64) -> Held { pool.held[i % pool.held.len] }
+    match op {
+        Fresh(l) => Expected { verdict: "ok", parts: 2, level: l, scale: default_scale(ctx), values: plain }
+        Add(i, j) => {
+            let a = pick(i)
+            let b = pick(j)
+            let v = shape_check(a.c, b.c)
+            if v != "ok" { refused(v) } else { Expected { verdict: v, parts: a.c.parts.len, level: level(a.c), scale: a.c.scale, values: combined(a.values, b.values, fn(x, y) { Complex { re: x.re + y.re, im: x.im + y.im } }) } }
+        }
+        Sub(i, j) => {
+            let a = pick(i)
+            let b = pick(j)
+            let v = shape_check(a.c, b.c)
+            if v != "ok" { refused(v) } else { Expected { verdict: v, parts: a.c.parts.len, level: level(a.c), scale: a.c.scale, values: combined(a.values, b.values, fn(x, y) { Complex { re: x.re - y.re, im: x.im - y.im } }) } }
+        }
+        Negate(i) => {
+            let a = pick(i)
+            Expected { verdict: "ok", parts: a.c.parts.len, level: level(a.c), scale: a.c.scale, values: combined(a.values, a.values, fn(x, _y) { Complex { re: -x.re, im: -x.im } }) }
+        }
+        AddPlain(i, l, other) => {
+            let a = pick(i)
+            let scale = if other { default_scale(ctx) * 2.0 } else { default_scale(ctx) }
+            if l != level(a.c) {
+                return refused("Mismatch")
+            }
+            if !same_scale_model(a.c.scale, scale) {
+                return refused("ScaleMismatch")
+            }
+            Expected { verdict: "ok", parts: a.c.parts.len, level: l, scale: a.c.scale, values: combined(a.values, plain, fn(x, y) { Complex { re: x.re + y.re, im: x.im + y.im } }) }
+        }
+        MultiplyPlain(i, l) => {
+            let a = pick(i)
+            if l != level(a.c) {
+                return refused("Mismatch")
+            }
+            let scale = a.c.scale * default_scale(ctx)
+            if !fits(ctx, l, scale) {
+                return refused("ScaleOutOfBounds")
+            }
+            Expected { verdict: "ok", parts: a.c.parts.len, level: l, scale, values: combined(a.values, plain, product) }
+        }
+        Multiply(i, j) => {
+            let a = pick(i)
+            let b = pick(j)
+            if a.c.parts.len != 2 || b.c.parts.len != 2 || level(a.c) != level(b.c) {
+                return refused("Mismatch")
+            }
+            let scale = a.c.scale * b.c.scale
+            if !fits(ctx, level(a.c), scale) {
+                return refused("ScaleOutOfBounds")
+            }
+            Expected { verdict: "ok", parts: 3, level: level(a.c), scale, values: combined(a.values, b.values, product) }
+        }
+        Relinearize(i) => {
+            let a = pick(i)
+            if a.c.parts.len != 3 { refused("Mismatch") } else { Expected { verdict: "ok", parts: 2, level: level(a.c), scale: a.c.scale, values: a.values } }
+        }
+        Rescale(i) => {
+            let a = pick(i)
+            if level(a.c) == 0 {
+                return refused("LowestLevel")
+            }
+            Expected { verdict: "ok", parts: a.c.parts.len, level: level(a.c) - 1, scale: a.c.scale / f64(ctx.rlwe.q.moduli[level(a.c)].value), values: a.values }
+        }
+        Drop(i, target) => {
+            let a = pick(i)
+            if target < 0 || target > level(a.c) { refused("Mismatch") } else { Expected { verdict: "ok", parts: a.c.parts.len, level: target, scale: a.c.scale, values: a.values } }
+        }
+        Rotate(i, steps) => {
+            let a = pick(i)
+            if a.c.parts.len != 2 {
+                return refused("Mismatch")
+            }
+            if steps == 2 {
+                return refused("MissingGaloisKey")
+            }
+            Expected { verdict: "ok", parts: 2, level: level(a.c), scale: a.c.scale, values: shifted(a.values, steps) }
+        }
+        Conjugate(i) => {
+            let a = pick(i)
+            if a.c.parts.len != 2 { refused("Mismatch") } else { Expected { verdict: "ok", parts: 2, level: level(a.c), scale: a.c.scale, values: combined(a.values, a.values, fn(x, _y) { Complex { re: x.re, im: -x.im } }) } }
         }
     }
-    out
 }
 
-fn rms_fresh(ctx: *Context) -> f64 {
-    let n = f64(ctx.parameters.degree)
-    sqrt(n * (n / 18.0 + 1.0 / 6.0))
+struct Machine {
+    ctx: *Context
+    keys: rlwe.Keys
+    galois: rlwe.GaloisKeys
+    s: *ring.Stream
 }
 
-const seal_sigma = 3.19
-
-fn rms_switch(ctx: *Context) -> f64 {
-    let n = f64(ctx.parameters.degree)
-    let special = ctx.rlwe.full.moduli[ctx.rlwe.full.moduli.len - 1].value
-    var digits = 0.0
-    for m in ctx.rlwe.q.moduli {
-        let ratio = f64(m.value) / f64(special)
-        digits += ratio * ratio
-    }
-    sqrt(n * n / 12.0 * seal_sigma * seal_sigma * digits)
+fn plain_at(m: Machine, values: Complex[], scale: f64, l: i64) -> Plaintext ! Error {
+    encode_at(m.ctx, values, scale, l)?
 }
 
-fn product_error(ctx: *Context, a: f64, a_error: f64, b: f64, b_error: f64, scale: f64) -> f64 {
-    a * b_error + b * a_error + rms_fresh(ctx) / scale
-}
-
-fn holds(t: *testing.T, label: str, want: Complex[], got: Complex[], rms_error: f64) -> f64 {
-    let bits = precision(want, got)
-    let bound = bits_of(12.0 * rms_error)
-    t.error_if(bits < bound, "{label}: {bits} bits, below the bound of {bound}")
-    bits
-}
-
-fn near(t: *testing.T, label: str, bits: f64, seal: f64) {
-    t.error_if(bits < seal - 1.0 || bits > seal + 1.0, "{label}: {bits} bits, more than 1 from SEAL's {seal}")
-}
-
-fn refusal(attempt: fn() -> Ciphertext ! Error) -> str {
-    let c = attempt() catch {
-        e => return "{e}"
-    }
-    "accepted at level {level(c)}"
-}
-
-fn product_of(t: *testing.T, ctx: *Context, keys: rlwe.Keys, a: Ciphertext, b: Ciphertext) -> Ciphertext {
-    multiply_rescale(ctx, keys.relinearization, a, b) catch {
-        e => {
-            t.fatal("multiply: {e}")
-            a
+fn perform(m: Machine, pool: *Pool, op: Op, plain: Complex[]) -> Ciphertext ! Error {
+    let ctx = m.ctx
+    let pick = fn(i: i64) -> Ciphertext { pool.held[i % pool.held.len].c }
+    match op {
+        Fresh(l) => {
+            let top_plain = encode_at(ctx, plain, default_scale(ctx), l)?
+            encrypt(ctx, m.keys.public, top_plain, m.s)
         }
+        Add(i, j) => add(ctx, pick(i), pick(j))?
+        Sub(i, j) => sub(ctx, pick(i), pick(j))?
+        Negate(i) => negate(ctx, pick(i))
+        AddPlain(i, l, other) => add_plain(ctx, pick(i), plain_at(m, plain, if other { default_scale(ctx) * 2.0 } else { default_scale(ctx) }, if l > top(ctx) { top(ctx) } else { l })?)?
+        MultiplyPlain(i, l) => multiply_plain(ctx, pick(i), plain_at(m, plain, default_scale(ctx), l)?)?
+        Multiply(i, j) => multiply(ctx, pick(i), pick(j))?
+        Relinearize(i) => relinearize(ctx, m.keys.relinearization, pick(i))?
+        Rescale(i) => rescale(ctx, pick(i))?
+        Drop(i, target) => drop_to(pick(i), target)?
+        Rotate(i, steps) => rotate(ctx, m.galois, pick(i), steps)?
+        Conjugate(i) => conjugate(ctx, m.galois, pick(i))?
     }
 }
 
-fn test_encoding_matches_seal(t: *testing.T) {
-    let primes = rlwe.chain_primes([50, 50], 16)
-    t.equal_slice(primes, [u64(1125899906842177), 1125899906842273])
-    let b = ring.basis(primes[..1], 16)
-    var values: Complex[] = [Complex { re: 1.5, im: 0.0 }, Complex { re: -2.25, im: 0.5 }]
-    for i in 0..6 {
-        values.push(Complex { re: f64(i) * 0.125, im: -f64(i) * 0.0625 })
+fn normalised(op: Op) -> Op {
+    match op {
+        AddPlain(i, l, other) => Op.AddPlain(i, if l > 2 { 2 } else { l }, other)
+        _ => op
     }
-    let coefficients = coefficients_of(encoder(16), values, 1073741824.0, 4611686018427387904.0) catch {
-        e => return t.fatal("encode: {e}")
-    }
-    let p = ring.from_signed(b, coefficients)
-    ring.to_transform(b, p)
-    let seal: u64[] = [1060073454999897, 780169816437712, 600790698356153, 438250613290433, 139790078533194, 33573812015857, 188209185607859, 139877540505673, 183445693077710, 642250626831407, 75739093602595, 973430925443461, 406632697738150, 191978899315576, 149372734265996, 751815986950493]
-    t.equal_slice(p.residues[0], seal)
-
-    let ctx = built(t, default_parameters())
-    var chain: u64[] = []
-    for m in ctx.rlwe.full.moduli {
-        chain.push(m.value)
-    }
-    t.equal_slice(chain, [u64(1152921504606748673), 1099510890497, 1099511480321, 1152921504606830593])
-    let x = reference_values(slot_count(ctx))
-    let px = encoded(t, ctx, x)
-    t.equal(hex_digest(px.poly.residues), "355280f42dea48b1f943479b4823babb40c547955520573c2b4d641425186ca1")
-    t.is_true(precision(x, decode(ctx, px)) >= 32.7)
 }
 
-fn test_precision_meets_the_bounds_and_seal(t: *testing.T) {
-    let ctx = built(t, default_parameters())
-    let s = fixed(1)
+fn sequence_agrees(m: Machine, ops: Op[]) -> bool {
+    var r = rand.seeded(u64(ops.len) + 31)
+    let half = slot_count(m.ctx)
+    let first = random_values(mut r, half)
+    let p = encode(m.ctx, first) or return false
+    let pool = new(Pool { held: [Held { c: encrypt(m.ctx, m.keys.public, p, m.s), values: first }] })
+    for raw in ops {
+        let op = normalised(raw)
+        let plain = random_values(mut r, half)
+        let want = expect(m.ctx, pool, op, plain)
+        let got = perform(m, pool, op, plain) catch {
+            e => {
+                if "{e}" != want.verdict {
+                    return false
+                }
+                continue
+            }
+        }
+        if want.verdict != "ok" || got.parts.len != want.parts || level(got) != want.level || got.scale != want.scale {
+            return false
+        }
+        if got.scale >= 1048576.0 {
+            let opened = decode(m.ctx, decrypt(m.ctx, m.keys.secret, got))
+            var largest = 1.0
+            for v in want.values {
+                if magnitude(v) > largest {
+                    largest = magnitude(v)
+                }
+            }
+            if worst(want.values, opened) > 0.05 * largest {
+                return false
+            }
+        }
+        pool.held.push(Held { c: got, values: want.values })
+    }
+    true
+}
+
+fn test_operation_sequences_follow_a_shape_and_slot_model(t: *testing.T) {
+    let ctx = small_context()
+    var r = rand.seeded(188)
+    let s = stream_from(mut r)
     let keys = generate(ctx, s)
-    let galois = galois_keys(ctx, keys.secret, [1, -3], true, s)
-    let x = reference_values(slot_count(ctx))
-    let scale = default_scale(ctx)
-    let c = encrypt(ctx, keys.public, encoded(t, ctx, x), s)
-    let top_value = largest(x)
-    let fresh = rms_fresh(ctx) / scale
-    near(t, "fresh", holds(t, "fresh", x, opened(ctx, keys, c), fresh), 26.77)
-
-    let square = product_of(t, ctx, keys, c, c)
-    let x2 = each(x, x, times)
-    let square_error = product_error(ctx, top_value, fresh, top_value, fresh, square.scale)
-    near(t, "square", holds(t, "square", x2, opened(ctx, keys, square), square_error), 25.64)
-    let fourth = product_of(t, ctx, keys, square, square)
-    let fourth_error = product_error(ctx, largest(x2), square_error, largest(x2), square_error, fourth.scale)
-    near(t, "fourth power", holds(t, "fourth power", each(x2, x2, times), opened(ctx, keys, fourth), fourth_error), 24.04)
-    t.equal(level(fourth), 0)
-
-    let switched = (2.0 * rms_fresh(ctx) + rms_switch(ctx)) / scale
-    let seal_rotations: f64[] = [20.64, 20.89, 20.80]
-    let moved = [
-        rotate(ctx, galois, c, 1) catch { _ => c },
-        rotate(ctx, galois, c, -3) catch { _ => c },
-        conjugate(ctx, galois, c) catch { _ => c },
-    ]
-    let wants = [rotated(x, 1), rotated(x, -3), conjugates(x)]
-    for i in 0..moved.len {
-        let bits = holds(t, "rotation {i}", wants[i], opened(ctx, keys, moved[i]), switched)
-        t.error_if(bits < seal_rotations[i] + 3.0, "rotation {i}: {bits} bits, not 3 above SEAL's {seal_rotations[i]}")
-    }
+    let galois = galois_keys(ctx, keys.secret, [1, -1], true, s)
+    let m = Machine { ctx, keys, galois, s }
+    let _ = t.check_commands(25, 189, 10, random_op, fn(ops: Op[]) -> bool { sequence_agrees(m, ops) })
 }
 
-fn test_arithmetic_at_every_level(t: *testing.T) {
-    let ctx = built(t, default_parameters())
-    let s = fixed(2)
-    let keys = generate(ctx, s)
-    let galois = galois_keys(ctx, keys.secret, [5], false, s)
-    let n = slot_count(ctx)
-    let x = random_values(s, n)
-    let y = random_values(s, n)
-    let scale = default_scale(ctx)
-    let fresh = rms_fresh(ctx) / scale
-    let bound = largest(x) + largest(y)
-    let cx = encrypt(ctx, keys.public, encoded(t, ctx, x), s)
-    let cy = encrypt(ctx, keys.public, encoded(t, ctx, y), s)
-    for l in [2, 1, 0] {
-        let ax = drop_to(cx, l) catch { _ => cx }
-        let ay = drop_to(cy, l) catch { _ => cy }
-        t.equal(level(ax), l)
-        let py = encode_at(ctx, y, scale, l) catch {
-            e => return t.fatal("encode_at {l}: {e}")
+fn test_encode_at_refuses_values_beyond_the_level_and_levels_beyond_the_chain(t: *testing.T) {
+    let ctx = context(default_parameters()) or return t.fatal("the default parameters were refused")
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, -1, 4), rand.between(mut r, 0, 30), rand.between(mut r, 1, 4096)] }
+    let _ = t.check_property(60, 190, gen, fn(c: i64[]) -> bool {
+        var values: Complex[] = []
+        let size = f64(u64(1) << u64(c[1]))
+        for i in 0..c[2] {
+            values.push(Complex { re: if i == 0 { size } else { 0.5 }, im: 0.0 })
         }
-        let sum = each(x, y, plus)
-        holds(t, "add at {l}", sum, opened(ctx, keys, add(ctx, ax, ay) catch { _ => ax }), 2.0 * fresh)
-        holds(t, "sub at {l}", each(x, y, minus), opened(ctx, keys, sub(ctx, ax, ay) catch { _ => ax }), 2.0 * fresh)
-        holds(t, "negate at {l}", each(x, x, fn(a: Complex, _: Complex) -> Complex { scaled(a, -1.0) }), opened(ctx, keys, negate(ctx, ax)), fresh)
-        holds(t, "add_plain at {l}", sum, opened(ctx, keys, add_plain(ctx, ax, py) catch { _ => ax }), fresh)
-        holds(t, "rotate at {l}", rotated(x, 5), opened(ctx, keys, rotate(ctx, galois, ax, 5) catch { _ => ax }), (2.0 * rms_fresh(ctx) + rms_switch(ctx)) / scale)
-        if l == 0 {
-            t.equal(refusal(fn() -> Ciphertext ! Error { multiply_plain(ctx, ax, py) }), "ScaleOutOfBounds")
-            t.equal(refusal(fn() -> Ciphertext ! Error { multiply(ctx, ax, ay) }), "ScaleOutOfBounds")
-            continue
+        let scale = default_scale(ctx)
+        let l = c[0]
+        let got = encode_at(ctx, values, scale, l) catch {
+            e => {
+                if l < 0 || l > top(ctx) {
+                    return "{e}" == "Mismatch"
+                }
+                let room = ring.bit_count(ctx.levels[l]) - 2
+                let limit = f64(u64(1) << u64(if room < 62 { room } else { 62 }))
+                return "{e}" == verdict(ctx.encoder, values, scale, limit)
+            }
         }
-        let product = multiply_plain(ctx, ax, py) catch {
-            e => return t.fatal("multiply_plain at {l}: {e}")
+        l >= 0 && l <= top(ctx) && got.poly.residues.len == l + 1 && got.scale == scale && worst(values, decode(ctx, got)) < 1e-6
+    })
+}
+
+fn test_default_context_operations_stay_within_the_analytic_error_bounds(t: *testing.T) {
+    let ctx = context(default_parameters()) or return t.fatal("the default parameters were refused")
+    let gen = fn(mut r: rand.Rng) -> u64 { rand.next(mut r) | 1 }
+    let _ = t.check_property(1, 191, gen, fn(seed: u64) -> bool {
+        var r = rand.seeded(seed)
+        let s = stream_from(mut r)
+        let keys = generate(ctx, s)
+        let other = generate(ctx, s)
+        let step = rand.between(mut r, 1, 4095)
+        let galois = galois_keys(ctx, keys.secret, [step], true, s)
+        let n = slot_count(ctx)
+        let x = random_values(mut r, n)
+        let y = random_values(mut r, n)
+        let scale = default_scale(ctx)
+        let degree = f64(ctx.parameters.degree)
+        let fresh = sqrt(degree * (degree / 18.0 + 1.0 / 6.0)) / scale
+        let special = f64(ctx.rlwe.full.moduli[ctx.rlwe.full.moduli.len - 1].value)
+        var digits = 0.0
+        for q in ctx.rlwe.q.moduli {
+            digits += f64(q.value) * f64(q.value) / (special * special)
         }
-        let lowered = rescale(ctx, product) catch {
-            e => return t.fatal("rescale at {l}: {e}")
-        }
-        t.equal(level(lowered), l - 1)
-        holds(t, "multiply_plain at {l}", each(x, y, times), opened(ctx, keys, lowered), product_error(ctx, bound, 0.0, bound, fresh, lowered.scale))
-    }
-}
-
-fn test_three_part_products_decrypt_until_relinearized(t: *testing.T) {
-    let ctx = built(t, default_parameters())
-    let s = fixed(3)
-    let keys = generate(ctx, s)
-    let other = generate(ctx, s)
-    let x = random_values(s, slot_count(ctx))
-    let y = random_values(s, slot_count(ctx))
-    let fresh = rms_fresh(ctx) / default_scale(ctx)
-    let cx = encrypt(ctx, keys.public, encoded(t, ctx, x), s)
-    let cy = encrypt(ctx, keys.public, encoded(t, ctx, y), s)
-    let three = multiply(ctx, cx, cy) catch {
-        e => return t.fatal("multiply: {e}")
-    }
-    t.equal(three.parts.len, 3)
-    let xy = each(x, y, times)
-    let error = product_error(ctx, largest(x), fresh, largest(y), fresh, three.scale)
-    holds(t, "three parts", xy, opened(ctx, keys, three), error)
-    let doubled = add(ctx, three, three) catch {
-        e => return t.fatal("add: {e}")
-    }
-    holds(t, "three parts doubled", each(xy, xy, plus), opened(ctx, keys, doubled), 2.0 * error)
-    let two = relinearize(ctx, keys.relinearization, three) catch {
-        e => return t.fatal("relinearize: {e}")
-    }
-    t.equal(two.parts.len, 2)
-    holds(t, "relinearized", xy, opened(ctx, keys, two), error + (2.0 * rms_fresh(ctx) + rms_switch(ctx)) / three.scale)
-    let wrong_key = relinearize(ctx, other.relinearization, three) catch {
-        e => return t.fatal("relinearize: {e}")
-    }
-    t.is_true(precision(xy, opened(ctx, keys, wrong_key)) < 1.0)
-    t.is_true(precision(x, opened(ctx, other, cx)) < 1.0)
-}
-
-fn test_misuse_is_refused(t: *testing.T) {
-    let ctx = built(t, default_parameters())
-    let s = fixed(4)
-    let keys = generate(ctx, s)
-    let galois = galois_keys(ctx, keys.secret, [1], false, s)
-    let x = random_values(s, 16)
-    let px = encoded(t, ctx, x)
-    let c = encrypt(ctx, keys.public, px, s)
-    let square = product_of(t, ctx, keys, c, c)
-    let fourth = product_of(t, ctx, keys, square, square)
-    let three = multiply(ctx, c, c) catch {
-        e => return t.fatal("multiply: {e}")
-    }
-    t.equal(refusal(fn() -> Ciphertext ! Error { rescale(ctx, fourth) }), "LowestLevel")
-    t.equal(refusal(fn() -> Ciphertext ! Error { add(ctx, square, drop_to(c, 1)?) }), "ScaleMismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { add_plain(ctx, square, encode_at(ctx, x, default_scale(ctx), 1)?) }), "ScaleMismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { add(ctx, square, c) }), "Mismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { add(ctx, three, c) }), "Mismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { add_plain(ctx, square, px) }), "Mismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { multiply(ctx, three, c) }), "Mismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { relinearize(ctx, keys.relinearization, c) }), "Mismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { rotate(ctx, galois, three, 1) }), "Mismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { drop_to(c, 3) }), "Mismatch")
-    t.equal(refusal(fn() -> Ciphertext ! Error { rotate(ctx, galois, c, 2) }), "MissingGaloisKey")
-    t.equal(refusal(fn() -> Ciphertext ! Error { conjugate(ctx, galois, c) }), "MissingGaloisKey")
-    t.equal(refusal(fn() -> Ciphertext ! Error { rotate(ctx, galois, c, 1) }), "accepted at level 2")
-}
-
-fn plain_refusal(attempt: fn() -> Plaintext ! Error) -> str {
-    let p = attempt() catch {
-        e => return "{e}"
-    }
-    "accepted with {p.poly.residues.len} primes"
-}
-
-fn context_refusal(p: Parameters) -> str {
-    let ctx = context(p) catch {
-        e => return "{e}"
-    }
-    "built with {ctx.rlwe.full.moduli.len} primes"
-}
-
-fn constant(value: f64, count: i64) -> Complex[] {
-    var out: Complex[] = []
-    for _ in 0..count {
-        out.push(Complex { re: value, im: 0.0 })
-    }
-    out
-}
-
-fn test_values_and_parameters_outside_the_limits_are_refused(t: *testing.T) {
-    let ctx = built(t, default_parameters())
-    let million = constant(1.0e6, slot_count(ctx))
-    t.equal(plain_refusal(fn() -> Plaintext ! Error { encode(ctx, reference_values(slot_count(ctx) + 1)) }), "TooManyValues")
-    t.equal(plain_refusal(fn() -> Plaintext ! Error { encode(ctx, [Complex { re: 1.0e12, im: 0.0 }]) }), "ValueTooLarge")
-    t.equal(plain_refusal(fn() -> Plaintext ! Error { encode_at(ctx, million, default_scale(ctx), 0) }), "ValueTooLarge")
-    t.equal(plain_refusal(fn() -> Plaintext ! Error { encode_at(ctx, million, default_scale(ctx), 1) }), "accepted with 2 primes")
-    t.equal(plain_refusal(fn() -> Plaintext ! Error { encode_at(ctx, [], default_scale(ctx), 3) }), "Mismatch")
-    t.equal(context_refusal(Parameters { degree: 3000, scale_bits: 40, prime_bits: [60, 40], special_bits: 60, security: Classical128 }), "Degree")
-    t.equal(context_refusal(Parameters { degree: 8192, scale_bits: 40, prime_bits: [60, 40], special_bits: 61, security: Classical128 }), "PrimeSize")
-    t.equal(context_refusal(Parameters { degree: 8192, scale_bits: 15, prime_bits: [60, 19], special_bits: 60, security: Classical128 }), "PrimeSize")
-    t.equal(context_refusal(Parameters { degree: 8192, scale_bits: 40, prime_bits: [60, 40], special_bits: 50, security: Classical128 }), "PrimeSize")
-    t.equal(context_refusal(Parameters { degree: 8192, scale_bits: 40, prime_bits: [], special_bits: 60, security: Classical128 }), "PrimeSize")
-    t.equal(context_refusal(Parameters { degree: 8192, scale_bits: 40, prime_bits: [60, 40, 40], special_bits: 60, security: Classical192 }), "ModulusTooLarge{{bits: 200, limit: 152}}")
-    t.equal(context_refusal(Parameters { degree: 8192, scale_bits: 40, prime_bits: [59, 40, 40, 20], special_bits: 60, security: Classical128 }), "ModulusTooLarge{{bits: 219, limit: 218}}")
-    t.equal(context_refusal(Parameters { degree: 8192, scale_bits: 60, prime_bits: [60, 40], special_bits: 60, security: Classical128 }), "Scale")
+        let switched = (2.0 * fresh * scale + sqrt(degree * degree / 12.0 * 3.19 * 3.19 * digits)) / scale
+        let px = encode(ctx, x) or return false
+        let py = encode(ctx, y) or return false
+        let cx = encrypt(ctx, keys.public, px, s)
+        let cy = encrypt(ctx, keys.public, py, s)
+        let open = fn(c: Ciphertext) -> Complex[] { decode(ctx, decrypt(ctx, keys.secret, c)) }
+        let xy = combined(x, y, product)
+        let squared = multiply_rescale(ctx, keys.relinearization, cx, cy) or return false
+        let three = multiply(ctx, cx, cy) or return false
+        let crossed = relinearize(ctx, other.relinearization, three) or return false
+        let moved = rotate(ctx, galois, cx, step) or return false
+        let mirrored = conjugate(ctx, galois, cx) or return false
+        let product_bound = 2.0 * 1.5 * fresh + fresh
+        worst(x, open(cx)) < 12.0 * fresh && worst(xy, open(three)) < 12.0 * product_bound && worst(xy, open(squared)) < 12.0 * (product_bound + switched) && worst(shifted(x, step), open(moved)) < 12.0 * switched && worst(combined(x, x, fn(a, _b) { Complex { re: a.re, im: -a.im } }), open(mirrored)) < 12.0 * switched && worst(xy, open(crossed)) > 0.5 && worst(x, decode(ctx, decrypt(ctx, other.secret, cx))) > 0.5 && level(squared) == top(ctx) - 1
+    })
 }

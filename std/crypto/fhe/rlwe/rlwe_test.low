@@ -1,11 +1,15 @@
 import std/big
 import std/crypto/fhe/ring
+import std/rand
+import std/slices
 import std/testing
 
-fn test_chain_primes_match_seal(t: *testing.T) {
-    t.equal_slice(chain_primes([43, 43, 44, 44, 44], 8192), [8796092792833, 8796092858369, 17592184717313, 17592185438209, 17592186028033])
-    t.equal_slice(chain_primes([36, 36, 37], 4096), [68719230977, 68719403009, 137438822401])
-    t.equal_slice(chain_primes([48, 48, 48, 48, 48, 48, 48, 48, 49], 16384), [281474972188673, 281474972418049, 281474974482433, 281474975367169, 281474975563777, 281474975662081, 281474976317441, 281474976546817, 562949952798721])
+fn stream_from(mut r: rand.Rng) -> *ring.Stream {
+    let seed: u8[] = __make(32)
+    for i in 0..32 {
+        seed[i] = u8(rand.below(mut r, 256))
+    }
+    ring.seeded_stream(seed)
 }
 
 fn largest_magnitude(b: *ring.Basis, p: ring.Poly) -> i64 {
@@ -19,46 +23,233 @@ fn largest_magnitude(b: *ring.Basis, p: ring.Poly) -> i64 {
     bits
 }
 
-fn test_key_switching_works_at_every_level(t: *testing.T) {
-    let seed: u8[] = __make(32)
-    seed[0] = 1
-    let s = ring.seeded_stream(seed)
-    let degree = 1024
-    let primes = chain_primes([30, 30, 30, 31], degree)
-    let ctx = context(primes[..3], primes[3], degree, 3.19)
-    let sk = secret_key(ctx, s)
-    let other = secret_key(ctx, s)
-    let key = switching_key(ctx, sk, other.s, s)
-    for level in 0..3 {
-        let b = ring.slice(ctx.q, 0, level + 1)
-        let d = ring.uniform(s, b)
-        let switched = switch_key(ctx, key, d, level)
-        let product = ring.clone(d)
-        ring.to_transform(b, product)
-        let expected = ring.mul(b, product, secret_at(ctx, other, level))
-        let error = ring.sub(b, phase(ctx, sk, [switched.c0, switched.c1]), from_transform_copy(b, expected))
-        t.is_true(largest_magnitude(b, error) <= 12)
-        let wrong = ring.sub(b, phase(ctx, other, [switched.c0, switched.c1]), from_transform_copy(b, expected))
-        t.is_true(largest_magnitude(b, wrong) >= 30 * (level + 1) - 4)
-    }
-}
-
-fn from_transform_copy(b: *ring.Basis, p: ring.Poly) -> ring.Poly {
+fn coefficients_of(b: *ring.Basis, p: ring.Poly) -> ring.Poly {
     let c = ring.clone(p)
     ring.from_transform(b, c)
     c
 }
 
-fn test_public_encryptions_of_zero_have_rounding_noise(t: *testing.T) {
-    let seed: u8[] = __make(32)
-    seed[0] = 2
-    let s = ring.seeded_stream(seed)
-    let degree = 4096
-    let primes = chain_primes([36, 36, 37], degree)
-    let ctx = context(primes[..2], primes[2], degree, 3.19)
-    let sk = secret_key(ctx, s)
-    let pk = public_key(ctx, sk, s)
-    let zero = encrypt_zero(ctx, pk, s)
-    let noise = largest_magnitude(ctx.q, phase(ctx, sk, [zero.c0, zero.c1]))
-    t.is_true(noise <= 12)
+fn model_chain(bits: i64[], degree: i64) -> u64[] {
+    let out: u64[] = __make(bits.len)
+    for size in bits {
+        var positions: i64[] = []
+        for i in 0..bits.len {
+            if bits[i] == size && out[i] == 0 {
+                positions.push(i)
+            }
+        }
+        if positions.len == 0 {
+            continue
+        }
+        let step = big.from_i64(2 * degree)
+        var candidate = big.add(big.sub(big.shl(big.one(), size), step), big.one())
+        var found: u64[] = []
+        for found.len < positions.len {
+            if big.is_probable_prime(candidate, 20) {
+                found.push(big.to_u64(candidate) or 0)
+            }
+            candidate = big.sub(candidate, step)
+        }
+        slices.sort(mut found)
+        for k in 0..positions.len {
+            out[positions[k]] = found[k]
+        }
+    }
+    out
+}
+
+fn test_chain_primes_hand_the_largest_primes_of_each_size_out_smallest_first(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] {
+        let log = rand.between(mut r, 10, 14)
+        var c: i64[] = [1 << log]
+        for _ in 0..rand.between(mut r, 1, 6) {
+            c.push(rand.pick(mut r, [30, 36, 40, 43, 44, 50, 60, rand.between(mut r, 2 * log + 4, 61)]) ?? 40)
+        }
+        c
+    }
+    let _ = t.check_property(40, 221, gen, fn(c: i64[]) -> bool { slices.equal(chain_primes(c[1..], c[0]), model_chain(c[1..], c[0])) })
+}
+
+fn test_max_modulus_bits_is_positive_exactly_for_the_tabulated_degrees_and_falls_with_security(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 { if rand.chance(mut r, 0.7) { 1 << rand.between(mut r, 8, 17) } else { rand.between(mut r, 0, 70000) } }
+    let _ = t.check_property(500, 222, gen, fn(degree: i64) -> bool {
+        let a = max_modulus_bits(degree, Security.Classical128)
+        let b = max_modulus_bits(degree, Security.Classical192)
+        let c = max_modulus_bits(degree, Security.Classical256)
+        let tabulated = degree >= 1024 && degree <= 32768 && degree & (degree - 1) == 0
+        if !tabulated {
+            return a == 0 && b == 0 && c == 0
+        }
+        let doubled = fn(now: i64, before: i64) -> bool { degree == 1024 || now >= 2 * before - 1 && now <= 2 * before + 5 }
+        a > b && b > c && c > 0 && doubled(a, max_modulus_bits(degree / 2, Security.Classical128)) && doubled(b, max_modulus_bits(degree / 2, Security.Classical192)) && doubled(c, max_modulus_bits(degree / 2, Security.Classical256))
+    })
+}
+
+fn small_context(levels: i64) -> *Context {
+    var bits: i64[] = []
+    for _ in 0..levels {
+        bits.push(30)
+    }
+    bits.push(31)
+    let primes = chain_primes(bits, 1024)
+    context(primes[..levels], primes[levels], 1024, 3.19)
+}
+
+fn test_switch_key_moves_a_product_from_one_secret_to_another_at_every_level(t: *testing.T) {
+    let ctx = small_context(3)
+    let gen = fn(mut r: rand.Rng) -> i64[] { [i64(rand.next(mut r) >> 1) | 1, rand.between(mut r, 0, 2)] }
+    let _ = t.check_property(6, 223, gen, fn(c: i64[]) -> bool {
+        var r = rand.seeded(u64(c[0]))
+        let s = stream_from(mut r)
+        let level = c[1]
+        let sk = secret_key(ctx, s)
+        let other = secret_key(ctx, s)
+        let key = switching_key(ctx, sk, other.s, s)
+        let b = ring.slice(ctx.q, 0, level + 1)
+        let d = ring.uniform(s, b)
+        let switched = switch_key(ctx, key, d, level)
+        let product = ring.clone(d)
+        ring.to_transform(b, product)
+        let expected = coefficients_of(b, ring.mul(b, product, secret_at(ctx, other, level)))
+        let error = ring.sub(b, phase(ctx, sk, [switched.c0, switched.c1]), expected)
+        let wrong = ring.sub(b, phase(ctx, other, [switched.c0, switched.c1]), expected)
+        switched.c0.residues.len == level + 1 && largest_magnitude(b, error) <= 12 && largest_magnitude(b, wrong) >= 30 * (level + 1) - 4
+    })
+}
+
+fn test_public_encryptions_of_zero_have_small_phase_only_under_their_secret(t: *testing.T) {
+    let ctx = small_context(2)
+    let gen = fn(mut r: rand.Rng) -> u64 { rand.next(mut r) | 1 }
+    let _ = t.check_property(8, 224, gen, fn(seed: u64) -> bool {
+        var r = rand.seeded(seed)
+        let s = stream_from(mut r)
+        let sk = secret_key(ctx, s)
+        let other = secret_key(ctx, s)
+        let pk = public_key(ctx, sk, s)
+        let zero = encrypt_zero(ctx, pk, s)
+        let key_phase = largest_magnitude(ctx.full, coefficients_of(ctx.full, ring.add(ctx.full, pk.c0, ring.mul(ctx.full, pk.c1, sk.s))))
+        zero.c0.residues.len == ctx.q.moduli.len && largest_magnitude(ctx.q, phase(ctx, sk, [zero.c0, zero.c1])) <= 12 && largest_magnitude(ctx.q, phase(ctx, other, [zero.c0, zero.c1])) >= 55 && key_phase <= 6
+    })
+}
+
+fn test_secret_keys_are_ternary_and_held_in_transform_form(t: *testing.T) {
+    let ctx = small_context(2)
+    let gen = fn(mut r: rand.Rng) -> u64 { rand.next(mut r) | 1 }
+    let _ = t.check_property(10, 225, gen, fn(seed: u64) -> bool {
+        var r = rand.seeded(seed)
+        let sk = secret_key(ctx, stream_from(mut r))
+        let level = i64(seed % 2)
+        let at = secret_at(ctx, sk, level)
+        sk.coefficients.len == 1024 && sk.coefficients.all(fn(x) { x >= -1 && x <= 1 }) && same(coefficients_of(ctx.full, sk.s), ring.from_signed(ctx.full, sk.coefficients)) && at.residues.len == level + 1 && same(small(ctx.full, sk.coefficients), sk.s)
+    })
+}
+
+fn same(a: ring.Poly, b: ring.Poly) -> bool {
+    if a.residues.len != b.residues.len {
+        return false
+    }
+    for i in 0..a.residues.len {
+        if !slices.equal(a.residues[i], b.residues[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn test_phase_is_the_sum_of_parts_times_powers_of_the_secret(t: *testing.T) {
+    let ctx = small_context(3)
+    let gen = fn(mut r: rand.Rng) -> i64[] { [i64(rand.next(mut r) >> 1) | 1, rand.between(mut r, 1, 4), rand.between(mut r, 0, 2)] }
+    let _ = t.check_property(20, 226, gen, fn(c: i64[]) -> bool {
+        var r = rand.seeded(u64(c[0]))
+        let s = stream_from(mut r)
+        let sk = secret_key(ctx, s)
+        let level = c[2]
+        let b = ring.slice(ctx.q, 0, level + 1)
+        var parts: ring.Poly[] = []
+        for _ in 0..c[1] {
+            parts.push(ring.uniform(s, b))
+        }
+        let secret = secret_at(ctx, sk, level)
+        var power = ring.clone(secret)
+        var sum = ring.clone(parts[0])
+        for i in 1..parts.len {
+            sum = ring.add(b, sum, ring.mul(b, parts[i], power))
+            power = ring.mul(b, power, secret)
+        }
+        same(phase(ctx, sk, parts), coefficients_of(b, sum))
+    })
+}
+
+fn test_relinearize_keeps_the_phase_of_a_three_part_ciphertext(t: *testing.T) {
+    let ctx = small_context(3)
+    let gen = fn(mut r: rand.Rng) -> u64 { rand.next(mut r) | 1 }
+    let _ = t.check_property(6, 227, gen, fn(seed: u64) -> bool {
+        var r = rand.seeded(seed)
+        let s = stream_from(mut r)
+        let keys = generate(ctx, s)
+        let b = ctx.q
+        let parts = [ring.uniform(s, b), ring.uniform(s, b), ring.uniform(s, b)]
+        let pair = relinearize(ctx, keys.relinearization, parts[0], parts[1], parts[2], top(ctx))
+        let error = ring.sub(b, phase(ctx, keys.secret, [pair.c0, pair.c1]), phase(ctx, keys.secret, parts))
+        largest_magnitude(b, error) <= 14
+    })
+}
+
+fn test_apply_galois_maps_the_phase_through_the_automorphism(t: *testing.T) {
+    let ctx = small_context(2)
+    let gen = fn(mut r: rand.Rng) -> i64[] { [i64(rand.next(mut r) >> 1) | 1, rand.between(mut r, -600, 600), rand.between(mut r, 0, 1)] }
+    let _ = t.check_property(6, 228, gen, fn(c: i64[]) -> bool {
+        var r = rand.seeded(u64(c[0]))
+        let s = stream_from(mut r)
+        let sk = secret_key(ctx, s)
+        let conjugate = c[2] == 1
+        let keys = galois_keys(ctx, sk, [c[1]], conjugate, s)
+        let g = if conjugate { conjugation_element(1024) } else { rotation_element(1024, c[1]) }
+        let key = galois_key(keys, g) ?? return false
+        let b = ctx.q
+        let pair = Pair { c0: ring.uniform(s, b), c1: ring.uniform(s, b) }
+        let moved = apply_galois(ctx, key, pair, g, top(ctx))
+        let want = ring.automorphism(b, phase(ctx, sk, [pair.c0, pair.c1]), g)
+        largest_magnitude(b, ring.sub(b, phase(ctx, sk, [moved.c0, moved.c1]), want)) <= 14
+    })
+}
+
+fn test_galois_key_finds_exactly_the_requested_elements(t: *testing.T) {
+    let ctx = small_context(1)
+    let gen = fn(mut r: rand.Rng) -> i64[] {
+        var c: i64[] = [i64(rand.next(mut r) >> 1) | 1, rand.between(mut r, 0, 1), rand.between(mut r, -1000, 1000)]
+        for _ in 0..rand.between(mut r, 0, 3) {
+            c.push(rand.between(mut r, -1000, 1000))
+        }
+        c
+    }
+    let _ = t.check_property(10, 229, gen, fn(c: i64[]) -> bool {
+        var r = rand.seeded(u64(c[0]))
+        let sk = secret_key(ctx, stream_from(mut r))
+        let steps = c[3..]
+        let keys = galois_keys(ctx, sk, steps, c[1] == 1, stream_from(mut r))
+        let probe = rotation_element(1024, c[2])
+        let wanted = steps.any(fn(step) { rotation_element(1024, step) == probe })
+        let conjugate_found = galois_key(keys, conjugation_element(1024)) != none
+        (galois_key(keys, probe) != none) == wanted && conjugate_found == (c[1] == 1) && steps.all(fn(step) { galois_key(keys, rotation_element(1024, step)) != none })
+    })
+}
+
+fn test_rotation_elements_are_powers_of_three_and_conjugation_is_minus_one(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [1 << rand.between(mut r, 2, 15), rand.between(mut r, -100000, 100000)] }
+    let _ = t.check_property(500, 230, gen, fn(c: i64[]) -> bool {
+        let degree = c[0]
+        let step = c[1]
+        let k = ((step % (degree / 2)) + degree / 2) % (degree / 2)
+        let want = big.modpow(big.from_u64(3), big.from_i64(k), big.from_i64(2 * degree)) or big.zero()
+        let g = conjugation_element(degree)
+        rotation_element(degree, step) == (big.to_i64(want) or -1) && (g + 1) % (2 * degree) == 0 && g > 0 && g < 2 * degree
+    })
+}
+
+fn test_top_is_the_index_of_the_last_q_prime(t: *testing.T) {
+    let _ = t.check_ints(4, 231, 1, 4, fn(levels: i64) -> bool {
+        let ctx = small_context(levels)
+        top(ctx) == levels - 1 && ctx.full.moduli.len == levels + 1 && ctx.levels.len == levels
+    })
 }

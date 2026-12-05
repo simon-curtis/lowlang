@@ -1,130 +1,321 @@
+import std/crypto/nistec
 import std/crypto/pasta
+import std/rand
+import std/slices
 import std/testing
+
+struct Use {
+    e: Expr
+    simple_inside: bool
+    valid: bool
+}
+
+fn advice_leaf() -> Expr {
+    Expr.Advice(Query { index: 0, column: 0, rotation: 0 })
+}
+
+fn any_use(mut r: rand.Rng, selectors: Selector[], depth: i64) -> Use {
+    if depth == 0 || rand.below(mut r, 3) == 0 {
+        return match rand.below(mut r, 4) {
+            0 => Use { e: advice_leaf(), simple_inside: false, valid: true }
+            1 => {
+                let foreign = Selector { index: selectors.len + rand.below(mut r, 2), simple: rand.below(mut r, 2) == 0 }
+                Use { e: query_selector(foreign), simple_inside: foreign.simple, valid: false }
+            }
+            _ => {
+                let s = rand.pick(mut r, selectors) ?? Selector { index: 0, simple: false }
+                Use { e: query_selector(s), simple_inside: s.simple, valid: true }
+            }
+        }
+    }
+    let a = any_use(mut r, selectors, depth - 1)
+    let b = any_use(mut r, selectors, depth - 1)
+    match rand.below(mut r, 4) {
+        0 => Use { e: neg(a.e), simple_inside: a.simple_inside, valid: a.valid }
+        1 => Use { e: scale(a.e, [1, 0, 0, 0]), simple_inside: a.simple_inside, valid: a.valid }
+        2 => Use { e: add(a.e, b.e), simple_inside: a.simple_inside || b.simple_inside, valid: a.valid && b.valid && !a.simple_inside && !b.simple_inside }
+        _ => Use { e: mul(a.e, b.e), simple_inside: a.simple_inside || b.simple_inside, valid: a.valid && b.valid && !(a.simple_inside && b.simple_inside) }
+    }
+}
+
+struct SelectorUses {
+    simple: bool[]
+    gates: Use[]
+    inputs: Use[]
+    tables: Use[]
+}
+
+fn test_a_simple_selector_may_only_multiply_a_gate_that_has_no_other_simple_selector(t: *testing.T) {
+    let p = params(pasta.vesta(), 3)
+    let gen = fn(mut r: rand.Rng) -> SelectorUses {
+        var simple: bool[] = []
+        var selectors: Selector[] = []
+        for i in 0..rand.between(mut r, 1, 4) {
+            let s = rand.below(mut r, 2) == 0
+            simple.push(s)
+            selectors.push(Selector { index: i, simple: s })
+        }
+        var gates: Use[] = []
+        for _ in 0..rand.between(mut r, 0, 3) {
+            gates.push(any_use(mut r, selectors, 3))
+        }
+        var inputs: Use[] = []
+        var tables: Use[] = []
+        for _ in 0..rand.between(mut r, 0, 2) {
+            inputs.push(any_use(mut r, selectors, 2))
+            tables.push(any_use(mut r, selectors, 2))
+        }
+        SelectorUses { simple, gates, inputs, tables }
+    }
+    let _ = t.check_property(600, 1301, gen, fn(s: SelectorUses) -> bool {
+        let cs = constraint_system()
+        let _ = advice_column(cs)
+        for simple in s.simple {
+            let _ = if simple { selector(cs) } else { complex_selector(cs) }
+        }
+        var valid = true
+        for g in s.gates {
+            create_gate(cs, [g.e])
+            valid = valid && g.valid
+        }
+        for i in 0..s.inputs.len {
+            lookup(cs, [s.inputs[i].e], [s.tables[i].e])
+            valid = valid && s.inputs[i].valid && s.tables[i].valid && !s.inputs[i].simple_inside && !s.tables[i].simple_inside
+        }
+        var rows: bool[][] = []
+        for _ in s.simple {
+            rows.push([])
+        }
+        let refused = keygen_failure(p, cs, Assignment { fixed: [], advice: [], selectors: rows, equalities: [] }) == Circuit
+        selectors_used_well(cs) == valid && (valid || refused)
+    })
+}
+
+struct Activation {
+    simple: bool[]
+    powers: i64[]
+    active: bool[][]
+    disjoint: bool
+}
+
+fn nonzero_at(f: *nistec.Field, compressed: Compressed, fixed_before: i64, e: Expr, row: i64) -> bool {
+    var fixed: u64[][] = []
+    for q in compressed.cs.fixed_queries {
+        fixed.push(compressed.columns[q.column - fixed_before][row])
+    }
+    !pasta.field_is_zero(evaluate_expr(f, e, fixed, [number(f, 2)], []))
+}
+
+fn test_compressed_selectors_vanish_exactly_where_their_selector_is_off_and_keep_the_degree(t: *testing.T) {
+    let f = pasta.vesta().scalar
+    let gen = fn(mut r: rand.Rng) -> Activation {
+        let count = rand.between(mut r, 1, 7)
+        let rows = rand.between(mut r, 1, 12)
+        let disjoint = rand.below(mut r, 3) == 0
+        var simple: bool[] = []
+        var powers: i64[] = []
+        var active: bool[][] = []
+        for s in 0..count {
+            simple.push(disjoint || rand.below(mut r, 4) != 0)
+            powers.push(if disjoint { 0 } else { rand.between(mut r, -1, 3) })
+            var on: bool[] = []
+            for row in 0..rows {
+                on.push(if disjoint { row % count == s } else { rand.below(mut r, 3) == 0 })
+            }
+            active.push(on)
+        }
+        Activation { simple, powers, active, disjoint }
+    }
+    let _ = t.check_property(500, 1302, gen, fn(s: Activation) -> bool {
+        let cs = constraint_system()
+        let a = advice_column(cs)
+        let qa = query_advice(cs, a, 0)
+        var gated: i64[] = []
+        var looked: i64[] = []
+        for i in 0..s.simple.len {
+            let sel = if s.simple[i] { selector(cs) } else { complex_selector(cs) }
+            if s.powers[i] < 0 {
+                continue
+            }
+            var body = constant(pasta.field_one(f))
+            for _ in 0..s.powers[i] {
+                body = mul(body, qa)
+            }
+            if s.simple[i] || s.powers[i] % 2 == 0 {
+                create_gate(cs, [mul(query_selector(sel), body)])
+                gated.push(i)
+            } else {
+                lookup(cs, [mul(query_selector(sel), qa)], [qa])
+                looked.push(i)
+            }
+        }
+        let before = degree(cs)
+        let compressed = compress_selectors(f, cs, s.active)
+        let rows = s.active[0].len
+        var shaped = compressed.columns.len <= s.simple.len && compressed.cs.fixed_columns == compressed.columns.len && cs.fixed_columns == 0 && cs.fixed_queries.len == 0
+        shaped = shaped && compressed.cs.gates.len == gated.len && compressed.cs.lookups.len == looked.len && degree(compressed.cs) == before
+        for column in compressed.columns {
+            shaped = shaped && column.len == rows
+        }
+        if !shaped {
+            return false
+        }
+        for row in 0..rows {
+            for g, i in gated {
+                if nonzero_at(f, compressed, 0, compressed.cs.gates[g], row) != s.active[i][row] {
+                    return false
+                }
+            }
+            for k, i in looked {
+                if nonzero_at(f, compressed, 0, compressed.cs.lookups[k].input[0], row) != s.active[i][row] {
+                    return false
+                }
+            }
+        }
+        let count = s.simple.len
+        !s.disjoint || compressed.columns.len == (count + 2) / 3
+    })
+}
 
 struct Chip {
     cs: *ConstraintSystem
     constants: Column
     table: Column
-    a: Column
-    b: Column
-    c: Column
+    advice: Column[]
     inst: Column
-    s_mul: Selector
-    s_add: Selector
+    selectors: Selector[]
 }
 
-fn chip() -> Chip {
+fn chip(with_constants: bool) -> Chip {
     let cs = constraint_system()
     let constants = fixed_column(cs)
     let table = fixed_column(cs)
-    let a = advice_column(cs)
-    let b = advice_column(cs)
-    let c = advice_column(cs)
+    let advice = [advice_column(cs), advice_column(cs), advice_column(cs)]
     let inst = instance_column(cs)
-    enable_constant(cs, constants)
-    enable_constant(cs, constants)
-    for column in [a, b, c, inst] {
+    if with_constants {
+        enable_constant(cs, constants)
+        enable_constant(cs, constants)
+    }
+    for column in [advice[0], advice[1], advice[2], inst] {
         enable_equality(cs, column)
     }
-    let s_mul = selector(cs)
-    let s_add = selector(cs)
-    let qa = query_advice(cs, a, 0)
-    let qb = query_advice(cs, b, 0)
-    let qc = query_advice(cs, c, 0)
-    create_gate(cs, [mul(query_selector(s_mul), sub(mul(qa, qb), qc))])
-    create_gate(cs, [mul(query_selector(s_add), sub(add(qa, qb), qc))])
-    Chip { cs, constants, table, a, b, c, inst, s_mul, s_add }
+    let selectors = [selector(cs), selector(cs)]
+    create_gate(cs, [mul(query_selector(selectors[0]), sub(mul(query_advice(cs, advice[0], 0), query_advice(cs, advice[1], 0)), query_advice(cs, advice[2], 0)))])
+    create_gate(cs, [mul(query_selector(selectors[1]), sub(add(query_advice(cs, advice[0], 0), query_advice(cs, advice[1], 0)), query_advice(cs, advice[2], 0)))])
+    Chip { cs, constants, table, advice, inst, selectors }
 }
 
-fn rows(cells: Equal[]) -> str[] {
+struct Action {
+    kind: i64
+    column: i64
+    offset: i64
+    value: i64
+    source: i64
+    other: i64
+    row: i64
+}
+
+struct Layout {
+    with_constants: bool
+    instance: i64[]
+    regions: Action[][]
+    public_rows: i64[]
+}
+
+struct Placed {
+    cell: AssignedCell
+    region: i64
+    offset: i64
+}
+
+struct Model {
+    usable: i64
+    next: i64[]
+    starts: i64[]
+    constants_next: i64
+    advice: i64[][]
+    selectors: bool[][]
+    constants: i64[]
+    equalities: str[]
+}
+
+fn cell_key(kind: str, column: i64, row: i64) -> str {
+    "{kind}{column}:{row}"
+}
+
+fn equality_keys(equalities: Equal[]) -> str[] {
     var out: str[] = []
-    for e in cells {
-        out.push("{kind_name(e.a.column.kind)}{e.a.column.index}:{e.a.row}={kind_name(e.b.column.kind)}{e.b.column.index}:{e.b.row}")
+    for e in equalities {
+        out.push("{cell_key(kind_name(e.a.column.kind), e.a.column.index, e.a.row)}={cell_key(kind_name(e.b.column.kind), e.b.column.index, e.b.row)}")
     }
     out
 }
 
-fn test_regions_start_below_the_rows_their_columns_already_use(t: *testing.T) {
-    let f = pasta.vesta().scalar
-    let ch = chip()
-    let l = layouter(params(pasta.vesta(), 4), ch.cs, [])
-    let first = region(l)
-    let x = assign_advice(first, ch.a, 0, number(f, 3))
-    assign_advice(first, ch.a, 1, number(f, 4))
-    end_region(first) or return t.fatal("first")
-    let second = region(l)
-    let y = assign_advice(second, ch.b, 0, number(f, 5))
-    end_region(second) or return t.fatal("second")
-    let third = region(l)
-    enable_selector(third, ch.s_mul, 0)
-    let copied = copy_advice(third, x, ch.a, 0)
-    constrain_equal(third, y, assign_advice(third, ch.b, 0, number(f, 5)))
-    assign_advice(third, ch.c, 0, number(f, 15))
-    end_region(third) or return t.fatal("third")
-    let done = finish(l)
-    t.is_true(pasta.field_equal(copied.value, number(f, 3)))
-    t.is_true(pasta.field_equal(done.advice[1][0], number(f, 5)))
-    t.is_true(pasta.field_equal(done.advice[0][2], number(f, 3)))
-    t.is_true(pasta.field_equal(done.advice[2][2], number(f, 15)))
-    t.is_true(done.selectors[0][2] && !done.selectors[0][0])
-    t.equal(rows(done.equalities).len, 2)
-    t.equal(rows(done.equalities)[0], "Advice0:2=Advice0:0")
-    t.equal(rows(done.equalities)[1], "Advice1:0=Advice1:2")
+fn any_action(mut r: rand.Rng) -> Action {
+    Action { kind: rand.below(mut r, 7), column: rand.pick(mut r, [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 3]) ?? 0, offset: rand.pick(mut r, [0, 0, 1, 2, 3, 9, 0, 1, 2, 0, 1, 2, -1]) ?? 0, value: rand.between(mut r, 0, 50), source: rand.between(mut r, 0, 1 << 20), other: rand.between(mut r, 0, 1 << 20), row: rand.between(mut r, -1, 11) }
 }
 
-fn test_constants_go_to_the_first_constants_column_after_each_region(t: *testing.T) {
-    let f = pasta.vesta().scalar
-    let ch = chip()
-    let l = layouter(params(pasta.vesta(), 4), ch.cs, [[number(f, 9)]])
-    for value in [5, 7] {
-        let r = region(l)
-        enable_selector(r, ch.s_add, 0)
-        let read = assign_advice_from_instance(r, ch.inst, 0, ch.a, 0)
-        t.is_true(pasta.field_equal(read.value, number(f, 9)))
-        let five = assign_advice_from_constant(r, ch.b, 0, number(f, value))
-        assign_advice(r, ch.c, 0, pasta.field_add(f, read.value, five.value))
-        end_region(r) or return t.fatal("region")
+fn grid_values(f: *nistec.Field, columns: u64[][][]) -> i64[][] {
+    var out: i64[][] = []
+    for column in columns {
+        var values: i64[] = []
+        for v in column {
+            values.push(i64(pasta.field_to_plain(f, v)[0]))
+        }
+        out.push(values)
     }
-    let done = finish(l)
-    t.is_true(pasta.field_equal(done.fixed[0][0], number(f, 5)) && pasta.field_equal(done.fixed[0][1], number(f, 7)))
-    let listed = rows(done.equalities)
-    t.equal(listed.len, 4)
-    t.equal(listed[0], "Advice0:0=Instance0:0")
-    t.equal(listed[1], "Fixed0:0=Advice1:0")
-    t.equal(listed[2], "Advice0:1=Instance0:0")
-    t.equal(listed[3], "Fixed0:1=Advice1:1")
-    t.equal(ch.cs.constants.len, 1)
+    out
 }
 
-fn test_a_constant_needs_a_constants_column(t: *testing.T) {
-    let f = pasta.vesta().scalar
-    let cs = constraint_system()
-    let a = advice_column(cs)
-    enable_equality(cs, a)
-    let l = layouter(params(pasta.vesta(), 4), cs, [])
-    let r = region(l)
-    assign_advice_from_constant(r, a, 0, number(f, 1))
-    t.is_true(placing_failure(r) == Circuit)
+fn zero_grid(columns: i64, rows: i64) -> i64[][] {
+    var out: i64[][] = []
+    for _ in 0..columns {
+        var column: i64[] = []
+        for _ in 0..rows {
+            column.push(0)
+        }
+        out.push(column)
+    }
+    out
 }
 
-fn test_regions_refuse_cells_beyond_the_usable_rows_and_unplaced_cells(t: *testing.T) {
-    let f = pasta.vesta().scalar
-    let ch = chip()
-    let p = params(pasta.vesta(), 4)
-    let l = layouter(p, ch.cs, [])
-    let tall = region(l)
-    assign_advice(tall, ch.a, 10, number(f, 1))
-    t.is_true(placing_failure(tall) == Circuit)
-    let l2 = layouter(p, ch.cs, [])
-    let early = region(l2)
-    let cell = assign_advice(early, ch.a, 0, number(f, 1))
-    t.is_true(instance_failure(l2, cell, ch.inst, 0) == Circuit)
-    end_region(early) or return t.fatal("early")
-    t.is_true(instance_failure(l2, cell, ch.inst, 10) == Circuit)
-    t.is_true(instance_failure(l2, cell, ch.inst, 9) == none)
+fn off_grid(columns: i64, rows: i64) -> bool[][] {
+    var out: bool[][] = []
+    for _ in 0..columns {
+        var column: bool[] = []
+        for _ in 0..rows {
+            column.push(false)
+        }
+        out.push(column)
+    }
+    out
 }
 
-fn placing_failure(r: *Region) -> Error? {
+fn same_grid(a: i64[][], b: i64[][]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if !slices.equal(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_flags(a: bool[][], b: bool[][]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if !slices.equal(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn region_failure(r: *Region) -> Error? {
     end_region(r) catch { e => return e }
     none
 }
@@ -134,76 +325,311 @@ fn instance_failure(l: *Layouter, cell: AssignedCell, instance: Column, row: i64
     none
 }
 
-fn test_a_table_fills_its_column_with_its_first_value(t: *testing.T) {
-    let f = pasta.vesta().scalar
-    let ch = chip()
-    let l = layouter(params(pasta.vesta(), 4), ch.cs, [])
-    assign_table(l, ch.table, [number(f, 4), number(f, 6)]) or return t.fatal("table")
-    let done = finish(l)
-    t.equal(done.fixed[1].len, 10)
-    t.is_true(pasta.field_equal(done.fixed[1][1], number(f, 6)) && pasta.field_equal(done.fixed[1][9], number(f, 4)))
-    t.is_true(table_failure(l, ch.table, [number(f, 1)]) == Circuit)
-    t.is_true(table_failure(l, ch.constants, []) == Circuit)
-    t.is_true(table_failure(l, ch.a, [number(f, 1)]) == Circuit)
-}
-
 fn table_failure(l: *Layouter, column: Column, values: u64[][]) -> Error? {
     assign_table(l, column, values) catch { e => return e }
     none
 }
 
-fn on(rows: i64[], n: i64) -> bool[] {
-    var out: bool[] = []
-    for _ in 0..n {
-        out.push(false)
-    }
-    for row in rows {
-        out[row] = true
-    }
-    out
+struct Pending {
+    kind: i64
+    column: i64
+    offset: i64
+    value: i64
+    source: Placed?
+    other: Placed?
+    row: i64
 }
 
-fn test_selectors_share_a_column_when_never_on_together_within_the_degree(t: *testing.T) {
-    let f = pasta.vesta().scalar
-    let cs = constraint_system()
-    let a = advice_column(cs)
-    let s1 = selector(cs)
-    let s2 = selector(cs)
-    let s3 = selector(cs)
-    let s4 = selector(cs)
-    let q = complex_selector(cs)
-    let qa = query_advice(cs, a, 0)
-    create_gate(cs, [mul(query_selector(s1), mul(qa, qa))])
-    create_gate(cs, [mul(query_selector(s2), qa)])
-    create_gate(cs, [mul(query_selector(s3), qa)])
-    create_gate(cs, [mul(query_selector(s4), qa)])
-    lookup(cs, [mul(query_selector(q), qa)], [qa])
-    t.equal(degree(cs), 5)
-    let compressed = compress_selectors(f, cs, [on([0], 8), on([1], 8), on([0], 8), on([2], 8), on([3], 8)])
-    t.equal(compressed.columns.len, 3)
-    t.equal(compressed.cs.fixed_columns, 3)
-    t.equal(cs.fixed_columns, 0)
-    t.equal(cs.fixed_queries.len, 0)
-    t.is_true(pasta.field_equal(compressed.columns[0][3], pasta.field_one(f)))
-    t.is_true(pasta.field_equal(compressed.columns[1][0], number(f, 1)) && pasta.field_equal(compressed.columns[1][1], number(f, 2)) && pasta.field_equal(compressed.columns[1][2], number(f, 3)))
-    t.is_true(pasta.field_equal(compressed.columns[2][0], pasta.field_one(f)))
-    t.equal(degree(compressed.cs), 5)
-    t.equal(expr_degree(compressed.cs.gates[0]), 5)
-    t.equal(expr_degree(compressed.cs.gates[2]), 2)
+fn absolute_row(m: *Model, p: Placed) -> i64 {
+    m.starts[p.region] + p.offset
 }
 
-fn test_keygen_refuses_a_simple_selector_in_a_sum_or_a_lookup(t: *testing.T) {
-    let p = params(pasta.vesta(), 4)
-    for misuse in 0..3 {
-        let cs = constraint_system()
-        let a = advice_column(cs)
-        let s = selector(cs)
-        let qa = query_advice(cs, a, 0)
-        match misuse {
-            0 => create_gate(cs, [add(query_selector(s), qa)])
-            1 => create_gate(cs, [mul(query_selector(s), query_selector(s))])
-            _ => lookup(cs, [mul(query_selector(s), qa)], [qa])
+fn model_region(m: *Model, steps: Pending[], with_constants: bool) -> bool {
+    for step in steps {
+        if step.kind != 5 && step.kind != 6 && (step.offset < 0 || step.column > 2) {
+            return false
         }
-        t.is_true(keygen_failure(p, cs, Assignment { fixed: [], advice: [], selectors: [[]], equalities: [] }) == Circuit)
     }
+    var start = 0
+    var height = 0
+    for step in steps {
+        if step.kind == 1 {
+            start = if m.next[3 + step.column % 2] > start { m.next[3 + step.column % 2] } else { start }
+        } else if step.kind != 5 && step.kind != 6 {
+            start = if m.next[step.column] > start { m.next[step.column] } else { start }
+        }
+        if step.kind != 5 && step.kind != 6 && step.offset + 1 > height {
+            height = step.offset + 1
+        }
+    }
+    m.starts.push(start)
+    for step in steps {
+        if step.kind == 1 {
+            m.next[3 + step.column % 2] = start + height
+        } else if step.kind != 5 && step.kind != 6 {
+            m.next[step.column] = start + height
+        }
+    }
+    var deferred: Pending[] = []
+    for step in steps {
+        let row = start + step.offset
+        if step.kind != 5 && step.kind != 6 && row >= m.usable {
+            return false
+        }
+        match step.kind {
+            1 => { m.selectors[step.column % 2][row] = true }
+            5 => {
+                let a = step.source ?? return false
+                let b = step.other ?? return false
+                let a_row = absolute_row(m, a)
+                let b_row = absolute_row(m, b)
+                if a_row >= m.usable || b_row >= m.usable {
+                    return false
+                }
+                m.equalities.push("{cell_key("Advice", a.cell.column.index, a_row)}={cell_key("Advice", b.cell.column.index, b_row)}")
+            }
+            6 => {}
+            _ => {
+                m.advice[step.column][row] = step.value
+                if step.kind == 2 {
+                    let source = step.source ?? return false
+                    let source_row = absolute_row(m, source)
+                    if source_row >= m.usable {
+                        return false
+                    }
+                    m.equalities.push("{cell_key("Advice", step.column, row)}={cell_key("Advice", source.cell.column.index, source_row)}")
+                }
+                if step.kind == 4 {
+                    if step.row < 0 || step.row >= m.usable {
+                        return false
+                    }
+                    m.equalities.push("{cell_key("Advice", step.column, row)}={cell_key("Instance", 0, step.row)}")
+                }
+                if step.kind == 3 {
+                    deferred.push(step)
+                }
+            }
+        }
+    }
+    if deferred.len == 0 {
+        return true
+    }
+    if !with_constants {
+        return false
+    }
+    for step in deferred {
+        let row = m.constants_next
+        if row >= m.usable {
+            return false
+        }
+        m.constants[row] = step.value
+        m.equalities.push("{cell_key("Fixed", 0, row)}={cell_key("Advice", step.column, start + step.offset)}")
+        m.constants_next = row + 1
+    }
+    true
+}
+
+fn test_the_layouter_stacks_regions_below_the_rows_their_columns_use_and_places_copies_constants_and_public_inputs(t: *testing.T) {
+    let p = params(pasta.vesta(), 4)
+    let f = p.curve.scalar
+    let gen = fn(mut r: rand.Rng) -> Layout {
+        var regions: Action[][] = []
+        for _ in 0..rand.between(mut r, 1, 5) {
+            var actions: Action[] = []
+            for _ in 0..rand.between(mut r, 0, 5) {
+                actions.push(any_action(mut r))
+            }
+            regions.push(actions)
+        }
+        var instance: i64[] = []
+        for _ in 0..rand.between(mut r, 0, 3) {
+            instance.push(rand.between(mut r, 1, 99))
+        }
+        var public_rows: i64[] = []
+        for _ in regions {
+            public_rows.push(rand.pick(mut r, [-1, 0, 3, 9, 10, 11]) ?? 0)
+        }
+        Layout { with_constants: rand.below(mut r, 4) != 0, instance, regions, public_rows }
+    }
+    let _ = t.check_property(500, 1303, gen, fn(plan: Layout) -> bool {
+        let ch = chip(plan.with_constants)
+        var instance_column: u64[][] = []
+        for v in plan.instance {
+            instance_column.push(number(f, v))
+        }
+        let l = layouter(p, ch.cs, [instance_column])
+        let usable = p.n - blinding_factors(ch.cs) - 1
+        let m = new(Model { usable, next: [0, 0, 0, 0, 0], starts: [], constants_next: 0, advice: zero_grid(3, usable), selectors: off_grid(2, usable), constants: zero_grid(1, usable)[0], equalities: [] })
+        var placed: Placed[] = []
+        for index, actions in plan.regions {
+            let r = region(l)
+            var mine: Placed[] = []
+            var steps: Pending[] = []
+            for action in actions {
+                let column = if action.column < 3 { ch.advice[action.column] } else { Column { kind: Advice, index: 3 } }
+                let chosen = if action.column < 3 { ch.selectors[action.column % 2] } else { Selector { index: 2, simple: true } }
+                let pool = slices.concat(placed, mine)
+                let source = pool[action.source % pool.len] when pool.len > 0
+                let other = pool[action.other % pool.len] when pool.len > 0
+                var value = action.value
+                var cell: AssignedCell? = none
+                match action.kind {
+                    0 => { cell = assign_advice(r, column, action.offset, number(f, action.value)) }
+                    1 => enable_selector(r, chosen, action.offset)
+                    2 => {
+                        let from = source ?? continue
+                        cell = copy_advice(r, from.cell, column, action.offset)
+                        value = i64(pasta.field_to_plain(f, from.cell.value)[0])
+                    }
+                    3 => { cell = assign_advice_from_constant(r, column, action.offset, number(f, action.value)) }
+                    4 => {
+                        cell = assign_advice_from_instance(r, ch.inst, action.row, column, action.offset)
+                        value = if action.row >= 0 && action.row < plan.instance.len { plan.instance[action.row] } else { 0 }
+                    }
+                    5 => {
+                        let a = source ?? continue
+                        let b = other ?? continue
+                        constrain_equal(r, a.cell, b.cell)
+                    }
+                    _ => {
+                        let a = source ?? continue
+                        if a.region == index && instance_failure(l, a.cell, ch.inst, action.row) != Circuit {
+                            return false
+                        }
+                        continue
+                    }
+                }
+                match cell {
+                    some(c) => {
+                        if i64(pasta.field_to_plain(f, c.value)[0]) != value || c.column.index != action.column {
+                            return false
+                        }
+                        mine.push(Placed { cell: c, region: index, offset: action.offset })
+                    }
+                    none => {}
+                }
+                steps.push(Pending { kind: action.kind, column: action.column, offset: action.offset, value, source, other, row: action.row })
+            }
+            let fits = model_region(m, steps, plan.with_constants)
+            let failure = region_failure(r)
+            if !fits {
+                return failure == Circuit
+            }
+            if failure != none || region_failure(r) != Circuit {
+                return false
+            }
+            for c in mine {
+                placed.push(c)
+            }
+            if placed.len > 0 {
+                let c = placed[(index * 7) % placed.len]
+                let row = plan.public_rows[index]
+                let outcome = instance_failure(l, c.cell, ch.inst, row)
+                let c_row = absolute_row(m, c)
+                if row < 0 || row >= usable || c_row >= usable {
+                    if outcome != Circuit {
+                        return false
+                    }
+                } else {
+                    if outcome != none {
+                        return false
+                    }
+                    m.equalities.push("{cell_key("Advice", c.cell.column.index, c_row)}={cell_key("Instance", 0, row)}")
+                }
+            }
+        }
+        let done = finish(l)
+        let fixed = grid_values(f, done.fixed)
+        same_grid(grid_values(f, done.advice), m.advice) && same_flags(done.selectors, m.selectors) && slices.equal(fixed[0], m.constants) && slices.equal(equality_keys(done.equalities), m.equalities)
+    })
+}
+
+struct Tabling {
+    column: i64
+    count: i64
+    values: i64[]
+}
+
+fn test_a_table_fills_every_usable_row_of_one_fixed_column_once_repeating_its_first_value(t: *testing.T) {
+    let p = params(pasta.vesta(), 4)
+    let f = p.curve.scalar
+    let gen = fn(mut r: rand.Rng) -> Tabling[] {
+        var out: Tabling[] = []
+        for _ in 0..rand.between(mut r, 1, 5) {
+            var values: i64[] = []
+            for _ in 0..rand.pick(mut r, [0, 1, 2, 5, 10, 11]) ?? 0 {
+                values.push(rand.between(mut r, 1, 99))
+            }
+            out.push(Tabling { column: rand.below(mut r, 5), count: values.len, values })
+        }
+        out
+    }
+    let _ = t.check_property(300, 1304, gen, fn(calls: Tabling[]) -> bool {
+        let ch = chip(true)
+        let l = layouter(p, ch.cs, [])
+        let usable = p.n - blinding_factors(ch.cs) - 1
+        let model = zero_grid(2, usable)
+        var tabled: i64[] = []
+        for call in calls {
+            let column = match call.column {
+                0 => ch.constants
+                1 => ch.table
+                2 => ch.advice[0]
+                3 => Column { kind: Fixed, index: 2 }
+                _ => Column { kind: Fixed, index: -1 }
+            }
+            var values: u64[][] = []
+            for v in call.values {
+                values.push(number(f, v))
+            }
+            let accepted = call.column < 2 && call.count >= 1 && call.count <= usable && !slices.contains(tabled, call.column)
+            let outcome = table_failure(l, column, values)
+            if accepted != (outcome == none) || (!accepted && outcome != Circuit) {
+                return false
+            }
+            if accepted {
+                tabled.push(call.column)
+                for row in 0..usable {
+                    model[call.column][row] = call.values[if row < call.count { row } else { 0 }]
+                }
+            }
+        }
+        same_grid(grid_values(f, finish(l).fixed), model)
+    })
+}
+
+fn test_regions_opened_together_place_only_the_first_one_ended(t: *testing.T) {
+    let p = params(pasta.vesta(), 4)
+    let f = p.curve.scalar
+    let gen = fn(mut r: rand.Rng) -> i64[] {
+        var order: i64[] = []
+        for i in 0..rand.between(mut r, 1, 5) {
+            order.push(i)
+        }
+        for i in 0..order.len {
+            let j = rand.between(mut r, i, order.len - 1)
+            let held = order[i]
+            order[i] = order[j]
+            order[j] = held
+        }
+        order
+    }
+    let _ = t.check_property(100, 1305, gen, fn(order: i64[]) -> bool {
+        let ch = chip(true)
+        let l = layouter(p, ch.cs, [])
+        var opened: *Region[] = []
+        for i in 0..order.len {
+            let r = region(l)
+            let _ = assign_advice(r, ch.advice[0], 0, number(f, i + 1))
+            opened.push(r)
+        }
+        var failures = 0
+        for i in order {
+            if region_failure(opened[i]) != none {
+                failures += 1
+            }
+        }
+        let advice = grid_values(f, finish(l).advice)
+        failures == order.len - 1 && advice[0][0] == order[0] + 1 && advice[0][1] == 0
+    })
 }

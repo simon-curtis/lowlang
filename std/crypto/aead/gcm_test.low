@@ -1,0 +1,178 @@
+import std/io
+import std/rand
+import std/slices
+import std/testing
+
+struct SealCase {
+    key: u8[]
+    nonce: u8[]
+    plaintext: u8[]
+    aad: u8[]
+    flip: i64
+}
+
+fn be64(b: u8[], at: i64) -> u64 {
+    var v: u64 = 0
+    for i in 0..8 {
+        v = (v << 8) | u64(b[at + i])
+    }
+    v
+}
+
+fn padded_block(data: u8[], at: i64) -> u8[] {
+    let out: u8[] = __make(16)
+    for i in 0..16 {
+        if at + i < data.len {
+            out[i] = data[at + i]
+        }
+    }
+    out
+}
+
+fn gf128_multiply(xh: u64, xl: u64, yh: u64, yl: u64) -> u64[] {
+    var zh: u64 = 0
+    var zl: u64 = 0
+    var vh = yh
+    var vl = yl
+    for i in 0..128 {
+        let bit = if i < 64 { (xh >> u64(63 - i)) & 1 } else { (xl >> u64(127 - i)) & 1 }
+        if bit == 1 {
+            zh ^= vh
+            zl ^= vl
+        }
+        let carry = vl & 1
+        vl = (vl >> 1) | (vh << 63)
+        vh = vh >> 1
+        if carry == 1 {
+            vh ^= 0xe100000000000000
+        }
+    }
+    [zh, zl]
+}
+
+fn model_ghash(h: u8[], aad: u8[], ciphertext: u8[]) -> u8[] {
+    let hh = be64(h, 0)
+    let hl = be64(h, 8)
+    var y: u64[] = [0, 0]
+    for data in [aad, ciphertext] {
+        var at = 0
+        for at < data.len {
+            let b = padded_block(data, at)
+            y = gf128_multiply(y[0] ^ be64(b, 0), y[1] ^ be64(b, 8), hh, hl)
+            at += 16
+        }
+    }
+    y = gf128_multiply(y[0] ^ u64(aad.len * 8), y[1] ^ u64(ciphertext.len * 8), hh, hl)
+    var out: u8[] = []
+    for word in y {
+        for i in 0..8 {
+            out.push(u8((word >> u64(56 - 8 * i)) & 0xff))
+        }
+    }
+    out
+}
+
+fn counter_at(nonce: u8[], n: i64) -> u8[] {
+    var out = slices.clone(nonce)
+    for i in 0..4 {
+        out.push(u8((n >> (24 - 8 * i)) & 0xff))
+    }
+    out
+}
+
+fn model_gcm_seal(key: u8[], nonce: u8[], plaintext: u8[], aad: u8[]) -> u8[] {
+    let k = model_key(key)
+    let zero: u8[] = __make(16)
+    let h = model_encrypt(k, zero)
+    var out: u8[] = []
+    var stream: u8[] = []
+    for i in 0..plaintext.len {
+        if i % 16 == 0 {
+            stream = model_encrypt(k, counter_at(nonce, 2 + i / 16))
+        }
+        out.push(plaintext[i] ^ stream[i % 16])
+    }
+    let s = model_ghash(h, aad, out)
+    let mask = model_encrypt(k, counter_at(nonce, 1))
+    for i in 0..16 {
+        out.push(s[i] ^ mask[i])
+    }
+    out
+}
+
+fn random_seal_case(mut r: rand.Rng) -> SealCase {
+    let size = if rand.chance(mut r, 0.5) { 16 } else { 32 }
+    let key = random_bytes(mut r, size)
+    let nonce = random_bytes(mut r, 12)
+    let plaintext = random_bytes(mut r, rand.between(mut r, 0, 70))
+    let aad = random_bytes(mut r, rand.between(mut r, 0, 40))
+    SealCase { key, nonce, plaintext, aad, flip: rand.between(mut r, 0, 1000000) }
+}
+
+fn test_gcm_seal_agrees_with_a_bitwise_ghash_model(t: *testing.T) {
+    let _ = t.check_property(40, 71, random_seal_case, fn(c: SealCase) -> bool {
+        let g = aes_gcm(c.key) or return false
+        slices.equal(g.seal(c.nonce, c.plaintext, c.aad), model_gcm_seal(c.key, c.nonce, c.plaintext, c.aad))
+    })
+}
+
+fn test_gcm_open_reverses_seal(t: *testing.T) {
+    let _ = t.check_property(200, 72, random_seal_case, fn(c: SealCase) -> bool {
+        let g = aes_gcm(c.key) or return false
+        let sealed = g.seal(c.nonce, c.plaintext, c.aad)
+        let opened = g.open(c.nonce, sealed, c.aad) or return false
+        sealed.len == c.plaintext.len + g.tag_size && slices.equal(opened, c.plaintext) && g.key_size == c.key.len && g.nonce_size == c.nonce.len
+    })
+}
+
+fn flipped(data: u8[], flip: i64) -> u8[] {
+    let out = slices.clone(data)
+    out[(flip / 8) % data.len] ^= u8(1 << (flip % 8))
+    out
+}
+
+fn refused(open: fn(u8[], u8[], u8[]) -> u8[] ! io.Error, nonce: u8[], sealed: u8[], aad: u8[]) -> bool {
+    let _ = open(nonce, sealed, aad) catch {
+        io.Error.Invalid => return true
+        _ => return false
+    }
+    false
+}
+
+fn test_gcm_open_refuses_a_flipped_bit_in_the_sealed_input_or_the_data(t: *testing.T) {
+    let _ = t.check_property(200, 73, random_seal_case, fn(c: SealCase) -> bool {
+        let g = aes_gcm(c.key) or return false
+        let sealed = g.seal(c.nonce, c.plaintext, c.aad)
+        let body = refused(g.open, c.nonce, flipped(sealed, c.flip), c.aad)
+        let data = c.aad.len == 0 || refused(g.open, c.nonce, sealed, flipped(c.aad, c.flip))
+        let nonce = refused(g.open, flipped(c.nonce, c.flip), sealed, c.aad)
+        body && data && nonce
+    })
+}
+
+fn test_gcm_open_refuses_short_input_and_other_nonce_lengths(t: *testing.T) {
+    let _ = t.check_property(200, 74, random_seal_case, fn(c: SealCase) -> bool {
+        let g = aes_gcm(c.key) or return false
+        let sealed = g.seal(c.nonce, c.plaintext, c.aad)
+        let cut = c.flip % 16
+        let other = c.flip % 30
+        let nonce = random_bytes_of(c.flip, other)
+        refused(g.open, c.nonce, sealed[..cut], c.aad) && (other == 12 || refused(g.open, nonce, sealed, c.aad))
+    })
+}
+
+fn random_bytes_of(seed: i64, n: i64) -> u8[] {
+    var r = rand.seeded(u64(seed) + 1)
+    random_bytes(mut r, n)
+}
+
+fn test_aes_gcm_accepts_only_aes_128_and_aes_256_keys(t: *testing.T) {
+    let _ = t.check_ints(100, 75, 0, 48, fn(n: i64) -> bool {
+        let key: u8[] = __make(n)
+        let built = aes_gcm(key) catch {
+            io.Error.Invalid => return n != 16 && n != 32
+            _ => return false
+        }
+        (n == 16 || n == 32) && built.key_size == n
+    })
+}
