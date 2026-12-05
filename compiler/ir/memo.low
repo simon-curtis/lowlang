@@ -1,0 +1,258 @@
+import ast
+import builtin
+import types
+
+const memo_entries = 4096
+const memo_entry_words = 4
+const memo_spread = 0x2545F4914F6CDD1D
+const memo_index_shift = 40
+const memo_hit_step = 1 << 20
+const memo_settled = 1 << 40
+
+struct Memo {
+    tag: *Value
+    keys: []*Value
+    recursed: i64
+}
+
+struct Purity {
+    decl: *ast.Func
+    u: *types.Universe
+    branches: bool = false
+}
+
+fn memoises(u: *types.Universe, d: *ast.Func) -> bool {
+    if d.closure != none || d.external != none || d.error != none || d.kernel || d.launched || d.callback || d.variadic {
+        return false
+    }
+    if d.params.len < 1 || d.params.len > 2 || !plain_word(u, types.must(d.ret_type)) {
+        return false
+    }
+    for i, p in d.params {
+        if p.mutable || !plain_word(u, d.param_types[i]) {
+            return false
+        }
+    }
+    let body = d.body ?? return false
+    let p = new(Purity { decl: d, u })
+    p.memo_block(body) && p.branches
+}
+
+fn plain_word(u: *types.Universe, t: *types.Type) -> bool {
+    types.is_integer(t) || t == u.bool
+}
+
+fn memo_block(p: *Purity, blk: *ast.Block) -> bool {
+    for s in blk.stmts {
+        if !p.memo_stmt(s) {
+            return false
+        }
+    }
+    match blk.tail {
+        some(tail) => p.memo_expr(tail)
+        none => true
+    }
+}
+
+fn memo_stmt(p: *Purity, s: ast.Stmt) -> bool {
+    match s {
+        Let(n) => n.pattern == none && !n.is_using && n.release == none && p.own_word(n.local) && p.memo_expr(n.value)
+        Assign(n) => n.entry == none && n.release == none && n.flag == none && !n.splat && p.own_name(n.target) && p.memo_expr(n.value)
+        ExprStmt(n) => p.memo_expr(n.x)
+        For(n) => p.memo_cond(n.cond) && p.memo_block(n.body)
+        Break(_) => true
+        Continue(_) => true
+        Return(n) => p.memo_cond(n.value)
+        _ => false
+    }
+}
+
+fn memo_cond(p: *Purity, e: ast.Expr?) -> bool {
+    match e {
+        some(x) => p.memo_expr(x)
+        none => true
+    }
+}
+
+fn own_word(p: *Purity, local: *ast.Local?) -> bool {
+    let l = local ?? return false
+    let t = l.type ?? return false
+    !l.ref && !l.addressed && !l.captured && plain_word(p.u, t)
+}
+
+fn own_name(p: *Purity, e: ast.Expr) -> bool {
+    match e {
+        Ident(n) => p.own_word(ast.ident_local(n))
+        _ => false
+    }
+}
+
+fn memo_expr(p: *Purity, e: ast.Expr) -> bool {
+    match e {
+        Block(n) => p.memo_block(n)
+        IntLit(_) => true
+        BoolLit(_) => true
+        Ident(_) => p.own_name(e)
+        Unary(n) => p.memo_expr(n.x) && p.word_typed(n.type)
+        Binary(n) => p.memo_binary(n)
+        Call(n) => p.memo_call(n)
+        If(n) => p.memo_expr(n.cond) && p.memo_block(n.then) && p.memo_cond(n.otherwise)
+        _ => false
+    }
+}
+
+fn word_typed(p: *Purity, t: *types.Type?) -> bool {
+    let ty = t ?? return false
+    plain_word(p.u, ty)
+}
+
+fn memo_binary(p: *Purity, n: *ast.Binary) -> bool {
+    if n.splat_x || n.splat_y || !p.word_typed(n.type) || !p.memo_expr(n.x) || !p.memo_expr(n.y) {
+        return false
+    }
+    if recurs(p.decl, n.x) && recurs(p.decl, n.y) {
+        p.branches = true
+    }
+    true
+}
+
+fn memo_call(p: *Purity, n: *ast.Call) -> bool {
+    if n.builtin != builtin.ID.None || n.prepended || n.extra != none || n.target != p.decl {
+        return false
+    }
+    for a in n.args {
+        if !p.memo_expr(a) {
+            return false
+        }
+    }
+    true
+}
+
+fn recurs(decl: *ast.Func, e: ast.Expr) -> bool {
+    match e {
+        Call(n) => n.target == decl
+        Unary(n) => recurs(decl, n.x)
+        Binary(n) => recurs(decl, n.x) || recurs(decl, n.y)
+        _ => false
+    }
+}
+
+fn memo_enter(b: *Builder, arrived: []*Value) {
+    let plain = b.memos[b.decl] ?? return
+    if b.plain {
+        return
+    }
+    var keys: []*Value = []
+    for w in arrived {
+        keys.push(w)
+    }
+    if keys.len == 1 {
+        keys.push(constant(b, 0))
+    }
+    let m = new(Memo { tag: cell(b), keys, recursed: new_temp(b) })
+    write_temp(b, m.recursed, [constant(b, 0)])
+    b.memo = m
+    let body = fresh_block(b)
+    let consult = fresh_block(b)
+    let state = emit(b, OpLoad, [m.tag])
+    state.scalar = true
+    let direct = fresh_block(b)
+    branch(b, typed(b, OpLt, b.u.i64, [state, constant(b, 0)]), direct, consult)
+    enter(b, direct)
+    b.cur.results = invoke(b, plain, arrived)
+    b.cur.kind = Ret
+    enter(b, consult)
+    let table = runtime_word(b, RtMemoGet, [])
+    let absent = emit(b, OpEq, [table, constant(b, 0)])
+    let build = fresh_block(b)
+    let probe = fresh_block(b)
+    branch(b, absent, build, probe)
+    enter(b, build)
+    let outer = runtime_word(b, RtRegionSuspend, [])
+    let made = runtime_word(b, RtAlloc, [constant(b, memo_entries * memo_entry_words), constant(b, 0)])
+    let _ = runtime(b, RtMemoSet, [made])
+    let _ = runtime(b, RtRegionResume, [outer])
+    jump(b, body)
+    enter(b, probe)
+    let entry = emit(b, OpAdd, [table, m.memo_hash(b)])
+    let differs = emit(b, OpOr, [emit(b, OpOr, [m.memo_differs(b, entry, 0, m.tag), m.memo_differs(b, entry, 8, keys[0])]), m.memo_differs(b, entry, 16, keys[1])])
+    differs.scalar = true
+    let hit = fresh_block(b)
+    branch(b, emit(b, OpEq, [differs, constant(b, 0)]), hit, body)
+    enter(b, hit)
+    let held = emit(b, OpLoad, [entry])
+    held.aux = 24
+    held.scalar = true
+    let learning = fresh_block(b)
+    let answer = fresh_block(b)
+    branch(b, typed(b, OpLt, b.u.i64, [state, constant(b, memo_settled)]), learning, answer)
+    enter(b, learning)
+    m.memo_keep(b, m.tag, 0, typed(b, OpAdd, b.u.i64, [state, constant(b, memo_hit_step)]))
+    jump(b, answer)
+    enter(b, answer)
+    b.cur.kind = Ret
+    b.cur.results = [held]
+    enter(b, body)
+}
+
+fn memo_hash(m: *Memo, b: *Builder) -> *Value {
+    let spread = constant(b, memo_spread)
+    let mixed = typed(b, OpAdd, b.u.u64, [typed(b, OpMul, b.u.u64, [m.keys[1], spread]), m.keys[0]])
+    let shift = constant(b, memo_index_shift)
+    let mask = constant(b, memo_entries - 1)
+    let index = emit(b, OpAnd, [typed(b, OpShr, b.u.u64, [typed(b, OpMul, b.u.u64, [mixed, spread]), shift]), mask])
+    index.scalar = true
+    let stride = constant(b, 5)
+    typed(b, OpShl, b.u.u64, [index, stride])
+}
+
+fn memo_differs(m: *Memo, b: *Builder, entry: *Value, offset: i64, want: *Value) -> *Value {
+    let have = emit(b, OpLoad, [entry])
+    have.aux = offset
+    have.scalar = true
+    let x = emit(b, OpXor, [have, want])
+    x.scalar = true
+    x
+}
+
+fn memo_keep(m: *Memo, b: *Builder, entry: *Value, offset: i64, word: *Value) {
+    let st = emit(b, OpStore, [entry, word])
+    st.aux = offset
+}
+
+fn memo_recursed(b: *Builder, target: *ast.Func) {
+    let m = b.memo ?? return
+    if target == b.decl {
+        write_temp(b, m.recursed, [constant(b, 1)])
+    }
+}
+
+fn memo_leave(b: *Builder, results: []*Value) {
+    let m = b.memo ?? return
+    let done = fresh_block(b)
+    let consult = fresh_block(b)
+    let state = emit(b, OpLoad, [m.tag])
+    state.scalar = true
+    let settled = typed(b, OpLt, b.u.i64, [state, constant(b, 0)])
+    let leaf = emit(b, OpEq, [read_temp(b, m.recursed, 1)[0], constant(b, 0)])
+    let skip = emit(b, OpOr, [settled, leaf])
+    skip.scalar = true
+    branch(b, skip, done, consult)
+    enter(b, consult)
+    let table = runtime_word(b, RtMemoGet, [])
+    let absent = emit(b, OpEq, [table, constant(b, 0)])
+    let keep = fresh_block(b)
+    branch(b, absent, done, keep)
+    enter(b, keep)
+    let entry = emit(b, OpAdd, [table, m.memo_hash(b)])
+    m.memo_keep(b, entry, 0, m.tag)
+    m.memo_keep(b, entry, 8, m.keys[0])
+    m.memo_keep(b, entry, 16, m.keys[1])
+    m.memo_keep(b, entry, 24, results[0])
+    let learning = fresh_block(b)
+    branch(b, typed(b, OpLt, b.u.i64, [state, constant(b, memo_settled)]), learning, done)
+    enter(b, learning)
+    let _ = runtime(b, RtMemoLearn, [m.tag])
+    jump(b, done)
+    enter(b, done)
+}

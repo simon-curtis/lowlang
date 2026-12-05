@@ -1570,6 +1570,7 @@ rt_alloc_retire_all:
 	mov qword ptr [rbx+M_ALLOC_CUR], 0
 	mov qword ptr [rbx+M_ALLOC_END], 0
 	mov qword ptr [rbx+M_ALLOC_HELD], 0
+	mov qword ptr [rbx+M_MEMO], 0
 	call rt_alloc_retire
 	jmp 1b
 2:
@@ -2969,6 +2970,39 @@ rt_exp_coef:
 	.double 1.0
 
 	.text
+	.globl rt_memo_get
+rt_memo_get:
+	TLS_GET rax, TLS_M
+	mov rax, [rax+M_MEMO]
+	ret
+
+	.globl rt_memo_set
+rt_memo_set:
+	TLS_GET rax, TLS_M
+	mov [rax+M_MEMO], rdi
+	ret
+
+	.globl rt_memo_learn
+rt_memo_learn:
+	mov rax, [rdi]
+	test rax, rax
+	js 3f
+	inc rax
+	mov edx, eax
+	and edx, (1 << MEMO_HIT_SHIFT) - 1
+	cmp edx, MEMO_TRIAL
+	jb 2f
+	shr rax, MEMO_HIT_SHIFT
+	cmp rax, MEMO_HITS
+	mov rax, -1
+	jb 2f
+	mov eax, 1
+	shl rax, MEMO_SETTLED_SHIFT
+2:
+	mov [rdi], rax
+3:
+	ret
+
 	.globl rt_exp
 rt_exp:
 	movq xmm0, rdi
