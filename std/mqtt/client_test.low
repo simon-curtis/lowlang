@@ -1,0 +1,346 @@
+import std/io
+import std/rand
+import std/slices
+import std/sync
+import std/testing
+import std/text
+
+struct BrokerSub {
+    filter: str
+    qos: i64
+}
+
+struct Broker {
+    version: Version
+    inbox: u8[]
+    out: chan[u8[]]
+    pending: u8[]
+    gate: sync.Mutex
+    ended: bool
+    subs: BrokerSub[]
+    requests: str[]
+    acks: str[]
+    next_id: i64
+    connects: i64
+}
+
+fn new_broker(version: Version) -> *Broker {
+    new(Broker { version, inbox: [], out: chan[u8[]](4096), pending: [], gate: sync.mutex(), ended: false, subs: [], requests: [], acks: [], next_id: 0, connects: 0 })
+}
+
+fn broker_end(b: *Broker) {
+    if !b.ended {
+        b.ended = true
+        close(b.out)
+    }
+}
+
+fn broker_send(b: *Broker, p: Packet) {
+    let data = encode(p, b.version) catch {
+        _ => []
+    }
+    if !b.ended {
+        b.out <- data
+    }
+}
+
+fn broker_stream(b: *Broker) -> io.Stream {
+    io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            if b.pending.len == 0 {
+                b.pending = <-b.out ?? []
+            }
+            let n = io.copy(buf, b.pending)
+            b.pending = b.pending[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            sync.lock(b.gate)
+            io.append(mut b.inbox, data)
+            broker_serve(b)
+            sync.unlock(b.gate)
+            data.len
+        }
+        close: fn() {
+            sync.lock(b.gate)
+            broker_end(b)
+            sync.unlock(b.gate)
+        }
+    }
+}
+
+fn level_match(want: str[], have: str[]) -> bool {
+    if want.len == 0 {
+        return have.len == 0
+    }
+    if want[0] == "#" {
+        return true
+    }
+    have.len > 0 && (want[0] == "+" || want[0] == have[0]) && level_match(want[1..], have[1..])
+}
+
+fn broker_route(b: *Broker, m: Publish) {
+    var best = -1
+    for s in b.subs {
+        if level_match(text.split(s.filter, '/'), text.split(m.topic, '/')) && s.qos > best {
+            best = s.qos
+        }
+    }
+    if best < 0 {
+        return
+    }
+    let qos = if m.qos < best { m.qos } else { best }
+    var id = 0
+    if qos > 0 {
+        b.next_id += 1
+        id = b.next_id
+    }
+    broker_send(b, Packet.Publish(Publish { topic: m.topic, payload: m.payload, qos, id }))
+}
+
+fn filter_text(filters: Filter[]) -> str {
+    var parts: str[] = []
+    for f in filters {
+        parts.push("{f.filter}:{f.qos}")
+    }
+    text.join(parts, ",")
+}
+
+fn broker_take(b: *Broker, p: Packet) {
+    let v5 = b.version == Version.V5
+    match p {
+        Connect(_) => {
+            b.connects += 1
+            broker_send(b, Packet.Connack(Connack {}))
+        }
+        Publish(m) => {
+            b.requests.push("publish {m.topic} {m.qos} {m.retain} {str(m.payload)}")
+            broker_route(b, m)
+            if m.qos == 1 {
+                broker_send(b, Packet.Puback(Ack { id: m.id }))
+            } else if m.qos == 2 {
+                broker_send(b, Packet.Pubrec(Ack { id: m.id }))
+            }
+        }
+        Pubrel(a) => broker_send(b, Packet.Pubcomp(Ack { id: a.id }))
+        Puback(a) => b.acks.push("puback {a.id}")
+        Pubrec(a) => {
+            b.acks.push("pubrec {a.id}")
+            broker_send(b, Packet.Pubrel(Ack { id: a.id }))
+        }
+        Pubcomp(a) => b.acks.push("pubcomp {a.id}")
+        Subscribe(s) => {
+            b.requests.push("subscribe {filter_text(s.filters)} {numbers_text(s.properties.subscription_ids)}")
+            var codes: i64[] = []
+            for f in s.filters {
+                b.subs = b.subs.filter(fn(x) { x.filter != f.filter })
+                b.subs.push(BrokerSub { filter: f.filter, qos: f.qos })
+                codes.push(f.qos)
+            }
+            broker_send(b, Packet.Suback(Suback { id: s.id, codes }))
+        }
+        Unsubscribe(u) => {
+            var codes: i64[] = []
+            for f in u.filters {
+                codes.push(if b.subs.any(fn(x) { x.filter == f }) { 0 } else { 0x11 })
+                b.subs = b.subs.filter(fn(x) { x.filter != f })
+            }
+            if u.filters[0] != "zz/barrier" {
+                b.requests.push("unsubscribe {text.join(u.filters, ",")}")
+            }
+            broker_send(b, Packet.Unsuback(Unsuback { id: u.id, codes: if v5 { codes } else { [] } }))
+        }
+        Pingreq => broker_send(b, Packet.Pingresp)
+        Disconnect(_) => b.requests.push("disconnect")
+        _ => b.requests.push("unexpected")
+    }
+}
+
+fn broker_serve(b: *Broker) {
+    for !b.ended && b.inbox.len >= 2 {
+        var length = 0
+        var size = 0
+        for size < 4 && 1 + size < b.inbox.len {
+            let byte = i64(b.inbox[1 + size])
+            length += (byte & 127) << (7 * size)
+            size += 1
+            if byte < 128 {
+                break
+            }
+        }
+        let total = 1 + size + length
+        if size == 0 || i64(b.inbox[size]) >= 128 || b.inbox.len < total {
+            return
+        }
+        let frame = b.inbox[..total]
+        b.inbox = b.inbox[total..]
+        broker_decode(b, frame)
+    }
+}
+
+fn broker_decode(b: *Broker, frame: u8[]) {
+    let p = decode(frame, b.version) catch {
+        _ => {
+            b.requests.push("undecodable")
+            return
+        }
+    }
+    broker_take(b, p)
+}
+
+fn numbers_text(xs: i64[]) -> str {
+    var parts: str[] = []
+    for x in xs {
+        parts.push("{x}")
+    }
+    "[{text.join(parts, ",")}]"
+}
+
+enum Action {
+    Sub(filters: Filter[], identifier: i64)
+    Unsub(filters: str[])
+    Pub(topic: str, qos: i64, retain: bool, payload: str)
+}
+
+fn random_action(mut r: rand.Rng) -> Action {
+    let filters = ["a/+", "a/b", "#", "b/#", "c"]
+    match rand.below(mut r, 5) {
+        0 => {
+            var picked: Filter[] = []
+            for _ in 0..rand.between(mut r, 1, 2) {
+                picked.push(Filter { filter: rand.pick(mut r, filters) ?? "a/b", qos: rand.between(mut r, 0, 2) })
+            }
+            Action.Sub(picked, rand.pick(mut r, [0, 0, 1, 2, 300]) ?? 0)
+        }
+        1 => Action.Unsub([rand.pick(mut r, filters) ?? "c"])
+        _ => Action.Pub(rand.pick(mut r, ["a/b", "a/c", "b", "b/x/y", "c", "d"]) ?? "a/b", rand.between(mut r, 0, 2), rand.chance(mut r, 0.2), "m{rand.below(mut r, 100)}")
+    }
+}
+
+struct Expect {
+    subs: BrokerSub[]
+    requests: str[]
+    acks: str[]
+    next_id: i64
+    v5: bool
+}
+
+fn expected_delivery(e: *Expect, topic: str, qos: i64) -> i64 {
+    var best = -1
+    for s in e.subs {
+        if level_match(text.split(s.filter, '/'), text.split(topic, '/')) && s.qos > best {
+            best = s.qos
+        }
+    }
+    if best < 0 {
+        return -1
+    }
+    if qos < best { qos } else { best }
+}
+
+fn delivered(h: *ClientHandle) -> str[] {
+    var out: str[] = []
+    for {
+        let got = select {
+            v = <-h.messages => v
+            else => return out
+        }
+        match got {
+            some(m) => out.push("{m.topic} {m.qos} {str(m.payload)}")
+            none => return out
+        }
+    }
+    out
+}
+
+fn barrier(h: *ClientHandle) -> bool {
+    for _ in 0..2 {
+        let _ = unsubscribe_on(h, ["zz/barrier"]) catch {
+            _ => return false
+        }
+    }
+    true
+}
+
+fn step_agrees(h: *ClientHandle, e: *Expect, a: Action) -> bool {
+    var want_messages: str[] = []
+    match a {
+        Sub(filters, identifier) => {
+            let got = subscribe_with_on(h, filters, SubscribeOptions { identifier }) catch {
+                _ => return false
+            }
+            let ids = if e.v5 && identifier > 0 { "[{identifier}]" } else { "[]" }
+            e.requests.push("subscribe {filter_text(filters)} {ids}")
+            var codes: i64[] = []
+            for f in filters {
+                e.subs = e.subs.filter(fn(x) { x.filter != f.filter })
+                e.subs.push(BrokerSub { filter: f.filter, qos: f.qos })
+                codes.push(f.qos)
+            }
+            if numbers_text(got.codes) != numbers_text(codes) {
+                return false
+            }
+        }
+        Unsub(filters) => {
+            let existed = e.subs.any(fn(x) { x.filter == filters[0] })
+            let got = unsubscribe_on(h, filters) catch {
+                _ => return false
+            }
+            e.subs = e.subs.filter(fn(x) { x.filter != filters[0] })
+            e.requests.push("unsubscribe {filters[0]}")
+            let codes: i64[] = if !e.v5 { [] } else if existed { [0] } else { [0x11] }
+            if numbers_text(got.codes) != numbers_text(codes) {
+                return false
+            }
+        }
+        Pub(topic, qos, retain, payload) => {
+            let got = publish_on(h, topic, bytes(payload), PublishOptions { qos, retain }) catch {
+                _ => return false
+            }
+            if got.code != 0 {
+                return false
+            }
+            e.requests.push("publish {topic} {qos} {retain} {payload}")
+            let reach = expected_delivery(e, topic, qos)
+            if reach >= 0 {
+                want_messages.push("{topic} {reach} {payload}")
+                if reach > 0 {
+                    e.next_id += 1
+                }
+                if reach == 1 {
+                    e.acks.push("puback {e.next_id}")
+                } else if reach == 2 {
+                    e.acks.push("pubrec {e.next_id}")
+                    e.acks.push("pubcomp {e.next_id}")
+                }
+            }
+        }
+    }
+    barrier(h) && text.join(delivered(h), "\n") == text.join(want_messages, "\n")
+}
+
+fn session_agrees(actions: Action[]) -> bool {
+    let version = if actions.len % 2 == 0 { Version.V5 } else { Version.V311 }
+    let b = new_broker(version)
+    using client = connect_stream(broker_stream(b), Options { version, client_id: "c", keep_alive: 0 }) catch {
+        _ => return false
+    }
+    let h = client.handle
+    let e = new(Expect { subs: [], requests: [], acks: [], next_id: 0, v5: version == Version.V5 })
+    for a in actions {
+        if !step_agrees(h, e, a) {
+            return false
+        }
+        sync.lock(b.gate)
+        let same = text.join(b.requests, "\n") == text.join(e.requests, "\n") && text.join(b.acks, "\n") == text.join(e.acks, "\n")
+        sync.unlock(b.gate)
+        if !same {
+            return false
+        }
+    }
+    b.connects == 1
+}
+
+fn test_a_client_session_agrees_with_a_model_of_the_broker(t: *testing.T) {
+    let _ = t.check_commands(250, 241, 10, random_action, session_agrees)
+}

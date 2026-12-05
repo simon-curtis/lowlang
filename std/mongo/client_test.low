@@ -1,0 +1,482 @@
+import std/bson
+import std/io
+import std/net
+import std/rand
+import std/slices
+import std/sync
+import std/testing
+import std/text
+
+struct Stored {
+    id: i64
+    k: i64
+}
+
+struct Fake {
+    inbox: u8[]
+    outbox: u8[]
+    docs: Stored[]
+    replies: i64
+    max_times: i64[]
+    bypass: str[]
+    commands: str[]
+}
+
+fn wire_int(v: bson.Value?) -> i64 {
+    match v {
+        some(x) => number(x) ?? -1
+        none => -1
+    }
+}
+
+fn filter_k(filter: bson.Field[]) -> i64 {
+    wire_int(bson.get(filter, "k"))
+}
+
+fn matches_k(d: Stored, k: i64) -> bool {
+    k < 0 || d.k == k
+}
+
+fn written_doc(fields: bson.Field[]) -> Stored {
+    Stored { id: wire_int(bson.get(fields, "_id")), k: wire_int(bson.get(fields, "k")) }
+}
+
+fn take_insert(f: *Fake, body: bson.Field[], documents: bson.Field[][]) -> bson.Field[] {
+    let ordered = get_bool(body, "ordered") ?? true
+    var n = 0
+    var errors: bson.Field[][] = []
+    for i, fields in documents {
+        let d = written_doc(fields)
+        if f.docs.any(fn(s) { s.id == d.id }) {
+            errors.push([int_of("index", i), int_of("code", 11000), text_of("errmsg", "E11000 duplicate key")])
+            if ordered {
+                break
+            }
+            continue
+        }
+        f.docs.push(d)
+        n += 1
+    }
+    var reply = [int_of("n", n), int_of("ok", 1)]
+    if errors.len > 0 {
+        reply.push(documents_of("writeErrors", errors))
+    }
+    reply
+}
+
+fn take_delete(f: *Fake, deletes: bson.Field[][]) -> bson.Field[] {
+    var n = 0
+    for d in deletes {
+        let k = filter_k(get_document(d, "q") ?? [])
+        let limit = get_int(d, "limit") ?? 0
+        var removed = 0
+        var kept: Stored[] = []
+        for s in f.docs {
+            if matches_k(s, k) && (limit == 0 || removed < limit) {
+                removed += 1
+            } else {
+                kept.push(s)
+            }
+        }
+        f.docs = kept
+        n += removed
+    }
+    [int_of("n", n), int_of("ok", 1)]
+}
+
+fn take_aggregate(f: *Fake, body: bson.Field[]) -> bson.Field[] {
+    var count = 0
+    var skip = 0
+    var limit = -1
+    var k = -1
+    for stage in get_array(body, "pipeline") ?? [] {
+        var fields: bson.Field[] = []
+        match stage {
+            Document(d) => {
+                fields = d
+            }
+            _ => {}
+        }
+        k = if fields.len > 0 && fields[0].name == "$match" { filter_k(get_document(fields, "$match") ?? []) } else { k }
+        skip = if fields.len > 0 && fields[0].name == "$skip" { get_int(fields, "$skip") ?? 0 } else { skip }
+        limit = if fields.len > 0 && fields[0].name == "$limit" { get_int(fields, "$limit") ?? 0 } else { limit }
+    }
+    for d in f.docs {
+        if matches_k(d, k) {
+            count += 1
+        }
+    }
+    count = if count > skip { count - skip } else { 0 }
+    count = if limit >= 0 && count > limit { limit } else { count }
+    let batch: bson.Field[][] = if count > 0 { [[int_of("_id", 1), int_of("n", count)]] } else { [] }
+    [document_of("cursor", [long_of("id", 0), text_of("ns", "d.c"), documents_of("firstBatch", batch)]), int_of("ok", 1)]
+}
+
+fn answer(f: *Fake, body: bson.Field[], sequences: [str: bson.Field[][]]) -> bson.Field[] {
+    let name = if body.len > 0 { body[0].name } else { "" }
+    f.commands.push(name)
+    if (get_text(body, "$db") ?? "") != "d" || (get_text(body, name) ?? "") != "c" {
+        return [int_of("ok", 0), int_of("code", 73), text_of("errmsg", "wrong namespace")]
+    }
+    if name == "insert" || name == "delete" {
+        f.bypass.push(match bson.get(body, "bypassDocumentValidation") {
+            some(v) => match v {
+                Bool(b) => "{b}"
+                _ => "other"
+            }
+            none => "absent"
+        })
+    }
+    if name == "aggregate" || name == "count" {
+        f.max_times.push(get_int(body, "maxTimeMS") ?? 0)
+    }
+    match name {
+        "insert" => take_insert(f, body, sequences["documents"] ?? [])
+        "delete" => take_delete(f, sequences["deletes"] ?? [])
+        "aggregate" => take_aggregate(f, body)
+        "count" => [int_of("n", f.docs.len), int_of("ok", 1)]
+        _ => [int_of("ok", 0), int_of("code", 59), text_of("errmsg", "no such command")]
+    }
+}
+
+fn reply_frame(f: *Fake, to: i64, fields: bson.Field[]) -> u8[] {
+    let body = bson.encode(fields) catch {
+        _ => []
+    }
+    f.replies += 1
+    var out: u8[] = []
+    io.put_le32(mut out, 21 + body.len)
+    io.put_le32(mut out, f.replies)
+    io.put_le32(mut out, to)
+    io.put_le32(mut out, 2013)
+    io.put_le32(mut out, 0)
+    out.push(0)
+    io.append(mut out, body)
+    out
+}
+
+fn decoded(data: u8[]) -> bson.Field[] {
+    bson.decode(data) catch {
+        _ => []
+    }
+}
+
+fn take_frame(f: *Fake, frame: u8[]) {
+    let flags = io.le32(frame, 16)
+    var body: bson.Field[] = []
+    var sequences: [str: bson.Field[][]] = [:]
+    var at = 20
+    for at < frame.len {
+        let kind = frame[at]
+        let size = io.le32(frame, at + 1)
+        if kind == 0 {
+            body = decoded(frame[at + 1..at + 1 + size])
+        } else {
+            var cursor = at + 5
+            var name_end = cursor
+            for frame[name_end] != 0 {
+                name_end += 1
+            }
+            let identifier = str(frame[cursor..name_end])
+            cursor = name_end + 1
+            var docs: bson.Field[][] = []
+            for cursor < at + 1 + size {
+                let length = io.le32(frame, cursor)
+                docs.push(decoded(frame[cursor..cursor + length]))
+                cursor += length
+            }
+            sequences[identifier] = docs
+        }
+        at += 1 + size
+    }
+    let reply = answer(f, body, sequences)
+    if (flags & 2) == 0 {
+        io.append(mut f.outbox, reply_frame(f, io.le32(frame, 4), reply))
+    }
+}
+
+fn fake_serve(f: *Fake) {
+    for f.inbox.len >= 4 && f.inbox.len >= io.le32(f.inbox, 0) {
+        let size = io.le32(f.inbox, 0)
+        take_frame(f, f.inbox[..size])
+        f.inbox = f.inbox[size..]
+    }
+}
+
+fn fake_stream(f: *Fake) -> io.Stream {
+    io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            let n = io.copy(buf, f.outbox)
+            f.outbox = f.outbox[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            io.append(mut f.inbox, data)
+            fake_serve(f)
+            data.len
+        }
+        close: fn() {}
+    }
+}
+
+fn client_over(f: *Fake, batch: i64) -> *ClientHandle {
+    var hello = blank_hello()
+    hello.writable = true
+    hello.max_wire = 21
+    hello.max_batch = batch
+    let stream = fake_stream(f)
+    let conn = new(Conn { stream, reader: io.reader(stream), timeouts: new(net.Timeouts { read: 0, write: 0 }), address: "fake:", request_id: 0, hello, compressor: 0, zlib_level: 0, socket_timeout: 0, generation: 0, used: 0, closed: false, round_trip: 0 })
+    let server = server_at("fake:", Kind.Standalone, hello, 0, 0)
+    server.idle.push(conn)
+    let o = Options { hosts: ["fake:"], direct: true }
+    new(ClientHandle { topology: topology_of(Shape.Single, o, [server]), options: o, sessions: [], gate: sync.mutex() })
+}
+
+enum Action {
+    Insert(docs: Stored[], ordered: bool, bypass: bool, acknowledged: bool)
+    Bulk(writes: Stored[], ordered: bool, bypass: bool)
+    Remove(k: i64, many: bool)
+    Count(k: i64, skip: i64, limit: i64, max_time: i64)
+    Estimate(max_time: i64)
+}
+
+fn random_stored(mut r: rand.Rng) -> Stored {
+    Stored { id: rand.between(mut r, 1, 8), k: rand.between(mut r, 0, 2) }
+}
+
+fn random_action(mut r: rand.Rng) -> Action {
+    match rand.below(mut r, 6) {
+        0 => {
+            var docs: Stored[] = []
+            for _ in 0..rand.between(mut r, 1, 5) {
+                docs.push(random_stored(mut r))
+            }
+            Action.Insert(docs, rand.chance(mut r, 0.5), rand.chance(mut r, 0.3), rand.chance(mut r, 0.8))
+        }
+        1 => {
+            var writes: Stored[] = []
+            for _ in 0..rand.between(mut r, 1, 6) {
+                var w = random_stored(mut r)
+                if rand.chance(mut r, 0.35) {
+                    w.id = -rand.between(mut r, 1, 2)
+                }
+                writes.push(w)
+            }
+            Action.Bulk(writes, rand.chance(mut r, 0.5), rand.chance(mut r, 0.3))
+        }
+        2 => Action.Remove(rand.between(mut r, 0, 2), rand.chance(mut r, 0.5))
+        3 => Action.Estimate(rand.pick(mut r, [0, 0, 1, 250]) ?? 0)
+        _ => Action.Count(rand.between(mut r, -1, 2), rand.pick(mut r, [0, 0, 1, 2]) ?? 0, rand.pick(mut r, [0, 0, 1, 2, 3]) ?? 0, rand.pick(mut r, [0, 0, 1, 250]) ?? 0)
+    }
+}
+
+struct Model {
+    docs: Stored[]
+    batch: i64
+}
+
+fn model_insert(m: *Model, docs: Stored[], origin: i64[], ordered: bool) -> i64 {
+    var failed = -1
+    for i, d in docs {
+        if m.docs.any(fn(s) { s.id == d.id }) {
+            failed = if failed < 0 { origin[i] } else { failed }
+            if ordered {
+                return failed
+            }
+            continue
+        }
+        m.docs.push(d)
+    }
+    failed
+}
+
+fn model_remove(m: *Model, k: i64, many: bool) -> i64 {
+    var n = 0
+    var kept: Stored[] = []
+    for s in m.docs {
+        if s.k == k && (many || n == 0) {
+            n += 1
+        } else {
+            kept.push(s)
+        }
+    }
+    m.docs = kept
+    n
+}
+
+fn model_batches(m: *Model, docs: Stored[], origin: i64[], ordered: bool, acknowledged: bool) -> i64 {
+    var failed = -1
+    var at = 0
+    for at < docs.len {
+        let end = if at + m.batch < docs.len { at + m.batch } else { docs.len }
+        let here = model_insert(m, docs[at..end], origin[at..end], ordered)
+        if acknowledged && here >= 0 {
+            failed = if failed < 0 { here } else { failed }
+            if ordered {
+                return failed
+            }
+        }
+        at = end
+    }
+    failed
+}
+
+fn outcome_text(e: Error) -> str {
+    match e {
+        Write(index, code, _) => "write {index} {code}"
+        Invalid(m) => "invalid {m}"
+        Server(code, _, m, _) => "server {code} {m}"
+        _ => failure_text(e)
+    }
+}
+
+fn stored_fields(d: Stored) -> bson.Field[] {
+    [long_of("_id", d.id), long_of("k", d.k)]
+}
+
+fn insert_step(c: Collection, m: *Model, docs: Stored[], ordered: bool, bypass: bool) -> bool {
+    var fields: bson.Field[][] = []
+    var origin: i64[] = []
+    for i, d in docs {
+        fields.push(stored_fields(d))
+        origin.push(i)
+    }
+    let acknowledged = c.write_concern.w != "0"
+    let failed = model_batches(m, docs, origin, ordered, acknowledged)
+    let want = if failed >= 0 { "write {failed} 11000" } else { "ok {docs.len}" }
+    let got = insert_many(c, fields, InsertOptions { ordered, bypass_validation: bypass }) catch {
+        e => return outcome_text(e) == want
+    }
+    "ok {got.inserted_ids.len}" == want
+}
+
+fn bulk_step(c: Collection, m: *Model, writes: Stored[], ordered: bool, bypass: bool) -> bool {
+    var models: WriteModel[] = []
+    for w in writes {
+        models.push(match w.id {
+            -1 => WriteModel.DeleteOne([long_of("k", w.k)])
+            -2 => WriteModel.DeleteMany([long_of("k", w.k)])
+            _ => WriteModel.InsertOne(stored_fields(w))
+        })
+    }
+    var inserted_before = m.docs.len
+    var deleted = 0
+    var failed = -1
+    let run_inserts = fn(group: Stored[], origin: i64[], in_order: bool) -> i64 { model_batches(m, group, origin, in_order, true) }
+    if ordered {
+        var at = 0
+        for at < writes.len && failed < 0 {
+            let removing = writes[at].id < 0
+            var end = at
+            for end < writes.len && (writes[end].id < 0) == removing {
+                end += 1
+            }
+            if removing {
+                for w in writes[at..end] {
+                    deleted += model_remove(m, w.k, w.id == -2)
+                }
+            } else {
+                var origin: i64[] = []
+                for i in at..end {
+                    origin.push(i)
+                }
+                failed = run_inserts(writes[at..end], origin, true)
+            }
+            at = end
+        }
+    } else {
+        var group: Stored[] = []
+        var origin: i64[] = []
+        for i, w in writes {
+            if w.id >= 0 {
+                group.push(w)
+                origin.push(i)
+            }
+        }
+        failed = run_inserts(group, origin, false)
+        for w in writes {
+            if w.id < 0 {
+                deleted += model_remove(m, w.k, w.id == -2)
+            }
+        }
+    }
+    let inserted = m.docs.len + deleted - inserted_before
+    let want = if failed >= 0 { "write {failed} 11000" } else { "ok {inserted} {deleted}" }
+    let got = bulk_write(c, models, BulkOptions { ordered, bypass_validation: bypass }) catch {
+        e => return outcome_text(e) == want
+    }
+    "ok {got.inserted} {got.deleted}" == want
+}
+
+fn counted(m: *Model, k: i64, skip: i64, limit: i64) -> i64 {
+    var n = 0
+    for d in m.docs {
+        if k < 0 || d.k == k {
+            n += 1
+        }
+    }
+    n = if n > skip { n - skip } else { 0 }
+    if limit > 0 && n > limit { limit } else { n }
+}
+
+fn act(c: Collection, quiet: Collection, f: *Fake, m: *Model, a: Action) -> bool {
+    match a {
+        Insert(docs, ordered, bypass, acknowledged) => insert_step(if acknowledged { c } else { quiet }, m, docs, ordered, bypass) && f.bypass.len > 0 && !f.bypass.any(fn(b) { b != (if bypass { "true" } else { "absent" }) })
+        Bulk(writes, ordered, bypass) => bulk_step(c, m, writes, ordered, bypass) && !f.bypass.any(fn(b) { b != (if bypass { "true" } else { "absent" }) })
+        Remove(k, many) => {
+            let want = model_remove(m, k, many)
+            let got = if many { delete_many(c, [long_of("k", k)], DeleteOptions {}) } else { delete_one(c, [long_of("k", k)], DeleteOptions {}) } catch {
+                _ => -1
+            }
+            got == want
+        }
+        Count(k, skip, limit, max_time) => {
+            let filter = if k >= 0 { [long_of("k", k)] } else { [] }
+            let options = if max_time == 0 { CountOptions { skip, limit } } else { CountOptions { skip, limit, max_time } }
+            let got = count_documents(c, filter, options) catch {
+                _ => -1
+            }
+            got == counted(m, k, skip, limit) && f.max_times.len == 1 && f.max_times[0] == max_time
+        }
+        Estimate(max_time) => {
+            let got = estimated_document_count(c, CallOptions { max_time }) catch {
+                _ => -1
+            }
+            got == m.docs.len && f.max_times.len == 1 && f.max_times[0] == max_time
+        }
+    }
+}
+
+fn stored_text(docs: Stored[]) -> str {
+    var parts: str[] = []
+    for d in docs {
+        parts.push("{d.id}:{d.k}")
+    }
+    text.join(parts, " ")
+}
+
+fn session_agrees(actions: Action[]) -> bool {
+    let batch = if actions.len % 2 == 0 { 2 } else { 1000 }
+    let f = new(Fake { inbox: [], outbox: [], docs: [], replies: 0, max_times: [], bypass: [], commands: [] })
+    let h = client_over(f, batch)
+    let c = collection(database_on(h, "d"), "c")
+    var quiet = c
+    quiet.write_concern = WriteConcern { w: "0" }
+    let m = new(Model { docs: [], batch })
+    let server = h.topology.servers["fake:"] ?? return false
+    for a in actions {
+        f.max_times = []
+        f.bypass = []
+        if !act(c, quiet, f, m, a) {
+            return false
+        }
+        if stored_text(f.docs) != stored_text(m.docs) || server.idle.len != 1 || server.in_use != 0 || f.outbox.len != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn test_writes_and_counts_agree_with_a_model_of_the_server_collection(t: *testing.T) {
+    let _ = t.check_commands(400, 181, 10, random_action, session_agrees)
+}

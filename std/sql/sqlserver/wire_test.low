@@ -1,132 +1,376 @@
 import std/io
+import std/rand
 import std/sql
 import std/testing
+import std/text
 
-fn us(mut b: u8[], s: str) {
-    let units = utf16_bytes(s)
-    io.put_le16(mut b, units.len / 2)
-    io.append(mut b, units)
+fn le_at(b: u8[], at: i64, n: i64) -> i64 {
+    var v = 0
+    var i = n - 1
+    for i >= 0 {
+        v = v * 256 + i64(b[at + i])
+        i -= 1
+    }
+    v
 }
 
-fn bv(mut b: u8[], s: str) {
-    let units = utf16_bytes(s)
-    b.push(u8(units.len / 2))
-    io.append(mut b, units)
+fn utf16_at(b: u8[], at: i64, units: i64) -> str {
+    from_utf16(b[at..at + 2 * units])
 }
 
-fn body(number: i64, state: i64, class: i64, message: str, server: str, procedure: str, line: i64) -> u8[] {
-    var b: u8[] = []
-    io.put_le32(mut b, number)
-    b.push(u8(state))
-    b.push(u8(class))
-    us(mut b, message)
-    bv(mut b, server)
-    bv(mut b, procedure)
-    io.put_le32(mut b, line)
+struct Split {
+    kind: u8
+    payload: u8[]
+    size: i64
+}
+
+fn test_packets_split_a_payload_into_numbered_frames_that_rejoin_it(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Split { Split { kind: u8(rand.between(mut r, 1, 18)), payload: random_bytes(mut r, rand.between(mut r, 0, 300)), size: rand.between(mut r, 9, 80) } }
+    let _ = t.check_property(1500, 121, gen, fn(s: Split) -> bool {
+        let frames = packets(s.kind, s.payload, s.size)
+        var joined: u8[] = []
+        for i, f in frames {
+            let length = i64(f[2]) * 256 + i64(f[3])
+            let last = i == frames.len - 1
+            if f[0] != s.kind || f[1] != (if last { 1 } else { 0 }) || length != f.len || f.len > s.size || f[4] != 0 || f[5] != 0 || i64(f[6]) != (i + 1) % 256 || f[7] != 0 {
+                return false
+            }
+            if !last && f.len != s.size {
+                return false
+            }
+            io.append(mut joined, f[8..])
+        }
+        frames.len > 0 && same_bytes(joined, s.payload)
+    })
+}
+
+struct Login {
+    user: str
+    password: str
+    database: str
+    application: str
+    host: str
+    integrated: bool
+    read_only: bool
+    sspi: u8[]
+}
+
+fn random_login(mut r: rand.Rng) -> Login {
+    let integrated = rand.chance(mut r, 0.5)
+    Login {
+        user: random_text(mut r, 6)
+        password: random_text(mut r, 8)
+        database: random_text(mut r, 5)
+        application: random_text(mut r, 5)
+        host: random_text(mut r, 5)
+        integrated
+        read_only: rand.chance(mut r, 0.5)
+        sspi: random_bytes(mut r, if integrated { rand.between(mut r, 0, 40) } else { 0 })
+    }
+}
+
+fn unscrambled(b: u8[]) -> u8[] {
+    var out: u8[] = []
+    for x in b {
+        let y = x ^ 0xA5
+        out.push(((y & 0x0F) << 4) | (y >> 4))
+    }
+    out
+}
+
+fn test_login_lays_out_every_field_where_its_offset_says(t: *testing.T) {
+    let _ = t.check_property(1500, 122, random_login, fn(l: Login) -> bool {
+        let o = sql.Options { user: l.user, password: l.password, database: l.database, application: l.application }
+        let b = login_message(o, l.host, l.integrated, l.read_only, l.sspi)
+        let field = fn(slot: i64) -> str { utf16_at(b, le_at(b, 36 + 4 * slot, 2), le_at(b, 38 + 4 * slot, 2)) }
+        let password_at = le_at(b, 44, 2)
+        let password = from_utf16(unscrambled(b[password_at..password_at + 2 * le_at(b, 46, 2)]))
+        let user_ok = if l.integrated { field(1) == "" && password == "" } else { field(1) == l.user && password == l.password }
+        let sspi_at = le_at(b, 78, 2)
+        let sspi_ok = le_at(b, 80, 2) == l.sspi.len && same_bytes(b[sspi_at..sspi_at + l.sspi.len], l.sspi) && le_at(b, 90, 4) == 0
+        let extension = le_at(b, 56, 2)
+        let feature = le_at(b, extension, 4)
+        let flags_ok = (b[25] & 0x80 != 0) == l.integrated && (b[26] & 0x20 != 0) == l.read_only && b[24] == 0xE0 && (b[25] & 0x03) == 3
+        le_at(b, 0, 4) == b.len && le_at(b, 4, 4) == 0x74000004 && user_ok && sspi_ok && flags_ok && field(0) == "" && field(3) == l.application && field(4) == l.host && field(6) == "lowlang" && field(8) == l.database && le_at(b, 58, 2) == 4 && feature == extension + 4 && b[feature] == 0x0A && b[b.len - 1] == 0xFF && (l.integrated || sspi_at == feature)
+    })
+}
+
+struct Report {
+    number: i64
+    state: i64
+    class: i64
+    message: str
+    server: str
+    procedure: str
+    line: i64
+}
+
+fn random_report(mut r: rand.Rng) -> Report {
+    Report {
+        number: rand.between(mut r, -0x80000000, 0x7FFFFFFF)
+        state: rand.between(mut r, 0, 255)
+        class: rand.between(mut r, 0, 25)
+        message: random_text(mut r, 10)
+        server: random_text(mut r, 4)
+        procedure: random_text(mut r, 4)
+        line: rand.between(mut r, -0x80000000, 0x7FFFFFFF)
+    }
+}
+
+fn report_body(d: Report) -> u8[] {
+    var b = le(d.number, 4)
+    b.push(u8(d.state))
+    b.push(u8(d.class))
+    let message = utf16_bytes(d.message)
+    io.append(mut b, le(message.len / 2, 2))
+    io.append(mut b, message)
+    for s in [d.server, d.procedure] {
+        let units = utf16_bytes(s)
+        b.push(u8(units.len / 2))
+        io.append(mut b, units)
+    }
+    io.append(mut b, le(d.line, 4))
     b
 }
 
-fn level_name(l: sql.Level) -> str {
+fn level_label(l: sql.Level) -> str {
     match l {
-        Info => "Info"
-        Warning => "Warning"
-        Failure => "Failure"
-        Fatal => "Fatal"
+        Info => "info"
+        Warning => "warning"
+        Failure => "failure"
+        Fatal => "fatal"
     }
 }
 
-fn test_diagnostic_carries_every_field_of_the_token(t: *testing.T) {
-    let d = diagnostic(body(208, 1, 16, "Invalid object name 'x'.", "DB01", "load_x", 7)) catch {
-        _ => sql.Diagnostic { level: sql.Level.Info, code: "", message: "" }
+fn class_level(class: i64) -> str {
+    if class <= 10 {
+        return "info"
     }
-    t.equal(d.code, "208")
-    t.equal(d.state, 1)
-    t.equal(d.class, 16)
-    t.equal(d.message, "Invalid object name 'x'.")
-    t.equal(d.server, "DB01")
-    t.equal(d.procedure, "load_x")
-    t.equal(d.line, 7)
-    t.equal(level_name(d.level), "Failure")
+    if class < 20 { "failure" } else { "fatal" }
 }
 
-fn test_diagnostic_numbers_are_signed(t: *testing.T) {
-    let d = diagnostic(body(-5, 0, 0, "", "", "", -1)) catch {
-        _ => sql.Diagnostic { level: sql.Level.Info, code: "", message: "" }
-    }
-    t.equal(d.code, "-5")
-    t.equal(d.line, -1)
-}
-
-fn test_severity_class_sets_the_level(t: *testing.T) {
-    t.equal(level_name(level_of(0)), "Info")
-    t.equal(level_name(level_of(10)), "Info")
-    t.equal(level_name(level_of(11)), "Failure")
-    t.equal(level_name(level_of(19)), "Failure")
-    t.equal(level_name(level_of(20)), "Fatal")
-    t.equal(level_name(level_of(25)), "Fatal")
-}
-
-fn parses(data: u8[]) -> bool ! sql.Error {
-    diagnostic(data)?
-    true
-}
-
-fn rejected(data: u8[]) -> bool {
-    let ok = parses(data) catch {
-        _ => false
-    }
-    !ok
-}
-
-fn test_truncated_diagnostic_is_a_protocol_error(t: *testing.T) {
-    let whole = body(1, 1, 16, "abc", "srv", "", 1)
-    for n in 0..whole.len {
-        if !rejected(whole[..n]) {
-            t.error("a diagnostic cut to {n} of {whole.len} bytes was accepted")
+fn test_a_server_message_decodes_every_field_and_rejects_every_truncation(t: *testing.T) {
+    let _ = t.check_property(1000, 123, random_report, fn(d: Report) -> bool {
+        let body = report_body(d)
+        for n in 0..body.len {
+            let _ = diagnostic(body[..n]) catch {
+                Protocol => continue
+                _ => return false
+            }
+            return false
         }
+        let got = diagnostic(body) catch {
+            _ => return false
+        }
+        got.code == "{d.number}" && got.state == d.state && got.class == d.class && got.message == d.message && got.server == d.server && got.procedure == d.procedure && got.line == d.line && level_label(got.level) == class_level(d.class)
+    })
+}
+
+fn test_the_severity_class_sets_the_level(t: *testing.T) {
+    let _ = t.check_ints(500, 124, -5, 300, fn(class: i64) -> bool { level_label(level_of(class)) == class_level(class) })
+}
+
+fn test_prelogin_encryption_reads_back_the_requested_mode(t: *testing.T) {
+    let _ = t.check_ints(256, 125, 0, 255, fn(mode: i64) -> bool {
+        let got = prelogin_encryption(prelogin_message(u8(mode))) catch {
+            _ => return false
+        }
+        i64(got) == mode
+    })
+}
+
+fn model_encryption(p: u8[]) -> i64 {
+    var at = 0
+    for at < p.len && p[at] != 0xFF && at + 5 <= p.len {
+        let offset = i64(p[at + 1]) * 256 + i64(p[at + 2])
+        let size = i64(p[at + 3]) * 256 + i64(p[at + 4])
+        if offset + size > p.len {
+            return -1
+        }
+        if p[at] == 1 {
+            return if size == 1 { i64(p[offset]) } else { -1 }
+        }
+        at += 5
+    }
+    -1
+}
+
+struct Option {
+    id: u8
+    offset: i64
+    size: i64
+}
+
+struct Prelogin {
+    options: Option[]
+    terminated: bool
+    data: u8[]
+}
+
+fn random_prelogin(mut r: rand.Rng) -> Prelogin {
+    var options: Option[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        options.push(Option { id: u8(rand.between(mut r, 0, 2)), offset: rand.between(mut r, 0, 14), size: rand.between(mut r, 0, 2) })
+    }
+    Prelogin { options, terminated: rand.chance(mut r, 0.5), data: random_bytes(mut r, if rand.chance(mut r, 0.4) { 0 } else { rand.between(mut r, 1, 8) }) }
+}
+
+fn prelogin_bytes(p: Prelogin) -> u8[] {
+    var b: u8[] = []
+    for o in p.options {
+        io.append(mut b, octets([i64(o.id), o.offset / 256, o.offset % 256, o.size / 256, o.size % 256]))
+    }
+    if p.terminated {
+        b.push(0xFF)
+    }
+    io.append(mut b, p.data)
+    b
+}
+
+fn test_prelogin_encryption_of_an_option_table_agrees_with_a_model(t: *testing.T) {
+    let _ = t.check_property(3000, 130, random_prelogin, fn(p: Prelogin) -> bool {
+        let data = prelogin_bytes(p)
+        let got = prelogin_encryption(data) catch {
+            Protocol => return model_encryption(data) == -1
+            _ => return false
+        }
+        i64(got) == model_encryption(data)
+    })
+}
+
+fn test_prelogin_encryption_of_any_bytes_agrees_with_an_option_table_model(t: *testing.T) {
+    let _ = t.check_bytes(2000, 126, 40, [prelogin_message(2), prelogin_message(1)], fn(data: u8[]) -> bool {
+        let got = prelogin_encryption(data) catch {
+            Protocol => return model_encryption(data) == -1
+            _ => return false
+        }
+        i64(got) == model_encryption(data)
+    })
+}
+
+fn all_headers_ok(b: u8[], transaction: u8[]) -> bool {
+    le_at(b, 0, 4) == 22 && le_at(b, 4, 4) == 18 && le_at(b, 8, 2) == 2 && same_bytes(b[10..18], transaction) && le_at(b, 18, 4) == 1
+}
+
+fn test_batch_and_transaction_messages_follow_their_headers(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str { random_text(mut r, 12) }
+    let _ = t.check_property(1000, 127, gen, fn(s: str) -> bool {
+        let transaction: u8[] = [1, 2, 3, 4, 5, 6, 7, u8(s.len)]
+        let batch = batch_message(s, transaction)
+        let begin = begin_message(transaction)
+        let end = end_message(7 + s.len, transaction)
+        all_headers_ok(batch, transaction) && from_utf16(batch[22..]) == s && all_headers_ok(begin, transaction) && le_at(begin, 22, 2) == 5 && begin.len == 26 && all_headers_ok(end, transaction) && le_at(end, 22, 2) == 7 + s.len && end.len == 26
+    })
+}
+
+fn test_a_short_name_is_written_with_its_length_and_a_long_one_rejected(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str { text.repeat(rand.pick(mut r, ["a", "é", "😀"]) ?? "a", rand.between(mut r, 0, 300)) }
+    let _ = t.check_property(300, 128, gen, fn(s: str) -> bool {
+        var b: u8[] = []
+        let units = utf16_bytes(s).len / 2
+        put_b_varchar(mut b, s) catch {
+            Conversion => return units > 255
+            _ => return false
+        }
+        units <= 255 && i64(b[0]) == units && from_utf16(b[1..]) == s
+    })
+}
+
+fn random_parameters(mut r: rand.Rng) -> sql.Value[] {
+    var out: sql.Value[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        out.push(random_parameter(mut r))
+    }
+    out
+}
+
+fn test_an_rpc_request_carries_the_statement_declarations_and_each_value(t: *testing.T) {
+    let _ = t.check_property(800, 129, random_parameters, fn(values: sql.Value[]) -> bool {
+        var encodable: sql.Value[] = []
+        for v in values {
+            if encoded_parameter(v) != none {
+                encodable.push(v)
+            }
+        }
+        let transaction: u8[] = [9, 8, 7, 6, 5, 4, 3, 2]
+        let b = rpc_message("SELECT @p1", encodable, transaction) catch {
+            _ => return false
+        }
+        if !all_headers_ok(b, transaction) || le_at(b, 22, 2) != 0xFFFF || le_at(b, 24, 2) != 10 || le_at(b, 26, 2) != 0 {
+            return false
+        }
+        let c = payload_conn(b[28..])
+        let statement = rpc_text(c)
+        let declarations = rpc_text(c)
+        var names: str[] = []
+        for i, v in encodable {
+            let name = b_varchar(c) catch {
+                _ => return false
+            }
+            let status = byte_of(c) catch {
+                _ => return false
+            }
+            let ty = type_info(c) catch {
+                _ => return false
+            }
+            let raw = raw_value(c, ty) catch {
+                _ => return false
+            }
+            let got = match raw {
+                some(data) => converted(ty, data, false)
+                none => "null"
+            }
+            let want = match v {
+                Null => "null"
+                Decimal(_) => got
+                _ => shown(v)
+            }
+            if name != "@p{i + 1}" || status != 0 || got != want {
+                return false
+            }
+            names.push("@p{i + 1} {declared_model(v)}")
+        }
+        statement == "SELECT @p1" && c.at == c.payload.len && declarations == text.join(names, ", ")
+    })
+}
+
+fn rpc_text(c: *Conn) -> str {
+    let unnamed = take(c, 2) catch {
+        _ => return "?"
+    }
+    if unnamed[0] != 0 || unnamed[1] != 0 {
+        return "named"
+    }
+    let ty = type_info(c) catch {
+        _ => return "?"
+    }
+    let raw = raw_value(c, ty) catch {
+        _ => return "?"
+    }
+    match raw {
+        some(data) => text_value(ty, data) catch {
+            _ => "?"
+        }
+        none => "?"
     }
 }
 
-fn test_integrated_login_sets_the_security_flag_and_carries_the_token(t: *testing.T) {
-    let token: u8[] = [1, 2, 3, 4, 5]
-    let login = login_message(sql.Options { user: "ignored", password: "ignored", database: "shop" }, "db", true, false, token)
-    t.equal(login[25] & 0x80, 0x80)
-    t.equal(io.le32(login, 0), login.len)
-    let at = io.le16(login, 78)
-    let size = io.le16(login, 80)
-    t.equal(size, 5)
-    t.equal_slice(login[at..at + size], token)
-    t.equal(io.le16(login, 42), 0)
-    t.equal(io.le16(login, 46), 0)
-    t.equal(io.le32(login, 90), 0)
-    let extension = io.le16(login, 56)
-    t.equal(io.le32(login, extension), extension + 4)
-    t.equal(extension, at + size)
-}
-
-fn test_password_login_has_no_security_flag_and_an_empty_sspi_field(t: *testing.T) {
-    let login = login_message(sql.Options { user: "u", password: "p" }, "db", false, false, [])
-    t.equal(login[25] & 0x80, 0)
-    t.equal(io.le16(login, 80), 0)
-    t.equal(io.le32(login, 90), 0)
-    t.equal(io.le32(login, 0), login.len)
-}
-
-fn test_read_only_intent_sets_the_type_flag(t: *testing.T) {
-    let o = sql.Options { user: "u", password: "p", database: "shop" }
-    let plain = login_message(o, "db", false, false, [])
-    let read_only = login_message(o, "db", false, true, [])
-    t.equal(plain[26], 0)
-    t.equal(read_only[26], 0x20)
-    t.equal(read_only.len, plain.len)
-    t.equal(read_only[24], plain[24])
-    t.equal(read_only[25], plain[25])
-    t.equal(read_only[27], plain[27])
-    t.equal(io.le32(read_only, 0), read_only.len)
-}
-
-fn test_integrated_login_can_ask_for_read_only_intent(t: *testing.T) {
-    let login = login_message(sql.Options {}, "db", true, true, [1, 2, 3])
-    t.equal(login[26], 0x20)
-    t.equal(login[25] & 0x80, 0x80)
+fn declared_model(v: sql.Value) -> str {
+    match v {
+        Null => "nvarchar(4000)"
+        Bool(_) => "bit"
+        Int(_) => "bigint"
+        Float(_) => "float"
+        Decimal(d) => {
+            let dot = text.index_byte(d, '.')
+            "decimal(38, {if dot < 0 { 0 } else { d.len - dot - 1 }})"
+        }
+        Text(s) => if utf16_bytes(s).len > 8000 { "nvarchar(max)" } else { "nvarchar(4000)" }
+        Bytes(b) => if b.len > 8000 { "varbinary(max)" } else { "varbinary(8000)" }
+        Uuid(_) => "uniqueidentifier"
+        Date(_) => "date"
+        Time(_) => "time(7)"
+        Timestamp(_) => "datetime2(7)"
+        TimestampTz(_) => "datetimeoffset(7)"
+    }
 }

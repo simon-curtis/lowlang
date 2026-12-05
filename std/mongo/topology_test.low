@@ -1,0 +1,515 @@
+import std/bson
+import std/rand
+import std/slices
+import std/sync
+import std/testing
+import std/text
+
+const millis = 1000000
+
+fn plain_settings() -> Settings {
+    Settings { app_name: "", credential: none, tls: none, compressors: [], zlib_level: 0, connect_timeout: 0, socket_timeout: 0 }
+}
+
+fn topology_of(shape: Shape, o: Options, servers: *Server[]) -> *Topology {
+    var by_address: [str: *Server] = [:]
+    for s in servers {
+        by_address[s.address] = s
+    }
+    new(Topology { lock: sync.mutex(), options: o, settings: plain_settings(), probe: plain_settings(), servers: by_address, shape, set_name: "rs", set_version: 0, election_id: [], cluster_time: [], closed: false, rotor: 0 })
+}
+
+fn server_at(address: str, kind: Kind, hello: Hello, rtt: i64, updated: i64) -> *Server {
+    new(Server { address, kind, hello, round_trip: rtt, updated, failure: "", idle: [], in_use: 0, generation: 0, removed: false, wake: false, checked: 0 })
+}
+
+struct Member {
+    address: str
+    kind: i64
+    rtt: i64
+    tags: Tag[]
+    last_write: i64
+    updated: i64
+}
+
+struct Selection {
+    shape: i64
+    members: Member[]
+    threshold: i64
+    heartbeat: i64
+    mode: i64
+    tag_sets: Tag[][]
+    max_staleness: i64
+    write: bool
+    avoid: str
+}
+
+fn random_tags(mut r: rand.Rng) -> Tag[] {
+    var out: Tag[] = []
+    for tag in [Tag { name: "dc", value: "east" }, Tag { name: "dc", value: "west" }, Tag { name: "use", value: "ssd" }] {
+        if rand.chance(mut r, 0.4) {
+            out.push(tag)
+        }
+    }
+    out
+}
+
+fn random_selection(mut r: rand.Rng) -> Selection {
+    let shape = rand.below(mut r, 4)
+    var members: Member[] = []
+    var primary_taken = false
+    for i in 0..rand.between(mut r, 1, 5) {
+        var kind = match shape {
+            0 => rand.pick(mut r, [0, 1]) ?? 0
+            1 => rand.pick(mut r, [0, 2]) ?? 0
+            _ => rand.pick(mut r, [0, 3, 4, 4, 5]) ?? 0
+        }
+        if kind == 3 {
+            if primary_taken {
+                kind = 4
+            }
+            primary_taken = true
+        }
+        let updated = rand.between(mut r, 200000, 400000)
+        members.push(Member { address: "abcde"[i..i + 1], kind, rtt: rand.pick(mut r, [0, 5, 10, 20, 40]) ?? 0, tags: random_tags(mut r), last_write: updated - rand.between(mut r, 0, 150000), updated })
+    }
+    var sets: Tag[][] = []
+    for _ in 0..rand.between(mut r, 0, 2) {
+        var set = random_tags(mut r)
+        if set.len > 2 {
+            set = set[..2]
+        }
+        sets.push(set)
+    }
+    let avoid = if rand.chance(mut r, 0.4) { members[rand.below(mut r, members.len)].address } else { "" }
+    Selection { shape, members, threshold: rand.pick(mut r, [0, 10, 15]) ?? 15, heartbeat: rand.pick(mut r, [500, 10000]) ?? 500, mode: rand.below(mut r, 5), tag_sets: sets, max_staleness: rand.pick(mut r, [-1, 90, 100, 120]) ?? -1, write: rand.chance(mut r, 0.2), avoid }
+}
+
+fn kind_of(code: i64) -> Kind {
+    match code {
+        1 => Kind.Standalone
+        2 => Kind.Mongos
+        3 => Kind.Primary
+        4 => Kind.Secondary
+        5 => Kind.Arbiter
+        _ => Kind.Unknown
+    }
+}
+
+fn read_mode_of(code: i64) -> ReadMode {
+    match code {
+        1 => ReadMode.PrimaryPreferred
+        2 => ReadMode.Secondary
+        3 => ReadMode.SecondaryPreferred
+        4 => ReadMode.Nearest
+        _ => ReadMode.Primary
+    }
+}
+
+fn shape_of(code: i64) -> Shape {
+    match code {
+        0 => Shape.Single
+        1 => Shape.Sharded
+        2 => Shape.NoPrimary
+        _ => Shape.WithPrimary
+    }
+}
+
+fn has_every_tag(m: Member, set: Tag[]) -> bool {
+    !set.any(fn(want) { !m.tags.any(fn(have) { have.name == want.name && have.value == want.value }) })
+}
+
+fn first_tag_match(members: Member[], sets: Tag[][]) -> Member[] {
+    if sets.len == 0 {
+        return members
+    }
+    for set in sets {
+        let found = members.filter(fn(m) { has_every_tag(m, set) })
+        if found.len > 0 {
+            return found
+        }
+    }
+    []
+}
+
+fn lag(s: Selection, m: Member, primaries: Member[], secondaries: Member[]) -> i64 {
+    if primaries.len > 0 {
+        let p = primaries[0]
+        return (m.updated - m.last_write) - (p.updated - p.last_write) + s.heartbeat
+    }
+    var newest = 0
+    for other in secondaries {
+        newest = if other.last_write > newest { other.last_write } else { newest }
+    }
+    newest - m.last_write + s.heartbeat
+}
+
+fn eligible(s: Selection) -> Member[] {
+    match s.shape {
+        0 => return s.members.filter(fn(m) { m.kind != 0 })
+        1 => return s.members.filter(fn(m) { m.kind == 2 })
+        _ => {}
+    }
+    let primaries = s.members.filter(fn(m) { m.kind == 3 })
+    if s.write {
+        return primaries
+    }
+    let all_secondaries = s.members.filter(fn(m) { m.kind == 4 })
+    let current = if s.max_staleness < 0 { all_secondaries } else { all_secondaries.filter(fn(m) { lag(s, m, primaries, all_secondaries) <= s.max_staleness * 1000 }) }
+    let secondaries = first_tag_match(current, s.tag_sets)
+    match s.mode {
+        0 => primaries
+        1 => if primaries.len > 0 { primaries } else { secondaries }
+        2 => secondaries
+        3 => if secondaries.len > 0 { secondaries } else { primaries }
+        _ => {
+            var both = primaries
+            for m in secondaries {
+                both.push(m)
+            }
+            first_tag_match(both, s.tag_sets)
+        }
+    }
+}
+
+fn nearby(s: Selection, found: Member[]) -> Member[] {
+    if found.len < 2 {
+        return found
+    }
+    var nearest = found[0].rtt
+    for m in found {
+        nearest = if m.rtt < nearest { m.rtt } else { nearest }
+    }
+    let near = found.filter(fn(m) { m.rtt <= nearest + s.threshold })
+    if s.avoid.len > 0 && near.len > 1 {
+        return near.filter(fn(m) { m.address != s.avoid })
+    }
+    near
+}
+
+fn built(s: Selection) -> *Topology {
+    var servers: *Server[] = []
+    for m in s.members {
+        var hello = blank_hello()
+        hello.tags = m.tags
+        hello.last_write = m.last_write
+        servers.push(server_at(m.address, kind_of(m.kind), hello, m.rtt * millis, m.updated))
+    }
+    topology_of(shape_of(s.shape), Options { local_threshold: s.threshold, heartbeat: s.heartbeat }, servers)
+}
+
+fn sorted_text(names: str[]) -> str {
+    var copy = names
+    copy.sort()
+    text.join(copy, ",")
+}
+
+fn test_selection_takes_turns_among_the_eligible_servers_in_the_latency_window(t: *testing.T) {
+    let _ = t.check_property(2000, 171, random_selection, fn(s: Selection) -> bool {
+        let want = nearby(s, eligible(s))
+        let topology = built(s)
+        let pref = ReadPreference { mode: read_mode_of(s.mode), tag_sets: s.tag_sets, max_staleness: s.max_staleness }
+        var picks: str[] = []
+        for _ in 0..want.len * 2 + 1 {
+            match pick(topology, pref, s.write, s.avoid) {
+                some(chosen) => picks.push(chosen.address)
+                none => picks.push("-")
+            }
+        }
+        if want.len == 0 {
+            return !picks.any(fn(p) { p != "-" })
+        }
+        var names: str[] = []
+        for m in want {
+            names.push(m.address)
+        }
+        var turn: str[] = []
+        for i in 0..want.len {
+            turn.push(picks[i])
+            if picks[i] != picks[i + want.len] {
+                return false
+            }
+        }
+        sorted_text(turn) == sorted_text(names)
+    })
+}
+
+struct Claim {
+    server: i64
+    primary: bool
+    set_version: i64
+    election: i64
+}
+
+fn random_claim(mut r: rand.Rng) -> Claim {
+    Claim { server: rand.below(mut r, 3), primary: rand.chance(mut r, 0.7), set_version: rand.between(mut r, 0, 3), election: rand.between(mut r, -1, 3) }
+}
+
+fn election_bytes(n: i64) -> u8[] {
+    if n < 0 {
+        return []
+    }
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u8(n)]
+}
+
+struct ClaimModel {
+    kinds: i64[]
+    set_version: i64
+    election: i64
+}
+
+fn claims_agree(claims: Claim[]) -> bool {
+    let names = ["a:1", "b:1", "c:1"]
+    var servers: *Server[] = []
+    for name in names {
+        servers.push(server_at(name, Kind.Unknown, blank_hello(), 0, 0))
+    }
+    let topology = topology_of(Shape.NoPrimary, Options { hosts: names, replica_set: "rs" }, servers)
+    var m = ClaimModel { kinds: [0, 0, 0], set_version: 0, election: -1 }
+    for c in claims {
+        var hello = blank_hello()
+        hello.set_name = "rs"
+        hello.hosts = names
+        hello.me = names[c.server]
+        hello.writable = c.primary
+        hello.secondary = !c.primary
+        hello.set_version = c.set_version
+        hello.election_id = election_bytes(c.election)
+        apply(topology, servers[c.server], hello, 0)
+        if !c.primary {
+            m.kinds[c.server] = 4
+        } else if c.set_version > 0 && c.election >= 0 && (m.set_version > c.set_version || (m.set_version == c.set_version && m.election > c.election)) {
+            m.kinds[c.server] = 0
+        } else {
+            if c.set_version > 0 && c.election >= 0 {
+                m.election = c.election
+            }
+            m.set_version = if c.set_version > m.set_version { c.set_version } else { m.set_version }
+            for i in 0..3 {
+                if m.kinds[i] == 3 {
+                    m.kinds[i] = 0
+                }
+            }
+            m.kinds[c.server] = 3
+        }
+        for i in 0..3 {
+            let want = kind_of(m.kinds[i])
+            if kind_name(servers[i].kind) != kind_name(want) {
+                return false
+            }
+        }
+        let shape_now = match topology.shape {
+            WithPrimary => 3
+            NoPrimary => 2
+            _ => -1
+        }
+        if shape_now != (if m.kinds.any(fn(k) { k == 3 }) { 3 } else { 2 }) || topology.set_version != m.set_version {
+            return false
+        }
+    }
+    true
+}
+
+fn test_a_primary_claim_older_than_the_newest_set_version_and_election_is_ignored(t: *testing.T) {
+    let _ = t.check_commands(1500, 172, 12, random_claim, claims_agree)
+}
+
+struct HelloField {
+    name: str
+    kind: i64
+    number: i64
+}
+
+fn hello_value(f: HelloField) -> bson.Value {
+    match f.kind {
+        0 => bson.Value.Bool(f.number != 0)
+        1 => bson.Value.Int32(i32(f.number))
+        2 => bson.Value.Int64(f.number)
+        3 => bson.Value.Double(f64(f.number) / 2.0)
+        4 => bson.Value.Str("{f.number}")
+        _ => bson.Value.Null
+    }
+}
+
+fn truth_of(f: HelloField) -> bool? {
+    match f.kind {
+        0 => some(f.number != 0)
+        1 => some(f.number != 0)
+        2 => some(f.number != 0)
+        3 => some(f.number != 0)
+        _ => none
+    }
+}
+
+fn whole_of(f: HelloField) -> i64? {
+    match f.kind {
+        1 => some(f.number)
+        2 => some(f.number)
+        3 => if f.number % 2 == 0 { some(f.number / 2) } else { none }
+        _ => none
+    }
+}
+
+fn random_hello_fields(mut r: rand.Rng) -> HelloField[] {
+    var out: HelloField[] = []
+    for name in ["isWritablePrimary", "ismaster", "secondary", "arbiterOnly", "hidden", "maxBsonObjectSize", "maxWriteBatchSize", "logicalSessionTimeoutMinutes", "setVersion", "maxWireVersion"] {
+        if rand.chance(mut r, 0.5) {
+            out.push(HelloField { name, kind: rand.below(mut r, 6), number: rand.between(mut r, -1, 3) })
+        }
+    }
+    out
+}
+
+fn field_named(fields: HelloField[], name: str) -> HelloField? {
+    for f in fields {
+        if f.name == name {
+            return some(f)
+        }
+    }
+    none
+}
+
+fn flag_in(fields: HelloField[], name: str) -> bool? {
+    match field_named(fields, name) {
+        some(f) => truth_of(f)
+        none => none
+    }
+}
+
+fn whole_in(fields: HelloField[], name: str, otherwise: i64) -> i64 {
+    match field_named(fields, name) {
+        some(f) => whole_of(f) ?? otherwise
+        none => otherwise
+    }
+}
+
+fn test_hello_replies_read_booleans_and_numbers_with_their_defaults(t: *testing.T) {
+    let _ = t.check_property(2000, 173, random_hello_fields, fn(fields: HelloField[]) -> bool {
+        var reply: bson.Field[] = []
+        for f in fields {
+            reply.push(bson.Field { name: f.name, value: hello_value(f) })
+        }
+        let h = parse_hello(reply)
+        let writable = flag_in(fields, "isWritablePrimary") ?? flag_in(fields, "ismaster") ?? false
+        h.writable == writable && h.secondary == (flag_in(fields, "secondary") ?? false) && h.arbiter == (flag_in(fields, "arbiterOnly") ?? false) && h.hidden == (flag_in(fields, "hidden") ?? false) && h.max_bson == whole_in(fields, "maxBsonObjectSize", 16777216) && h.max_batch == whole_in(fields, "maxWriteBatchSize", 100000) && h.session_minutes == whole_in(fields, "logicalSessionTimeoutMinutes", 0) && h.set_version == whole_in(fields, "setVersion", 0) && h.max_wire == whole_in(fields, "maxWireVersion", 0)
+    })
+}
+
+struct Offer {
+    mechanism: str
+    offered: str[]
+}
+
+fn test_the_mechanism_is_the_named_one_or_the_strongest_scram_offered(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Offer {
+        var offered: str[] = []
+        for _ in 0..rand.between(mut r, 0, 3) {
+            offered.push(rand.pick(mut r, ["SCRAM-SHA-1", "SCRAM-SHA-256", "PLAIN", "GSSAPI"]) ?? "PLAIN")
+        }
+        Offer { mechanism: rand.pick(mut r, ["", "", "SCRAM-SHA-1", "SCRAM-SHA-256"]) ?? "", offered }
+    }
+    let _ = t.check_property(1000, 174, gen, fn(o: Offer) -> bool {
+        let got = mechanism_for(Credential { user: "u", password: "p", source: "admin", mechanism: o.mechanism }, o.offered) catch {
+            Unsupported => "Unsupported"
+            _ => "other"
+        }
+        let has = fn(name: str) -> bool { o.offered.any(fn(x) { x == name }) }
+        let want = if o.mechanism.len > 0 { o.mechanism } else if has("SCRAM-SHA-256") || o.offered.len == 0 { "SCRAM-SHA-256" } else if has("SCRAM-SHA-1") { "SCRAM-SHA-1" } else { "Unsupported" }
+        got == want
+    })
+}
+
+struct Compressors {
+    offered: str[]
+    wanted: str[]
+}
+
+fn compressor_names(mut r: rand.Rng) -> str[] {
+    var out: str[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        out.push(rand.pick(mut r, ["snappy", "zlib", "zstd", "lz4"]) ?? "lz4")
+    }
+    out
+}
+
+fn test_the_compressor_is_the_first_wanted_one_the_server_offers(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Compressors { Compressors { offered: compressor_names(mut r), wanted: compressor_names(mut r) } }
+    let _ = t.check_property(1000, 175, gen, fn(c: Compressors) -> bool {
+        let shared = c.wanted.filter(fn(w) { c.offered.any(fn(o) { o == w }) })
+        let got = chosen_compressor(c.offered, c.wanted)
+        if shared.len == 0 {
+            return got == 0
+        }
+        let frame = encode_message(Message { request_id: 1, response_to: 0, flags: 0, body: [5, 0, 0, 0, 0], sequences: [] }, false)
+        let packed = compress_frame(frame, got, 1)
+        let expected_byte = match shared[0] {
+            "snappy" => 1
+            "zlib" => 2
+            "zstd" => 3
+            _ => 0
+        }
+        if expected_byte == 0 {
+            return got == 0
+        }
+        i64(packed[24]) == expected_byte && i64(packed[12]) == 220
+    })
+}
+
+struct Address {
+    host: str
+    port: str
+    bracketed: bool
+    with_colon: bool
+    junk: bool
+}
+
+fn random_address(mut r: rand.Rng) -> Address {
+    let bracketed = rand.chance(mut r, 0.4)
+    let hosts = if bracketed { ["", "::1", "fe80::2", "h"] } else { ["", "h", "db.example"] }
+    Address { host: rand.pick(mut r, hosts) ?? "h", port: rand.pick(mut r, ["", "1", "27018"]) ?? "", bracketed, with_colon: rand.chance(mut r, 0.6), junk: bracketed && rand.chance(mut r, 0.2) }
+}
+
+fn test_an_address_splits_into_host_and_port_with_the_default_port(t: *testing.T) {
+    let _ = t.check_property(1000, 176, random_address, fn(a: Address) -> bool {
+        let shown_host = if a.bracketed { "[{a.host}]" } else { a.host }
+        let tail = if a.junk { "x" } else if a.with_colon { ":{a.port}" } else { "" }
+        let got = split_address("{shown_host}{tail}") catch {
+            Invalid(_) => ["invalid"]
+            _ => ["other"]
+        }
+        let port = if a.with_colon { a.port } else { "27017" }
+        let want = if a.junk || a.host.len == 0 || port.len == 0 { "invalid" } else { "{a.host} {port}" }
+        text.join(got, " ") == want
+    })
+}
+
+fn every_error(code: i64, labels: str[]) -> Error[] {
+    [Error.Connect, Error.Authentication, Error.Closed, Error.Timeout, Error.Protocol, Error.Unsupported, Error.Invalid("x"), Error.Selection, Error.Server(code, "n", "m", labels), Error.Write(0, code, "m"), Error.WriteConcern(code, "m")]
+}
+
+fn test_network_failures_are_the_retryable_errors_that_carry_no_code(t: *testing.T) {
+    let _ = t.check_ints(400, 177, -2, 20000, fn(code: i64) -> bool {
+        let labels = if code % 2 == 0 { ["RetryableWriteError"] } else { [] }
+        for e in every_error(code, labels) {
+            let coded = match e {
+                Server(_, _, _, _) => true
+                _ => false
+            }
+            if !coded && network(e) != retryable(e, true) {
+                return false
+            }
+            if coded && retryable(e, false) != listed_code(code) {
+                return false
+            }
+            if coded && retryable(e, true) != (listed_code(code) || labels.len > 0) {
+                return false
+            }
+        }
+        !state_change(code) || listed_code(code)
+    })
+    for code in 0..65536 {
+        if state_change(code) && !listed_code(code) {
+            t.error("state change code {code} is not retryable")
+        }
+    }
+}

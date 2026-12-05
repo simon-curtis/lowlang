@@ -1,124 +1,199 @@
 import std/io
 import std/net
+import std/slices
 import std/sync
+import std/text
 
-struct Request {
-    api: i64
-    version: i64
-    client: str
-    body: u8[]
+struct Shelf {
+    leader: i64
+    batches: u8[][]
+    end: i64
 }
 
-struct Reply {
-    body: u8[]
-    silent: bool
-    hangup: bool
+struct Cluster {
+    shelves: [str: *Shelf]
+    counts: [str: i64]
+    created: i64
+    fault: i64
+    lines: str[]
+    sizes: i64[]
+    lacking: [i64: i64]
+    highest: i64
+    versions_code: i64
+    mechanisms: str[]
+    password: str
+    group: *Party
 }
 
-struct Fake {
-    gate: sync.Mutex
-    seen: Request[]
-    answer: fn(Request) -> Reply
+struct Party {
+    members: str[]
+    generation: i64
+    joins: i64
+    plan: [str: u8[]]
+    committed: [str: i64]
+    answer: i64
+    subscriptions: [str: u8[]]
+    leader: str
+    phantoms: i64
 }
 
-fn say(body: u8[]) -> Reply {
-    Reply { body, silent: false, hangup: false }
+struct Wire {
+    cluster: *Cluster
+    node: i64
+    inbox: u8[]
+    outbox: u8[]
+    shut: bool
 }
 
-fn say_nothing() -> Reply {
-    Reply { body: [], silent: true, hangup: false }
+fn new_cluster() -> *Cluster {
+    let party = new(Party { members: [], generation: 0, joins: 0, plan: [:], committed: [:], answer: 0, subscriptions: [:], leader: "", phantoms: 0 })
+    new(Cluster { shelves: [:], counts: [:], created: 0, fault: 0, lines: [], sizes: [], lacking: [:], highest: 15, versions_code: 0, mechanisms: ["PLAIN"], password: "", group: party })
 }
 
-fn hang_up() -> Reply {
-    Reply { body: [], silent: false, hangup: true }
+fn shelf_key(topic: str, partition: i64) -> str {
+    "{topic}/{partition}"
 }
 
-fn start_fake(l: net.Listener, answer: fn(Request) -> Reply) -> *Fake {
-    let f = new(Fake { gate: sync.mutex(), seen: [], answer })
-    spawn accept_loop(l.handle, f)
-    f
+fn leader_for(created: i64, partition: i64) -> i64 {
+    (created + partition) % 3 + 1
 }
 
-fn accept_loop(l: net.ListenerHandle, f: *Fake) {
-    for {
-        let h = net.accept_handle(l) or return
-        spawn serve_connection(h, f)
+fn add_topic(cl: *Cluster, name: str, partitions: i64) {
+    for p in 0..partitions {
+        cl.shelves[shelf_key(name, p)] = new(Shelf { leader: leader_for(cl.created, p), batches: [], end: 0 })
+    }
+    cl.counts[name] = partitions
+    cl.created += 1
+}
+
+fn drop_topic(cl: *Cluster, name: str) {
+    for p in 0..(cl.counts[name] ?? 0) {
+        cl.shelves.delete(shelf_key(name, p))
+    }
+    cl.counts.delete(name)
+}
+
+fn node_port(node: i64) -> i64 {
+    9000 + node
+}
+
+fn wire_stream(w: *Wire) -> io.Stream {
+    io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            let n = io.copy(buf, w.outbox)
+            w.outbox = w.outbox[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            io.append(mut w.inbox, data)
+            for w.inbox.len >= 4 && w.inbox.len >= 4 + io.be32(w.inbox, 0) {
+                let size = io.be32(w.inbox, 0)
+                let frame = w.inbox[4..4 + size]
+                w.inbox = w.inbox[4 + size..]
+                serve_frame(w, frame)
+            }
+            data.len
+        }
+        close: fn() {
+            w.shut = true
+        }
     }
 }
 
-fn serve_connection(h: net.ConnHandle, f: *Fake) {
-    using c = net.adopt(h)
-    let stream = net.stream(c)
-    let reader = io.reader(stream)
-    for {
-        let frame = io.read_exact(reader, 4) or return
-        let size = io.be32(frame, 0)
-        let data = io.read_exact(reader, size) or return
-        let cur = io.cursor(data)
-        let request = read_request(cur) or return
-        let id = io.be32(data, 4)
-        sync.lock(f.gate)
-        f.seen.push(request)
-        sync.unlock(f.gate)
-        let reply = f.answer(request)
-        if reply.hangup {
+fn fake_conn(cl: *Cluster, node: i64, o: Options) -> *Conn {
+    let w = new(Wire { cluster: cl, node, inbox: [], outbox: [], shut: false })
+    let stream = wire_stream(w)
+    new(Conn { stream, reader: io.reader(stream), timeouts: new(net.Timeouts { read: 0, write: 0 }), gate: sync.mutex(), client_id: o.client_id, timeout: o.timeout, max_response: o.max_response, next_id: 1, ranges: [:], closed: false })
+}
+
+fn fake_state(cl: *Cluster, o: Options) -> *State ! Error {
+    let s = new(State { o, gate: sync.mutex(), conns: [:], nodes: [:], topics: [:], spread: 0, closed: false })
+    for node in 1..4 {
+        let c = fake_conn(cl, node, o)
+        prepare(c, o)?
+        s.conns["n{node}:{node_port(node)}"] = c
+    }
+    s
+}
+
+fn serve_frame(w: *Wire, frame: u8[]) {
+    let c = io.cursor(frame)
+    let api = take_i16(c) or return
+    let version = take_i16(c) or return
+    let corr = take_i32(c) or return
+    let client = take_nullable_string(c) or return
+    if api != 17 {
+        skip_tags(c) or return
+    }
+    let head = "{w.node} {api} {version} {corr} {client ?? "null"}"
+    let answer = answer_request(w, api, c) catch {
+        _ => {
+            w.cluster.lines.push("{head} undecodable")
             return
         }
-        if reply.silent {
-            continue
-        }
-        var out: u8[] = []
-        put_i32(mut out, id)
-        if request.api != api_versions && request.api != api_sasl_handshake {
-            put_tags(mut out)
-        }
-        io.append(mut out, reply.body)
-        var framed: u8[] = []
-        put_i32(mut framed, out.len)
-        io.append(mut framed, out)
-        io.write_all(stream, framed) or return
+    }
+    w.cluster.lines.push("{head} {answer.detail}")
+    if !answer.reply {
+        return
+    }
+    var out: u8[] = []
+    put_i32(mut out, corr)
+    if api != 18 && api != 17 {
+        put_tags(mut out)
+    }
+    io.append(mut out, answer.body)
+    var framed: u8[] = []
+    put_i32(mut framed, out.len)
+    io.append(mut framed, out)
+    w.cluster.sizes.push(out.len)
+    io.append(mut w.outbox, framed)
+}
+
+struct Answer {
+    detail: str
+    body: u8[]
+    reply: bool
+}
+
+fn answered(detail: str, body: u8[]) -> Answer {
+    Answer { detail, body, reply: true }
+}
+
+fn answer_request(w: *Wire, api: i64, c: *io.Cursor) -> Answer ! Error {
+    let cl = w.cluster
+    match api {
+        18 => answer_versions(cl, w.node, c)
+        17 => answer_handshake(cl, c)
+        36 => answer_authenticate(cl, c)
+        3 => answer_metadata(cl, c)
+        0 => answer_produce(cl, w.node, c)
+        1 => answer_fetch(cl, w.node, c)
+        2 => answer_list_offsets(cl, w.node, c)
+        19 => answer_create(cl, c)
+        20 => answer_delete(cl, c)
+        11 => answer_join(cl, c)
+        14 => answer_sync(cl, c)
+        9 => answer_offset_fetch(cl, c)
+        8 => answer_offset_commit(cl, c)
+        12 => answer_heartbeat(cl, c)
+        13 => answer_leave(cl, c)
+        _ => fail Protocol
     }
 }
 
-fn read_request(c: *io.Cursor) -> Request ! Error {
-    let api = take_i16(c)?
-    let version = take_i16(c)?
-    take_i32(c)?
-    let client = take_nullable_string(c)? ?? ""
-    if api != api_sasl_handshake {
-        skip_tags(c)?
-    }
-    Request { api, version, client, body: io.remaining(c) }
+fn ended(c: *io.Cursor) -> str {
+    if io.left(c) == 0 { "" } else { " trailing" }
 }
 
-fn requests_of(f: *Fake, api: i64) -> Request[] {
-    sync.lock(f.gate)
-    defer sync.unlock(f.gate)
-    var out: Request[] = []
-    for r in f.seen {
-        if r.api == api {
-            out.push(r)
-        }
-    }
-    out
-}
-
-fn apis_seen(f: *Fake) -> i64[] {
-    sync.lock(f.gate)
-    defer sync.unlock(f.gate)
-    var out: i64[] = []
-    for r in f.seen {
-        out.push(r.api)
-    }
-    out
-}
-
-fn versions_reply(skipping: i64) -> u8[] {
+fn answer_versions(cl: *Cluster, node: i64, c: *io.Cursor) -> Answer ! Error {
+    let software = take_compact_string(c)?
+    let release = take_compact_string(c)?
+    skip_tags(c)?
     var b: u8[] = []
-    put_i16(mut b, 0)
+    put_i16(mut b, cl.versions_code)
     var apis: i64[] = []
     for api in 0..40 {
-        if api != skipping {
+        if (cl.lacking[node] ?? -1) != api {
             apis.push(api)
         }
     }
@@ -126,58 +201,183 @@ fn versions_reply(skipping: i64) -> u8[] {
     for api in apis {
         put_i16(mut b, api)
         put_i16(mut b, 0)
-        put_i16(mut b, 15)
+        put_i16(mut b, cl.highest)
         put_tags(mut b)
     }
     put_i32(mut b, 0)
     put_tags(mut b)
-    b
+    answered("{software} {release}{ended(c)}", b)
 }
 
-fn metadata_reply(port: i64, topic: str, partitions: i64, error: i64) -> u8[] {
+fn answer_handshake(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let mechanism = take_string(c)?
     var b: u8[] = []
+    put_i16(mut b, if cl.mechanisms.any(fn(m) { m == mechanism }) { 0 } else { 33 })
+    put_i32(mut b, cl.mechanisms.len)
+    for m in cl.mechanisms {
+        put_string(mut b, m)
+    }
+    answered("{mechanism}{ended(c)}", b)
+}
+
+fn answer_authenticate(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let token = take_compact_bytes(c)? ?? []
+    skip_tags(c)?
+    var parts: str[] = []
+    var from = 0
+    for i, b in token {
+        if b == 0 {
+            parts.push(str(token[from..i]))
+            from = i + 1
+        }
+    }
+    parts.push(str(token[from..]))
+    let accepted = parts.len == 3 && parts[0] == "" && parts[2] == cl.password
+    var b: u8[] = []
+    put_i16(mut b, if accepted { 0 } else { 58 })
+    put_compact_nullable_string(mut b, if accepted { none } else { some("no entry for {if parts.len > 1 { parts[1] } else { "" }}") })
+    put_compact_bytes(mut b, [])
+    put_i64(mut b, 0)
+    put_tags(mut b)
+    answered("{testing_text(parts)}{ended(c)}", b)
+}
+
+fn testing_text(parts: str[]) -> str {
+    var out = ""
+    for i, p in parts {
+        out = if i == 0 { p } else { "{out}|{p}" }
+    }
+    out
+}
+
+fn put_partition_meta(mut b: u8[], p: i64, leader: i64) {
+    put_i16(mut b, 0)
+    put_i32(mut b, p)
+    put_i32(mut b, leader)
     put_i32(mut b, 0)
     put_compact_count(mut b, 1)
-    put_i32(mut b, 1)
-    put_compact_string(mut b, "127.0.0.1")
-    put_i32(mut b, port)
-    put_compact_nullable_string(mut b, none)
-    put_tags(mut b)
-    put_compact_nullable_string(mut b, some("fake"))
-    put_i32(mut b, 1)
+    put_i32(mut b, leader)
     put_compact_count(mut b, 1)
-    put_i16(mut b, error)
-    put_compact_string(mut b, topic)
-    put_bool(mut b, false)
-    put_compact_count(mut b, if error == 0 { partitions } else { 0 })
-    if error == 0 {
-        for p in 0..partitions {
+    put_i32(mut b, leader)
+    put_compact_count(mut b, 0)
+    put_tags(mut b)
+}
+
+fn put_topic_meta(mut b: u8[], cl: *Cluster, name: str) {
+    match cl.counts[name] {
+        some(count) => {
             put_i16(mut b, 0)
-            put_i32(mut b, p)
-            put_i32(mut b, 1)
-            put_i32(mut b, 4)
-            put_compact_count(mut b, 1)
-            put_i32(mut b, 1)
-            put_compact_count(mut b, 1)
-            put_i32(mut b, 1)
+            put_compact_string(mut b, name)
+            put_bool(mut b, false)
+            put_compact_count(mut b, count)
+            for p in 0..count {
+                let shelf = cl.shelves[shelf_key(name, p)] ?? new(Shelf { leader: -1, batches: [], end: 0 })
+                put_partition_meta(mut b, p, shelf.leader)
+            }
+        }
+        none => {
+            put_i16(mut b, 3)
+            put_compact_string(mut b, name)
+            put_bool(mut b, false)
             put_compact_count(mut b, 0)
-            put_tags(mut b)
         }
     }
     put_i32(mut b, 0)
     put_tags(mut b)
-    put_i32(mut b, 0)
-    put_tags(mut b)
-    b
 }
 
-fn produce_reply(topic: str, partition: i64, error: i64, base: i64) -> u8[] {
+fn answer_metadata(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let n = take_uint(c)?
+    var names: str[] = []
+    for i in 0..n - 1 {
+        names.push(take_compact_string(c)?)
+        skip_tags(c)?
+    }
+    let auto = take_bool(c)?
+    let cluster_ops = take_bool(c)?
+    let topic_ops = take_bool(c)?
+    skip_tags(c)?
+    var b: u8[] = []
+    put_i32(mut b, 0)
+    put_compact_count(mut b, 3)
+    for node in 1..4 {
+        put_i32(mut b, node)
+        put_compact_string(mut b, "n{node}")
+        put_i32(mut b, node_port(node))
+        put_compact_nullable_string(mut b, none)
+        put_tags(mut b)
+    }
+    put_compact_nullable_string(mut b, some("fake"))
+    put_i32(mut b, 1)
+    var listed = names
+    if n == 0 {
+        listed = []
+        for name, count in cl.counts {
+            listed.push(name)
+        }
+    }
+    put_compact_count(mut b, listed.len)
+    for name in listed {
+        put_topic_meta(mut b, cl, name)
+    }
+    put_i32(mut b, 0)
+    put_tags(mut b)
+    let asked = if n == 0 { "all" } else { testing_text(names) }
+    answered("{asked} {auto} {cluster_ops} {topic_ops}{ended(c)}", b)
+}
+
+fn shelf_code(cl: *Cluster, node: i64, topic: str, partition: i64) -> i64 {
+    match cl.shelves[shelf_key(topic, partition)] {
+        some(shelf) => {
+            if shelf.leader != node {
+                return 6
+            }
+            if cl.fault != 0 {
+                let code = cl.fault
+                cl.fault = 0
+                return code
+            }
+            0
+        }
+        none => 3
+    }
+}
+
+fn answer_produce(cl: *Cluster, node: i64, c: *io.Cursor) -> Answer ! Error {
+    let transactional = take_compact_nullable_string(c)?
+    let acks = take_i16(c)?
+    let timeout = take_i32(c)?
+    let topics = take_compact_count(c)?
+    let topic = take_compact_string(c)?
+    let parts = take_compact_count(c)?
+    let partition = take_i32(c)?
+    let batch = take_compact_bytes(c)? ?? []
+    skip_tags(c)?
+    skip_tags(c)?
+    skip_tags(c)?
+    let count = if batch.len >= 61 { io.be32(batch, 57) } else { 0 }
+    let shape = if transactional == none && topics == 1 && parts == 1 { "" } else { " misshapen" }
+    let detail = "{topic} {partition} {acks} {timeout} {count}{shape}{ended(c)}"
+    let code = if acks == 0 && cl.fault != 0 { shelf_code_quiet(cl, node, topic, partition) } else { shelf_code(cl, node, topic, partition) }
+    var base = -1
+    if code == 0 {
+        let shelf = cl.shelves[shelf_key(topic, partition)] ?? new(Shelf { leader: -1, batches: [], end: 0 })
+        base = shelf.end
+        var stored: u8[] = []
+        put_i64(mut stored, base)
+        io.append(mut stored, batch[8..])
+        shelf.batches.push(stored)
+        shelf.end += count
+    }
+    if acks == 0 {
+        return Answer { detail, body: [], reply: false }
+    }
     var b: u8[] = []
     put_compact_count(mut b, 1)
     put_compact_string(mut b, topic)
     put_compact_count(mut b, 1)
     put_i32(mut b, partition)
-    put_i16(mut b, error)
+    put_i16(mut b, code)
     put_i64(mut b, base)
     put_i64(mut b, -1)
     put_i64(mut b, 0)
@@ -187,10 +387,54 @@ fn produce_reply(topic: str, partition: i64, error: i64, base: i64) -> u8[] {
     put_tags(mut b)
     put_i32(mut b, 0)
     put_tags(mut b)
-    b
+    answered(detail, b)
 }
 
-fn fetch_reply(topic: str, partition: i64, error: i64, high: i64, data: u8[]) -> u8[] {
+fn shelf_code_quiet(cl: *Cluster, node: i64, topic: str, partition: i64) -> i64 {
+    let held = cl.fault
+    cl.fault = 0
+    let code = shelf_code(cl, node, topic, partition)
+    cl.fault = held
+    code
+}
+
+fn answer_fetch(cl: *Cluster, node: i64, c: *io.Cursor) -> Answer ! Error {
+    let replica = take_i32(c)?
+    let max_wait = take_i32(c)?
+    let min_bytes = take_i32(c)?
+    let max_bytes = take_i32(c)?
+    let isolation = take_i8(c)?
+    let session = take_i32(c)?
+    let epoch = take_i32(c)?
+    let topics = take_compact_count(c)?
+    let topic = take_compact_string(c)?
+    let parts = take_compact_count(c)?
+    let partition = take_i32(c)?
+    let leader_epoch = take_i32(c)?
+    let offset = take_i64(c)?
+    let last_epoch = take_i32(c)?
+    let log_start = take_i64(c)?
+    let partition_bytes = take_i32(c)?
+    skip_tags(c)?
+    skip_tags(c)?
+    let forgotten = take_compact_count(c)?
+    let rack = take_compact_string(c)?
+    skip_tags(c)?
+    let plain = replica == -1 && isolation == 0 && session == 0 && epoch == -1 && topics == 1 && parts == 1 && leader_epoch == -1 && last_epoch == -1 && log_start == -1 && forgotten == 0 && rack == ""
+    let detail = "{topic} {partition} {offset} {max_wait} {min_bytes} {max_bytes} {partition_bytes}{if plain { "" } else { " misshapen" }}{ended(c)}"
+    var code = shelf_code(cl, node, topic, partition)
+    let shelf = cl.shelves[shelf_key(topic, partition)] ?? new(Shelf { leader: -1, batches: [], end: 0 })
+    if code == 0 && offset > shelf.end {
+        code = 1
+    }
+    var data: u8[] = []
+    if code == 0 {
+        for batch in shelf.batches {
+            if io.be64(batch, 0) + io.be32(batch, 57) > offset {
+                io.append(mut data, batch)
+            }
+        }
+    }
     var b: u8[] = []
     put_i32(mut b, 0)
     put_i16(mut b, 0)
@@ -199,9 +443,9 @@ fn fetch_reply(topic: str, partition: i64, error: i64, high: i64, data: u8[]) ->
     put_compact_string(mut b, topic)
     put_compact_count(mut b, 1)
     put_i32(mut b, partition)
-    put_i16(mut b, error)
-    put_i64(mut b, high)
-    put_i64(mut b, high)
+    put_i16(mut b, code)
+    put_i64(mut b, shelf.end)
+    put_i64(mut b, shelf.end)
     put_i64(mut b, 0)
     put_compact_count(mut b, 0)
     put_i32(mut b, -1)
@@ -209,131 +453,301 @@ fn fetch_reply(topic: str, partition: i64, error: i64, high: i64, data: u8[]) ->
     put_tags(mut b)
     put_tags(mut b)
     put_tags(mut b)
-    b
+    answered(detail, b)
 }
 
-fn list_offsets_reply(topic: str, partition: i64, error: i64, offset: i64) -> u8[] {
+fn answer_list_offsets(cl: *Cluster, node: i64, c: *io.Cursor) -> Answer ! Error {
+    let replica = take_i32(c)?
+    let isolation = take_i8(c)?
+    let topics = take_compact_count(c)?
+    let topic = take_compact_string(c)?
+    let parts = take_compact_count(c)?
+    let partition = take_i32(c)?
+    let epoch = take_i32(c)?
+    let timestamp = take_i64(c)?
+    skip_tags(c)?
+    skip_tags(c)?
+    skip_tags(c)?
+    let plain = replica == -1 && isolation == 0 && topics == 1 && parts == 1 && epoch == -1
+    let detail = "{topic} {partition} {timestamp}{if plain { "" } else { " misshapen" }}{ended(c)}"
+    let code = shelf_code(cl, node, topic, partition)
+    let shelf = cl.shelves[shelf_key(topic, partition)] ?? new(Shelf { leader: -1, batches: [], end: 0 })
     var b: u8[] = []
     put_i32(mut b, 0)
     put_compact_count(mut b, 1)
     put_compact_string(mut b, topic)
     put_compact_count(mut b, 1)
     put_i32(mut b, partition)
-    put_i16(mut b, error)
+    put_i16(mut b, code)
     put_i64(mut b, -1)
-    put_i64(mut b, offset)
-    put_i32(mut b, -1)
+    put_i64(mut b, if timestamp == -2 { 0 } else { shelf.end })
+    put_i32(mut b, 0)
     put_tags(mut b)
     put_tags(mut b)
     put_tags(mut b)
-    b
+    answered(detail, b)
 }
 
-fn find_coordinator_reply(port: i64, error: i64) -> u8[] {
-    var b: u8[] = []
-    put_i32(mut b, 0)
-    put_i16(mut b, error)
-    put_compact_nullable_string(mut b, none)
-    put_i32(mut b, 1)
-    put_compact_string(mut b, "127.0.0.1")
-    put_i32(mut b, port)
-    put_tags(mut b)
-    b
-}
-
-fn join_reply(error: i64, generation: i64, leader: str, member: str, members: Member[]) -> u8[] {
-    var b: u8[] = []
-    put_i32(mut b, 0)
-    put_i16(mut b, error)
-    put_i32(mut b, generation)
-    put_compact_string(mut b, "range")
-    put_compact_string(mut b, leader)
-    put_compact_string(mut b, member)
-    put_compact_count(mut b, members.len)
-    for m in members {
-        put_compact_string(mut b, m.id)
-        put_compact_nullable_string(mut b, none)
-        put_compact_bytes(mut b, m.metadata)
-        put_tags(mut b)
+fn answer_create(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let topics = take_compact_count(c)?
+    let name = take_compact_string(c)?
+    let partitions = take_i32(c)?
+    let replication = take_i16(c)?
+    let assignments = take_compact_count(c)?
+    let configs = take_compact_count(c)?
+    var settings: str[] = []
+    for i in 0..configs {
+        let key = take_compact_string(c)?
+        let value = take_compact_nullable_string(c)? ?? "null"
+        skip_tags(c)?
+        settings.push("{key}={value}")
     }
-    put_tags(mut b)
-    b
-}
-
-fn sync_reply(error: i64, assignment: u8[]) -> u8[] {
-    var b: u8[] = []
-    put_i32(mut b, 0)
-    put_i16(mut b, error)
-    put_compact_bytes(mut b, assignment)
-    put_tags(mut b)
-    b
-}
-
-fn offset_fetch_reply(topic: str, offsets: [i64: i64], error: i64) -> u8[] {
+    skip_tags(c)?
+    let timeout = take_i32(c)?
+    let validate = take_bool(c)?
+    skip_tags(c)?
+    let plain = topics == 1 && assignments == 0 && !validate
+    let detail = "{name} {partitions} {replication} {testing_text(settings)} {timeout}{if plain { "" } else { " misshapen" }}{ended(c)}"
+    var code = 0
+    if cl.counts[name] != none {
+        code = 36
+    } else if replication > 3 {
+        code = 38
+    } else {
+        add_topic(cl, name, partitions)
+    }
     var b: u8[] = []
     put_i32(mut b, 0)
     put_compact_count(mut b, 1)
-    put_compact_string(mut b, topic)
-    put_compact_count(mut b, offsets.len)
-    for partition, offset in offsets {
-        put_i32(mut b, partition)
-        put_i64(mut b, offset)
+    put_compact_string(mut b, name)
+    put_i16(mut b, code)
+    put_compact_nullable_string(mut b, none)
+    put_i32(mut b, partitions)
+    put_i16(mut b, replication)
+    put_compact_count(mut b, 0)
+    put_tags(mut b)
+    put_tags(mut b)
+    answered(detail, b)
+}
+
+fn answer_delete(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let n = take_compact_count(c)?
+    let name = take_compact_string(c)?
+    let timeout = take_i32(c)?
+    skip_tags(c)?
+    let code = if cl.counts[name] == none { 3 } else { 0 }
+    if code == 0 {
+        drop_topic(cl, name)
+    }
+    var b: u8[] = []
+    put_i32(mut b, 0)
+    put_compact_count(mut b, 1)
+    put_compact_string(mut b, name)
+    put_i16(mut b, code)
+    put_tags(mut b)
+    put_tags(mut b)
+    answered("{name} {timeout}{if n == 1 { "" } else { " misshapen" }}{ended(c)}", b)
+}
+
+fn answer_join(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let party = cl.group
+    let group = take_compact_string(c)?
+    let session = take_i32(c)?
+    let rebalance = take_i32(c)?
+    let member = take_compact_string(c)?
+    let instance = take_compact_nullable_string(c)?
+    let kind = take_compact_string(c)?
+    let n = take_compact_count(c)?
+    var protocols: str[] = []
+    var subscription: u8[] = []
+    for i in 0..n {
+        protocols.push(take_compact_string(c)?)
+        subscription = take_compact_bytes(c)? ?? []
+        skip_tags(c)?
+    }
+    skip_tags(c)?
+    let detail = "{group} {session} {rebalance} {member} {kind} {testing_text(protocols)}{if instance == none { "" } else { " misshapen" }}{ended(c)}"
+    var b: u8[] = []
+    put_i32(mut b, 0)
+    if member == "" {
+        party.joins += 1
+        let assigned = "member-{party.joins}"
+        put_i16(mut b, 79)
         put_i32(mut b, -1)
+        put_compact_string(mut b, "")
+        put_compact_string(mut b, "")
+        put_compact_string(mut b, assigned)
+        put_compact_count(mut b, 0)
+        put_tags(mut b)
+        return answered(detail, b)
+    }
+    party.generation += 1
+    party.subscriptions[member] = subscription
+    if !party.members.any(fn(m) { m == member }) {
+        party.members.push(member)
+    }
+    party.leader = member
+    put_i16(mut b, 0)
+    put_i32(mut b, party.generation)
+    put_compact_string(mut b, "range")
+    put_compact_string(mut b, member)
+    put_compact_string(mut b, member)
+    put_compact_count(mut b, party.members.len)
+    for m in party.members {
+        put_compact_string(mut b, m)
         put_compact_nullable_string(mut b, none)
-        put_i16(mut b, error)
+        put_compact_bytes(mut b, party.subscriptions[m] ?? subscription)
         put_tags(mut b)
     }
     put_tags(mut b)
+    answered(detail, b)
+}
+
+fn answer_sync(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let party = cl.group
+    let group = take_compact_string(c)?
+    let generation = take_i32(c)?
+    let member = take_compact_string(c)?
+    let instance = take_compact_nullable_string(c)?
+    let n = take_compact_count(c)?
+    let plan: [str: u8[]] = [:]
+    var order: str[] = []
+    for i in 0..n {
+        let id = take_compact_string(c)?
+        plan[id] = take_compact_bytes(c)? ?? []
+        order.push(id)
+        skip_tags(c)?
+    }
+    skip_tags(c)?
+    var shares: str[] = []
+    for id in order {
+        var parts: str[] = []
+        for tp in decode_assignment(plan[id] ?? [])? {
+            parts.push(shelf_key(tp.topic, tp.partition))
+        }
+        shares.push("{id}={text.join(parts, ",")}")
+    }
+    let detail = "{group} {generation} {member} {testing_text(shares)}{if instance == none { "" } else { " misshapen" }}{ended(c)}"
+    var b: u8[] = []
+    put_i32(mut b, 0)
+    var code = 0
+    if generation != party.generation {
+        code = 22
+    } else if member == party.leader {
+        party.plan = plan
+    }
+    put_i16(mut b, code)
+    put_compact_bytes(mut b, if code == 0 { party.plan[member] ?? [] } else { [] })
+    put_tags(mut b)
+    answered(detail, b)
+}
+
+fn answer_offset_fetch(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let party = cl.group
+    let group = take_compact_string(c)?
+    let n = take_compact_count(c)?
+    var asked: str[] = []
+    var b: u8[] = []
+    put_i32(mut b, 0)
+    put_compact_count(mut b, n)
+    for i in 0..n {
+        let topic = take_compact_string(c)?
+        let parts = take_compact_count(c)?
+        put_compact_string(mut b, topic)
+        put_compact_count(mut b, parts)
+        for j in 0..parts {
+            let p = take_i32(c)?
+            asked.push("{topic}/{p}")
+            put_i32(mut b, p)
+            put_i64(mut b, party.committed[shelf_key(topic, p)] ?? -1)
+            put_i32(mut b, -1)
+            put_compact_nullable_string(mut b, none)
+            put_i16(mut b, 0)
+            put_tags(mut b)
+        }
+        skip_tags(c)?
+        put_tags(mut b)
+    }
+    skip_tags(c)?
     put_i16(mut b, 0)
     put_tags(mut b)
-    b
+    answered("{group} {testing_text(asked)}{ended(c)}", b)
 }
 
-fn offset_commit_reply(topic: str, partitions: i64[], error: i64) -> u8[] {
+fn answer_offset_commit(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let party = cl.group
+    let group = take_compact_string(c)?
+    let generation = take_i32(c)?
+    let member = take_compact_string(c)?
+    let instance = take_compact_nullable_string(c)?
+    let n = take_compact_count(c)?
+    let code = if party.answer != 0 { party.answer } else if generation != party.generation { 22 } else { 0 }
+    party.answer = 0
+    var sent: str[] = []
     var b: u8[] = []
     put_i32(mut b, 0)
-    put_compact_count(mut b, 1)
-    put_compact_string(mut b, topic)
-    put_compact_count(mut b, partitions.len)
-    for p in partitions {
-        put_i32(mut b, p)
-        put_i16(mut b, error)
+    put_compact_count(mut b, n)
+    var shape = instance == none
+    for i in 0..n {
+        let topic = take_compact_string(c)?
+        let parts = take_compact_count(c)?
+        put_compact_string(mut b, topic)
+        put_compact_count(mut b, parts)
+        for j in 0..parts {
+            let p = take_i32(c)?
+            let offset = take_i64(c)?
+            let epoch = take_i32(c)?
+            let metadata = take_compact_nullable_string(c)?
+            skip_tags(c)?
+            shape = shape && epoch == -1 && metadata == none
+            sent.push("{topic}/{p}={offset}")
+            if code == 0 {
+                party.committed[shelf_key(topic, p)] = offset
+            }
+            put_i32(mut b, p)
+            put_i16(mut b, code)
+            put_tags(mut b)
+        }
+        skip_tags(c)?
         put_tags(mut b)
     }
+    skip_tags(c)?
     put_tags(mut b)
-    put_tags(mut b)
-    b
+    answered("{group} {generation} {member} {testing_text(sent)}{if shape { "" } else { " misshapen" }}{ended(c)}", b)
 }
 
-fn heartbeat_reply(error: i64) -> u8[] {
+fn answer_heartbeat(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let party = cl.group
+    let group = take_compact_string(c)?
+    let generation = take_i32(c)?
+    let member = take_compact_string(c)?
+    let instance = take_compact_nullable_string(c)?
+    skip_tags(c)?
+    let code = party.answer
+    party.answer = 0
     var b: u8[] = []
     put_i32(mut b, 0)
-    put_i16(mut b, error)
+    put_i16(mut b, code)
     put_tags(mut b)
-    b
+    answered("{group} {generation} {member}{if instance == none { "" } else { " misshapen" }}{ended(c)}", b)
 }
 
-fn leave_reply() -> u8[] {
+fn answer_leave(cl: *Cluster, c: *io.Cursor) -> Answer ! Error {
+    let party = cl.group
+    let group = take_compact_string(c)?
+    let n = take_compact_count(c)?
+    var leaving: str[] = []
+    for i in 0..n {
+        leaving.push(take_compact_string(c)?)
+        let _ = take_compact_nullable_string(c)?
+        skip_tags(c)?
+    }
+    skip_tags(c)?
+    party.members = party.members.filter(fn(m) { !leaving.any(fn(x) { x == m }) })
     var b: u8[] = []
     put_i32(mut b, 0)
     put_i16(mut b, 0)
     put_compact_count(mut b, 0)
     put_tags(mut b)
-    b
-}
-
-fn code_of(e: Error) -> i64 {
-    match e {
-        Broker(code, name) => code
-        _ => 0
-    }
-}
-
-fn await_requests(f: *Fake, api: i64, n: i64) {
-    for i in 0..300 {
-        if requests_of(f, api).len >= n {
-            return
-        }
-        sleep(10)
-    }
+    answered("{group} {testing_text(leaving)}{ended(c)}", b)
 }

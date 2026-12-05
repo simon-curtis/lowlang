@@ -1,12 +1,103 @@
+import std/rand
 import std/sql
 import std/testing
+import std/text
 
-fn reply_of(data: str) -> u8[] {
-    var out: u8[] = [0x05, u8(data.len & 0xFF), u8(data.len >> 8)]
+fn random_case(mut r: rand.Rng, s: str) -> str {
+    var out: u8[] = []
+    for i in 0..s.len {
+        let c = s[i]
+        out.push(if rand.chance(mut r, 0.5) { text.upper_byte(c) } else { text.lower_byte(c) })
+    }
+    str(out)
+}
+
+struct Block {
+    instance: str
+    pairs: str[]
+}
+
+struct BrowserReply {
+    blocks: Block[]
+    asked: str
+    cut: i64
+    first: u8
+}
+
+fn random_port_text(mut r: rand.Rng) -> str {
+    match rand.below(mut r, 6) {
+        0 => "0"
+        1 => "65536"
+        2 => "http"
+        3 => "65535"
+        _ => "{rand.between(mut r, 1, 65535)}"
+    }
+}
+
+fn random_block(mut r: rand.Rng) -> Block {
+    let instance = rand.pick(mut r, ["SQL2022", "SQLEXPRESS", "OTHER", "A"]) ?? "A"
+    var pairs: str[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        let key = rand.pick(mut r, ["ServerName", "IsClustered", "Version", "np", "tcp", "TCP"]) ?? "np"
+        let value = if text.equal_fold(key, "tcp") { random_port_text(mut r) } else { rand.pick(mut r, ["DB01", "No", "16.0.1000.6", "\\\\DB01\\pipe"]) ?? "x" }
+        pairs.push(key)
+        pairs.push(value)
+    }
+    Block { instance: random_case(mut r, instance), pairs }
+}
+
+fn random_browser_reply(mut r: rand.Rng) -> BrowserReply {
+    var blocks: Block[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        blocks.push(random_block(mut r))
+    }
+    let asked = random_case(mut r, rand.pick(mut r, ["SQL2022", "SQLEXPRESS", "OTHER", "A", "NOPE"]) ?? "A")
+    BrowserReply { blocks, asked, cut: if rand.chance(mut r, 0.2) { rand.between(mut r, 0, 4) } else { 0 }, first: if rand.chance(mut r, 0.9) { 0x05 } else { 0x04 } }
+}
+
+fn block_text(b: Block) -> str {
+    var parts = ["ServerName", "DB01", "InstanceName", b.instance]
+    for p in b.pairs {
+        parts.push(p)
+    }
+    text.join(parts, ";")
+}
+
+fn reply_text(r: BrowserReply) -> str {
+    var blocks: str[] = []
+    for b in r.blocks {
+        blocks.push(block_text(b))
+    }
+    "{text.join(blocks, ";;")};;"
+}
+
+fn reply_bytes(r: BrowserReply) -> u8[] {
+    let data = reply_text(r)
+    var out: u8[] = [r.first, u8(data.len & 0xFF), u8(data.len >> 8)]
     for i in 0..data.len {
         out.push(data[i])
     }
-    out
+    out[..out.len - r.cut]
+}
+
+fn model_port(r: BrowserReply) -> str {
+    if r.first != 0x05 || r.cut > 0 {
+        return "Connect"
+    }
+    for b in r.blocks {
+        if !text.equal_fold(b.instance, r.asked) {
+            continue
+        }
+        var i = 0
+        for i < b.pairs.len {
+            if text.equal_fold(b.pairs[i], "tcp") {
+                let port = text.parse_int(b.pairs[i + 1]) or 0
+                return if port >= 1 && port <= 65535 { "{port}" } else { "Connect" }
+            }
+            i += 2
+        }
+    }
+    "Connect"
 }
 
 fn port_text(reply: u8[], instance: str) -> str {
@@ -17,88 +108,51 @@ fn port_text(reply: u8[], instance: str) -> str {
     "{port}"
 }
 
-fn single() -> str {
-    "ServerName;DB01;InstanceName;SQL2022;IsClustered;No;Version;16.0.1000.6;tcp;49721;;"
+fn test_the_browser_reply_gives_the_tcp_port_of_the_first_matching_instance(t: *testing.T) {
+    let _ = t.check_property(3000, 101, random_browser_reply, fn(r: BrowserReply) -> bool { port_text(reply_bytes(r), r.asked) == model_port(r) })
 }
 
-fn several() -> str {
-    "ServerName;DB01;InstanceName;SQLEXPRESS;IsClustered;No;Version;16.0.1000.6;np;\\\\DB01\\pipe\\MSSQL$SQLEXPRESS\\sql\\query;;ServerName;DB01;InstanceName;SQL2022;IsClustered;No;Version;16.0.1000.6;tcp;49721;np;\\\\DB01\\pipe\\x;;ServerName;DB01;InstanceName;OTHER;IsClustered;No;Version;15.0.2000.5;tcp;50123;;"
+fn test_any_browser_reply_bytes_give_a_port_or_connect(t: *testing.T) {
+    let seeds = [reply_bytes(BrowserReply { blocks: [Block { instance: "A", pairs: ["tcp", "1433"] }], asked: "A", cut: 0, first: 5 })]
+    let _ = t.check_bytes(1500, 102, 60, seeds, fn(data: u8[]) -> bool {
+        let got = port_text(data, "A")
+        got == "Connect" || ((text.parse_int(got) or 0) >= 1 && (text.parse_int(got) or 0) <= 65535)
+    })
 }
 
-fn test_request_names_the_instance_after_the_unicast_byte(t: *testing.T) {
-    t.equal_slice(browser_request("SQL2022"), [0x04, 'S', 'Q', 'L', '2', '0', '2', '2', 0])
+fn test_the_browser_request_is_the_instance_between_a_marker_and_a_zero(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str { random_case(mut r, rand.pick(mut r, ["sql2022", "x", "", "named_instance"]) ?? "") }
+    let _ = t.check_property(500, 103, gen, fn(instance: str) -> bool {
+        let b = browser_request(instance)
+        b.len == instance.len + 2 && b[0] == 4 && b[b.len - 1] == 0 && str(b[1..b.len - 1]) == instance
+    })
 }
 
-fn test_reply_gives_the_tcp_port_of_the_instance(t: *testing.T) {
-    t.equal(port_text(reply_of(single()), "SQL2022"), "49721")
+struct Host {
+    bare: str
+    instance: str
+    slashed: bool
 }
 
-fn test_instance_names_match_without_regard_to_case(t: *testing.T) {
-    t.equal(port_text(reply_of(single()), "sql2022"), "49721")
+fn random_host(mut r: rand.Rng) -> Host {
+    let bare = random_case(mut r, rand.pick(mut r, [".", "(local)", "db.internal", "localhost", "..", "(local", ""]) ?? ".")
+    Host { bare, instance: rand.pick(mut r, ["SQLEXPRESS", "", "a\\b"]) ?? "", slashed: rand.chance(mut r, 0.6) }
 }
 
-fn test_reply_with_several_instances_gives_the_port_of_the_named_one(t: *testing.T) {
-    t.equal(port_text(reply_of(several()), "SQL2022"), "49721")
-    t.equal(port_text(reply_of(several()), "other"), "50123")
-}
-
-fn test_instance_without_a_tcp_entry_fails(t: *testing.T) {
-    t.equal(port_text(reply_of(several()), "SQLEXPRESS"), "Connect")
-}
-
-fn test_unknown_instance_fails(t: *testing.T) {
-    t.equal(port_text(reply_of(single()), "NOPE"), "Connect")
-}
-
-fn test_reply_with_another_first_byte_fails(t: *testing.T) {
-    var reply = reply_of(single())
-    reply[0] = 0x04
-    t.equal(port_text(reply, "SQL2022"), "Connect")
-}
-
-fn test_reply_shorter_than_its_size_fails(t: *testing.T) {
-    let reply = reply_of(single())
-    t.equal(port_text(reply[..reply.len - 4], "SQL2022"), "Connect")
-    t.equal(port_text([0x05], "SQL2022"), "Connect")
-    t.equal(port_text([], "SQL2022"), "Connect")
-}
-
-fn test_port_outside_the_tcp_range_fails(t: *testing.T) {
-    t.equal(port_text(reply_of("InstanceName;A;tcp;0;;"), "A"), "Connect")
-    t.equal(port_text(reply_of("InstanceName;A;tcp;65536;;"), "A"), "Connect")
-    t.equal(port_text(reply_of("InstanceName;A;tcp;http;;"), "A"), "Connect")
-    t.equal(port_text(reply_of("InstanceName;A;tcp;65535;;"), "A"), "65535")
-}
-
-fn test_host_splits_at_the_backslash(t: *testing.T) {
-    let target = target_of("db.internal\\SQLEXPRESS")
-    t.equal(target.host, "db.internal")
-    t.equal(target.instance, "SQLEXPRESS")
-}
-
-fn test_host_without_an_instance_is_unchanged(t: *testing.T) {
-    let target = target_of("db.internal")
-    t.equal(target.host, "db.internal")
-    t.equal(target.instance, "")
-}
-
-fn test_dot_and_local_name_localhost(t: *testing.T) {
-    t.equal(target_of(".\\SQLEXPRESS").host, "localhost")
-    t.equal(target_of("(LOCAL)\\X").host, "localhost")
-    t.equal(target_of(".").host, "localhost")
-}
-
-fn test_named_replaces_only_the_host(t: *testing.T) {
-    let o = named(sql.Options { host: "db.internal\\SQL2022", port: 4000, user: "u" })
-    t.equal(o.host, "db.internal")
-    t.equal(o.port, 4000)
-    t.equal(o.user, "u")
-}
-
-fn test_located_keeps_a_given_port_without_asking_the_browser(t: *testing.T) {
-    let o = located(sql.Options { host: "db.internal\\SQL2022", port: 4000 }) catch {
-        _ => sql.Options {}
-    }
-    t.equal(o.host, "db.internal")
-    t.equal(o.port, 4000)
+fn test_a_host_splits_at_the_first_backslash_and_names_local_aliases_localhost(t: *testing.T) {
+    let _ = t.check_property(1500, 104, random_host, fn(h: Host) -> bool {
+        let whole = if h.slashed { "{h.bare}\\{h.instance}" } else { h.bare }
+        let target = target_of(whole)
+        let local = h.bare == "." || text.lower(h.bare) == "(local)"
+        let want_host = if local { "localhost" } else { h.bare }
+        let want_instance = if h.slashed { h.instance } else { "" }
+        let o = named(sql.Options { host: whole, port: 4000, user: "u" })
+        let kept = located(sql.Options { host: whole, port: 4000 }) catch {
+            _ => sql.Options {}
+        }
+        let bare_host = located(sql.Options { host: h.bare, port: 0, timeout: 20 }) catch {
+            _ => sql.Options { port: -1 }
+        }
+        target.host == want_host && target.instance == want_instance && o.host == want_host && o.port == 4000 && o.user == "u" && kept.host == want_host && kept.port == 4000 && bare_host.port == 0 && bare_host.host == want_host
+    })
 }

@@ -1,0 +1,607 @@
+import std/io
+import std/json
+import std/rand
+import std/slices
+import std/sync
+import std/testing
+import std/text
+
+struct FakeSub {
+    sid: i64
+    subject: str
+    queue: str
+    max: i64
+    delivered: i64
+}
+
+struct Event {
+    sid: i64
+    text: str
+}
+
+struct Fake {
+    inbox: u8[]
+    out: chan[u8[]]
+    pending: u8[]
+    gate: sync.Mutex
+    ended: bool
+    subs: FakeSub[]
+    echo: bool
+    no_responders: bool
+    published: str[]
+    events: Event[]
+    connects: i64
+}
+
+fn new_fake(greeting: str) -> *Fake {
+    let f = new(Fake { inbox: [], out: chan[u8[]](4096), pending: [], gate: sync.mutex(), ended: false, subs: [], echo: true, no_responders: false, published: [], events: [], connects: 0 })
+    f.out <- bytes(greeting)
+    f
+}
+
+fn end_fake(f: *Fake) {
+    if !f.ended {
+        f.ended = true
+        close(f.out)
+    }
+}
+
+fn emit(f: *Fake, frame: str) {
+    if !f.ended {
+        f.out <- bytes(frame)
+    }
+}
+
+fn fake_stream(f: *Fake) -> io.Stream {
+    io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            if f.pending.len == 0 {
+                f.pending = <-f.out ?? []
+            }
+            let n = io.copy(buf, f.pending)
+            f.pending = f.pending[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            sync.lock(f.gate)
+            io.append(mut f.inbox, data)
+            serve(f)
+            sync.unlock(f.gate)
+            data.len
+        }
+        close: fn() {
+            sync.lock(f.gate)
+            end_fake(f)
+            sync.unlock(f.gate)
+        }
+    }
+}
+
+fn count_of(s: str) -> i64 {
+    text.parse_int(s) catch {
+        _ => -1
+    }
+}
+
+fn pattern_matches(pattern: str, subject: str) -> bool {
+    let want = text.split(pattern, '.')
+    let have = text.split(subject, '.')
+    for i, p in want {
+        if p == ">" {
+            return have.len > i
+        }
+        if i >= have.len || (p != "*" && p != have[i]) {
+            return false
+        }
+    }
+    want.len == have.len
+}
+
+fn deliver_to(f: *Fake, sid: i64, subject: str, reply: str, block: str, payload: str) {
+    let tail = if reply.len > 0 { " {reply}" } else { "" }
+    let frame = if block.len > 0 { "HMSG {subject} {sid}{tail} {block.len} {block.len + payload.len}\r\n{block}{payload}\r\n" } else { "MSG {subject} {sid}{tail} {payload.len}\r\n{payload}\r\n" }
+    f.events.push(Event { sid, text: "{subject}|{reply}|{block}|{payload}" })
+    emit(f, frame)
+}
+
+fn route(f: *Fake, subject: str, reply: str, block: str, payload: str, own: bool) -> i64 {
+    var groups: str[] = []
+    var chosen: i64[] = []
+    for i, s in f.subs {
+        if !pattern_matches(s.subject, subject) {
+            continue
+        }
+        if s.queue.len > 0 {
+            if groups.any(fn(g) { g == s.queue }) {
+                continue
+            }
+            groups.push(s.queue)
+        }
+        chosen.push(i)
+    }
+    if own && !f.echo {
+        return chosen.len
+    }
+    var kept: FakeSub[] = []
+    for i, s in f.subs {
+        var sub = s
+        if chosen.any(fn(c) { c == i }) {
+            deliver_to(f, sub.sid, subject, reply, block, payload)
+            sub.delivered += 1
+        }
+        if sub.max == 0 || sub.delivered < sub.max {
+            kept.push(sub)
+        }
+    }
+    f.subs = kept
+    chosen.len
+}
+
+fn reversed(s: str) -> str {
+    var out: u8[] = []
+    var i = s.len - 1
+    for i >= 0 {
+        out.push(s[i])
+        i -= 1
+    }
+    str(out)
+}
+
+fn take_publish(f: *Fake, subject: str, reply: str, block: str, payload: str) {
+    f.published.push("{subject}|{reply}|{block}|{payload}")
+    if text.starts_with(subject, "deny.") {
+        let note = "Permissions Violation for Publish to \"{subject}\""
+        f.events.push(Event { sid: -1, text: note })
+        emit(f, "-ERR '{note}'\r\n")
+        return
+    }
+    let reached = route(f, subject, reply, block, payload, true)
+    if reply.len == 0 {
+        return
+    }
+    if text.starts_with(subject, "svc.") {
+        let _ = route(f, reply, "", "", reversed(payload), false)
+    } else if reached == 0 && f.no_responders {
+        let _ = route(f, reply, "", "NATS/1.0 503\r\n\r\n", "", false)
+    }
+}
+
+fn connect_flag(v: json.Value, name: str, otherwise: bool) -> bool {
+    match json.field(v, name) {
+        Bool(b) => b
+        _ => otherwise
+    }
+}
+
+fn take_connect(f: *Fake, body: str) {
+    let v = json.parse(bytes(body)) catch {
+        _ => json.Value.Null
+    }
+    f.echo = connect_flag(v, "echo", true)
+    f.no_responders = connect_flag(v, "no_responders", false)
+    f.connects += 1
+}
+
+fn take_unsub(f: *Fake, sid: i64, max: i64) {
+    var kept: FakeSub[] = []
+    for sub in f.subs {
+        if sub.sid != sid {
+            kept.push(sub)
+        } else if max > 0 && sub.delivered < max {
+            var limited = sub
+            limited.max = max
+            kept.push(limited)
+        }
+    }
+    f.subs = kept
+}
+
+fn serve(f: *Fake) {
+    for !f.ended && f.inbox.len > 0 {
+        if f.inbox[0] < 'A' || f.inbox[0] > 'Z' {
+            end_fake(f)
+            return
+        }
+        let s = str(f.inbox)
+        let end = text.index(s, "\r\n")
+        if end < 0 {
+            return
+        }
+        let words = text.split(s[..end], ' ')
+        let verb = words[0]
+        var used = end + 2
+        if verb == "PUB" || verb == "HPUB" {
+            let total = count_of(words[words.len - 1])
+            if s.len < used + total + 2 {
+                return
+            }
+            let body = s[used..used + total]
+            used += total + 2
+            let headed = verb == "HPUB"
+            let block_len = if headed { count_of(words[words.len - 2]) } else { 0 }
+            let reply = if words.len == (if headed { 5 } else { 4 }) { words[2] } else { "" }
+            take_publish(f, words[1], reply, body[..block_len], body[block_len..])
+        } else if verb == "CONNECT" {
+            take_connect(f, s[8..end])
+        } else if verb == "PING" {
+            emit(f, "PONG\r\n")
+        } else if verb == "SUB" {
+            let queue = if words.len == 4 { words[2] } else { "" }
+            f.subs.push(FakeSub { sid: count_of(words[words.len - 1]), subject: words[1], queue, max: 0, delivered: 0 })
+        } else if verb == "UNSUB" {
+            take_unsub(f, count_of(words[1]), if words.len == 3 { count_of(words[2]) } else { 0 })
+        }
+        f.inbox = f.inbox[used..]
+    }
+}
+
+fn info_line(headers: bool, max_payload: i64, tls_required: bool) -> str {
+    "INFO {{\"server_id\":\"FAKE\",\"version\":\"2.10.0\",\"proto\":1,\"headers\":{headers},\"max_payload\":{max_payload},\"tls_required\":{tls_required}}}\r\n"
+}
+
+enum Step {
+    Sub(subject: str, queue: str)
+    Unsub(index: i64)
+    UnsubAfter(index: i64, max: i64)
+    Pub(subject: str, reply: str, headers: Header[], payload: str, times: i64)
+    Req(subject: str, payload: str)
+    Flush
+    Drain
+    Shut
+}
+
+fn random_pub(mut r: rand.Rng) -> Step {
+    var headers: Header[] = []
+    if rand.chance(mut r, 0.3) {
+        headers.push(Header { name: rand.pick(mut r, ["K", "Trace-Id", "bad name"]) ?? "K", value: rand.pick(mut r, ["v", "1 2"]) ?? "v" })
+    }
+    let size = if rand.chance(mut r, 0.1) { 70 } else { rand.between(mut r, 0, 6) }
+    let times = if rand.chance(mut r, 0.2) { rand.between(mut r, 2, 4) } else { 1 }
+    Step.Pub(rand.pick(mut r, ["a", "a.b", "x.b", "a.b.c", "deny.a", "a.*", ""]) ?? "a", rand.pick(mut r, ["", "", "r.1", "bad *"]) ?? "", headers, text.repeat("p", size), times)
+}
+
+fn random_step(mut r: rand.Rng) -> Step {
+    match rand.below(mut r, 16) {
+        0 => Step.Sub(rand.pick(mut r, ["a", "a.b", "a.*", "a.>", "*.b", ">", "a..b", "a b", "a.>.c"]) ?? "a", rand.pick(mut r, ["", "", "q", "q2", "bad q"]) ?? "")
+        1 => Step.Sub(rand.pick(mut r, ["a", "a.b", "a.*", "a.>"]) ?? "a", "")
+        2 => Step.Sub(rand.pick(mut r, ["a.b", "a.*"]) ?? "a.b", rand.pick(mut r, ["q", "q2"]) ?? "q")
+        3 => Step.Unsub(rand.below(mut r, 8))
+        4 => Step.UnsubAfter(rand.below(mut r, 8), rand.between(mut r, -1, 3))
+        5 => Step.Req(rand.pick(mut r, ["svc.echo", "none.x", "svc.*"]) ?? "svc.echo", "r{rand.below(mut r, 100)}")
+        6 => Step.Flush
+        7 => if rand.chance(mut r, 0.3) { Step.Drain } else { Step.Flush }
+        8 => if rand.chance(mut r, 0.3) { Step.Shut } else { Step.Flush }
+        _ => random_pub(mut r)
+    }
+}
+
+struct ModelSub {
+    sid: i64
+    subject: str
+    max: i64
+    received: i64
+    dropped: i64
+    live: bool
+    handle: Subscription
+}
+
+struct Model {
+    closed: bool
+    abrupt: bool
+    next_sid: i64
+    inbox_made: bool
+    subs: ModelSub[]
+    published: str[]
+    headers: bool
+    max_payload: i64
+    buffer: i64
+}
+
+fn valid_pattern(s: str, wildcards: bool) -> bool {
+    if s == "" || text.contains(s, " ") {
+        return false
+    }
+    let tokens = text.split(s, '.')
+    for i, tok in tokens {
+        if tok == "" || (!wildcards && (tok == "*" || tok == ">")) || (tok == ">" && i < tokens.len - 1) {
+            return false
+        }
+    }
+    true
+}
+
+fn block_of(headers: Header[]) -> str {
+    if headers.len == 0 {
+        return ""
+    }
+    var out = "NATS/1.0\r\n"
+    for h in headers {
+        out = "{out}{h.name}: {h.value}\r\n"
+    }
+    "{out}\r\n"
+}
+
+fn publish_outcome(m: *Model, subject: str, reply: str, headers: Header[], payload: str) -> str {
+    if !valid_pattern(subject, false) || (reply.len > 0 && !valid_pattern(reply, false)) {
+        return "BadSubject"
+    }
+    if headers.any(fn(h) { text.contains(h.name, " ") }) {
+        return "BadHeader"
+    }
+    if headers.len > 0 && !m.headers {
+        return "Unsupported"
+    }
+    if block_of(headers).len + payload.len > m.max_payload {
+        return "MaxPayload"
+    }
+    if m.closed { "Closed" } else { "ok" }
+}
+
+fn result_of(run: fn() ! Error) -> str {
+    run() catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn subscribe_step(c: *ClientHandle, m: *Model, subject: str, queue: str) -> bool {
+    let want = if !valid_pattern(subject, true) || text.contains(queue, " ") { "BadSubject" } else if m.closed { "Closed" } else { "ok" }
+    let made = (if queue.len > 0 { queue_subscribe_on(c, subject, queue) } else { subscribe_on(c, subject) }) catch {
+        e => return error_name(e) == want
+    }
+    if want != "ok" {
+        return false
+    }
+    m.next_sid += 1
+    m.subs.push(ModelSub { sid: m.next_sid, subject, max: 0, received: 0, dropped: 0, live: true, handle: made })
+    true
+}
+
+fn unsubscribe_step(m: *Model, index: i64, max: i64) -> bool {
+    if m.subs.len == 0 {
+        return true
+    }
+    let i = index % m.subs.len
+    let limited = max != 0
+    let want = if limited && max < 1 { "Argument" } else if m.closed { "Closed" } else { "ok" }
+    let got = if limited { result_of(fn() ! Error { unsubscribe_after(m.subs[i].handle, max)? }) } else { result_of(fn() ! Error { unsubscribe(m.subs[i].handle)? }) }
+    if want == "ok" && m.subs[i].live {
+        m.subs[i].max = max
+        if !limited || m.subs[i].received >= max {
+            m.subs[i].live = false
+        }
+    }
+    got == want
+}
+
+fn publish_step(c: *ClientHandle, m: *Model, subject: str, reply: str, headers: Header[], payload: str, times: i64) -> bool {
+    let want = publish_outcome(m, subject, reply, headers, payload)
+    for _ in 0..times {
+        let got = result_of(fn() ! Error { publish_with_on(c, subject, bytes(payload), PublishOptions { reply, headers })? })
+        if got != want {
+            return false
+        }
+        if want == "ok" {
+            m.published.push("{subject}|{reply}|{block_of(headers)}|{payload}")
+        }
+    }
+    true
+}
+
+fn request_step(c: *ClientHandle, f: *Fake, m: *Model, subject: str, payload: str) -> bool {
+    let unanswered = subject == "none.x" && (!m.headers || f.subs.any(fn(s) { pattern_matches(s.subject, subject) }))
+    if unanswered && !m.closed {
+        return true
+    }
+    let answered = "reply {reversed(payload)}"
+    let want = if m.closed { "Closed" } else if !valid_pattern(subject, false) { "BadSubject" } else if subject == "none.x" { "NoResponders" } else { answered }
+    if !m.closed && !m.inbox_made {
+        m.next_sid += 1
+        m.inbox_made = true
+    }
+    if want == answered || want == "NoResponders" {
+        m.published.push("{subject}|<inbox>||{payload}")
+    }
+    let answer = request_on(c, subject, bytes(payload), 0) catch {
+        e => return error_name(e) == want
+    }
+    "reply {str(answer.payload)}" == want && answer.status == 0
+}
+
+fn apply(c: *ClientHandle, f: *Fake, m: *Model, step: Step) -> bool {
+    match step {
+        Sub(subject, queue) => subscribe_step(c, m, subject, queue)
+        Unsub(index) => unsubscribe_step(m, index, 0)
+        UnsubAfter(index, max) => unsubscribe_step(m, index, if max == 0 { -1 } else { max })
+        Pub(subject, reply, headers, payload, times) => publish_step(c, m, subject, reply, headers, payload, times)
+        Req(subject, payload) => request_step(c, f, m, subject, payload)
+        Flush => result_of(fn() ! Error { flush_on(c, 0)? }) == (if m.closed { "Closed" } else { "ok" })
+        Drain => {
+            let want = if m.closed { "Closed" } else { "ok" }
+            m.closed = true
+            result_of(fn() ! Error { drain_on(c, 0)? }) == want
+        }
+        Shut => {
+            close_client_on(c)
+            m.closed = true
+            m.abrupt = true
+            true
+        }
+    }
+}
+
+fn message_line(msg: Message) -> str {
+    var block = ""
+    if msg.headers.len > 0 || msg.status > 0 {
+        block = if msg.status > 0 { "NATS/1.0 {msg.status}\r\n" } else { "NATS/1.0\r\n" }
+        for h in msg.headers {
+            block = "{block}{h.name}: {h.value}\r\n"
+        }
+        block = "{block}\r\n"
+    }
+    "{msg.subject}|{msg.reply}|{block}|{str(msg.payload)}"
+}
+
+fn drained(s: Subscription) -> str[] {
+    var out: str[] = []
+    for {
+        let got = select {
+            v = <-s.messages => v
+            else => return out
+        }
+        match got {
+            some(msg) => out.push(message_line(msg))
+            none => {
+                out.push("<closed>")
+                return out
+            }
+        }
+    }
+    out
+}
+
+fn drained_errors(c: *ClientHandle) -> str[] {
+    var out: str[] = []
+    for {
+        let got = select {
+            v = <-c.errors => v
+            else => return out
+        }
+        match got {
+            some(e) => out.push(e)
+            none => return out
+        }
+    }
+    out
+}
+
+fn published_shown(f: *Fake) -> str[] {
+    var out: str[] = []
+    for p in f.published {
+        let parts = text.split(p, '|')
+        let reply = if text.starts_with(parts[1], "_INBOX.") { "<inbox>" } else { parts[1] }
+        out.push("{parts[0]}|{reply}|{parts[2]}|{parts[3]}")
+    }
+    out
+}
+
+fn noted(notes: str[], message: str) -> str[] {
+    var out = notes
+    if out.len < 16 {
+        out.push(message)
+    }
+    out
+}
+
+fn observe(f: *Fake, m: *Model, from: i64, errors: str[]) -> bool {
+    var notes: str[] = []
+    var queued: str[][] = []
+    for _ in m.subs {
+        queued.push([])
+    }
+    for k in from..f.events.len {
+        let e = f.events[k]
+        if e.sid < 0 {
+            notes = noted(notes, e.text)
+            continue
+        }
+        for i in 0..m.subs.len {
+            if m.subs[i].sid != e.sid || !m.subs[i].live {
+                continue
+            }
+            m.subs[i].received += 1
+            if queued[i].len < m.buffer {
+                queued[i].push(e.text)
+            } else {
+                m.subs[i].dropped += 1
+                notes = noted(notes, "slow consumer on {m.subs[i].subject}")
+            }
+            if m.subs[i].max > 0 && m.subs[i].received >= m.subs[i].max {
+                m.subs[i].live = false
+            }
+        }
+    }
+    for i in 0..m.subs.len {
+        if m.closed {
+            m.subs[i].live = false
+        }
+        var want = queued[i]
+        if !m.subs[i].live {
+            want.push("<closed>")
+        }
+        if text.join(drained(m.subs[i].handle), "\n") != text.join(want, "\n") || dropped(m.subs[i].handle) != m.subs[i].dropped {
+            return false
+        }
+    }
+    m.closed || text.join(errors, "\n") == text.join(notes, "\n")
+}
+
+fn broker_agrees(f: *Fake, m: *Model) -> bool {
+    var want: str[] = []
+    for s in m.subs {
+        if s.live {
+            want.push("{s.sid}:{s.max}")
+        }
+    }
+    var got: str[] = []
+    for s in f.subs {
+        if !text.starts_with(s.subject, "_INBOX.") {
+            got.push("{s.sid}:{s.max}")
+        }
+    }
+    m.abrupt || text.join(got, " ") == text.join(want, " ")
+}
+
+fn session_agrees(steps: Step[]) -> bool {
+    let headers = steps.len % 3 != 0
+    let echo = steps.len % 4 != 1
+    let f = new_fake(info_line(headers, 64, false))
+    using client = connect_stream(fake_stream(f), Options { ping_interval: 0, buffer: 2, echo }) catch {
+        _ => return false
+    }
+    let c = client.handle
+    let m = new(Model { closed: false, abrupt: false, next_sid: 0, inbox_made: false, subs: [], published: [], headers, max_payload: 64, buffer: 2 })
+    for step in steps {
+        let from = f.events.len
+        if !apply(c, f, m, step) {
+            return false
+        }
+        if !m.closed && result_of(fn() ! Error { flush_on(c, 0)? }) != "ok" {
+            return false
+        }
+        let errors = if m.closed { [] } else { drained_errors(c) }
+        if !observe(f, m, from, errors) || !broker_agrees(f, m) || text.join(published_shown(f), "\n") != text.join(m.published, "\n") {
+            return false
+        }
+    }
+    f.connects == 1 && f.echo == echo && f.no_responders == headers
+}
+
+fn test_a_client_session_agrees_with_a_model_over_an_in_process_server(t: *testing.T) {
+    let _ = t.check_commands(300, 161, 14, random_step, session_agrees)
+}
+
+struct Dial {
+    interval: i64
+    pings: i64
+    server_tls: bool
+    client_tls: bool
+    refused: bool
+}
+
+fn test_connecting_checks_the_ping_options_and_the_tls_demands_first(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Dial { Dial { interval: rand.pick(mut r, [0, 1, 600000]) ?? 0, pings: rand.between(mut r, -1, 2), server_tls: rand.chance(mut r, 0.3), client_tls: rand.chance(mut r, 0.3), refused: rand.chance(mut r, 0.4) } }
+    let _ = t.check_property(300, 162, gen, fn(d: Dial) -> bool {
+        let greeting = if d.refused { "-ERR 'Authorization Violation'\r\n" } else { info_line(true, 1024, d.server_tls) }
+        let f = new_fake(greeting)
+        if d.interval == 1 && d.pings > 0 {
+            return true
+        }
+        let want = if d.interval > 0 && d.pings < 1 { "Argument" } else if d.refused { "Auth(Authorization Violation)" } else if d.server_tls || d.client_tls { "Tls" } else { "ok" }
+        using client = connect_stream(fake_stream(f), Options { ping_interval: d.interval, max_pings: d.pings, require_tls: d.client_tls }) catch {
+            e => return error_name(e) == want && f.ended
+        }
+        let info = server_info_on(client.handle)
+        want == "ok" && info.max_payload == 1024 && info.headers && f.connects == 1
+    })
+}

@@ -1,0 +1,1271 @@
+import std/io
+import std/rand
+import std/slices
+import std/sync
+import std/testing
+import std/text
+
+struct Parcel {
+    body: str
+    properties: Properties
+    redelivered: bool
+}
+
+struct Stack {
+    name: str
+    parcels: Parcel[]
+}
+
+struct Held {
+    tag: i64
+    queue: str
+    parcel: Parcel
+}
+
+struct Taker {
+    line: i64
+    serial: i64
+    tag: str
+    queue: str
+    no_ack: bool
+}
+
+struct Verdict {
+    seq: i64
+    ok: bool
+}
+
+struct Line {
+    id: i64
+    serial: i64
+    confirming: bool
+    published: i64
+    held: Verdict[]
+    next_tag: i64
+    unacked: Held[]
+}
+
+struct Incoming {
+    channel: i64
+    exchange: str
+    key: str
+    mandatory: bool
+    size: i64
+    properties: Properties
+    body: u8[]
+}
+
+struct Offer {
+    mechanisms: str
+    channel_max: i64
+    frame_max: i64
+    heartbeat: i64
+    refuse: bool
+    vhost: str
+}
+
+struct Fake {
+    offer: Offer
+    inbox: u8[]
+    out: chan[u8[]]
+    pending: u8[]
+    gate: sync.Mutex
+    ended: bool
+    greeting: u8[]?
+    start_ok: Method?
+    tune_ok: Method?
+    opened: str?
+    lines: [i64: *Line]
+    serials: i64
+    closures: [i64: str]
+    stacks: *Stack[]
+    takers: *Taker[]
+    incoming: *Incoming?
+    answers: str[]
+    requests: str[]
+    delivered: [str: str[]]
+    returned: [i64: str[]]
+    verdicts: [str: str]
+}
+
+fn new_fake(offer: Offer) -> *Fake {
+    new(Fake {
+        offer
+        inbox: []
+        out: chan[u8[]](4096)
+        pending: []
+        gate: sync.mutex()
+        ended: false
+        greeting: none
+        start_ok: none
+        tune_ok: none
+        opened: none
+        lines: [:]
+        serials: 0
+        closures: [:]
+        stacks: []
+        takers: []
+        incoming: none
+        answers: []
+        requests: []
+        delivered: [:]
+        returned: [:]
+        verdicts: [:]
+    })
+}
+
+fn fake_stream(f: *Fake) -> io.Stream {
+    io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            if f.pending.len == 0 {
+                f.pending = <-f.out ?? []
+            }
+            let n = io.copy(buf, f.pending)
+            f.pending = f.pending[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            sync.lock(f.gate)
+            io.append(mut f.inbox, data)
+            fake_serve(f)
+            sync.unlock(f.gate)
+            data.len
+        }
+        close: fn() {
+            sync.lock(f.gate)
+            if !f.ended {
+                f.ended = true
+                close(f.out)
+            }
+            sync.unlock(f.gate)
+        }
+    }
+}
+
+fn fake_emit(f: *Fake, data: u8[]) {
+    if !f.ended {
+        f.out <- data
+    }
+}
+
+fn fake_send(f: *Fake, channel: i64, m: Method) {
+    let payload = encode_method(m) catch {
+        _ => return
+    }
+    fake_emit(f, encode_frame(Frame { kind: frame_method, channel, payload }))
+}
+
+fn fake_content(f: *Fake, channel: i64, m: Method, p: Parcel) {
+    fake_send(f, channel, m)
+    let header = encode_header(class_basic, p.body.len, p.properties) or []
+    fake_emit(f, encode_frame(Frame { kind: frame_header, channel, payload: header }))
+    let body = bytes(p.body)
+    var at = 0
+    for at < body.len {
+        let stop = if at + 3000 < body.len { at + 3000 } else { body.len }
+        fake_emit(f, encode_frame(Frame { kind: frame_body, channel, payload: body[at..stop] }))
+        at = stop
+    }
+}
+
+fn fake_serve(f: *Fake) {
+    if f.greeting == none {
+        if f.inbox.len < 8 {
+            return
+        }
+        f.greeting = some(f.inbox[..8])
+        f.inbox = f.inbox[8..]
+        fake_send(f, 0, Method.ConnectionStart(0, 9, [Field { name: "product", value: Value.Str("fake") }], f.offer.mechanisms, "en_US"))
+    }
+    for !f.ended && f.inbox.len >= 7 {
+        let size = io.be32(f.inbox, 3)
+        if f.inbox.len < size + 8 {
+            return
+        }
+        let kind = i64(f.inbox[0])
+        let channel = io.be16(f.inbox, 1)
+        let payload = f.inbox[7..7 + size]
+        f.inbox = f.inbox[size + 8..]
+        fake_frame(f, kind, channel, payload)
+    }
+}
+
+fn fake_frame(f: *Fake, kind: i64, channel: i64, payload: u8[]) {
+    if kind == frame_heartbeat {
+        return
+    }
+    if kind != frame_method {
+        fake_content_frame(f, kind, payload)
+        return
+    }
+    let m = decode_method(payload) catch {
+        _ => {
+            f.requests.push("undecodable")
+            return
+        }
+    }
+    if channel == 0 {
+        fake_connection(f, m)
+        return
+    }
+    match m {
+        BasicPublish(exchange, key, mandatory, immediate) => {
+            f.incoming = some(new(Incoming { channel, exchange, key, mandatory, size: -1, properties: Properties {}, body: [] }))
+        }
+        _ => {
+            if prompts_confirms(f, channel, m) {
+                fake_flush_all(f)
+            }
+            fake_method(f, channel, m)
+        }
+    }
+}
+
+fn prompts_confirms(f: *Fake, channel: i64, m: Method) -> bool {
+    match m {
+        ChannelCloseOk => return false
+        BasicCancelOk(tag) => return false
+        _ => {}
+    }
+    match f.lines[channel] {
+        some(l) => l.serial != 1
+        none => true
+    }
+}
+
+fn fake_content_frame(f: *Fake, kind: i64, payload: u8[]) {
+    let inc = f.incoming ?? {
+        f.requests.push("stray content")
+        return
+    }
+    if kind == frame_header {
+        let h = decode_header(payload) catch {
+            _ => {
+                f.requests.push("bad header")
+                return
+            }
+        }
+        inc.size = h.size
+        inc.properties = h.properties
+    } else {
+        io.append(mut inc.body, payload)
+    }
+    if inc.size >= 0 && inc.body.len >= inc.size {
+        f.incoming = none
+        fake_publish(f, inc)
+    }
+}
+
+fn fake_connection(f: *Fake, m: Method) {
+    match m {
+        ConnectionStartOk(properties, mechanism, response, locale) => {
+            f.start_ok = some(m)
+            if f.offer.refuse {
+                fake_send(f, 0, Method.ConnectionClose(403, "ACCESS_REFUSED - Login was refused", 10, 11))
+            } else {
+                fake_send(f, 0, Method.ConnectionTune(f.offer.channel_max, f.offer.frame_max, f.offer.heartbeat))
+            }
+        }
+        ConnectionTuneOk(channel_max, frame_max, heartbeat) => {
+            f.tune_ok = some(m)
+        }
+        ConnectionOpen(host) => {
+            f.opened = some(host)
+            if host == f.offer.vhost {
+                fake_send(f, 0, Method.ConnectionOpenOk)
+            } else {
+                fake_send(f, 0, Method.ConnectionClose(530, "NOT_ALLOWED - vhost {host} not found", 10, 40))
+            }
+        }
+        ConnectionClose(code, reason, class_id, method_id) => {
+            f.requests.push("connection.close {code}")
+            fake_send(f, 0, Method.ConnectionCloseOk)
+        }
+        ConnectionCloseOk => f.requests.push("connection.close-ok")
+        _ => f.requests.push("unexpected on 0")
+    }
+}
+
+fn stack_of(f: *Fake, name: str) -> *Stack? {
+    for s in f.stacks {
+        if s.name == name {
+            return some(s)
+        }
+    }
+    none
+}
+
+fn fake_method(f: *Fake, channel: i64, m: Method) {
+    match m {
+        ChannelOpen => {
+            f.serials += 1
+            f.lines[channel] = new(Line { id: channel, serial: f.serials, confirming: false, published: 0, held: [], next_tag: 0, unacked: [] })
+            if f.serials > 1 {
+                f.requests.push("channel.open")
+                f.answers.push("open {channel}")
+            }
+            fake_send(f, channel, Method.ChannelOpenOk)
+            return
+        }
+        ChannelCloseOk => {
+            f.requests.push("channel.close-ok")
+            return
+        }
+        _ => {}
+    }
+    match f.lines[channel] {
+        some(l) => {
+            if l.serial == 1 {
+                fake_send(f, channel, Method.BasicQosOk)
+            } else {
+                fake_line(f, l, m)
+            }
+        }
+        none => f.requests.push("frame on closed channel {channel}")
+    }
+}
+
+fn fake_line(f: *Fake, l: *Line, m: Method) {
+    match m {
+        ChannelClose(code, reason, class_id, method_id) => {
+            f.requests.push("channel.close")
+            fake_drop_line(f, l, "Closed")
+            f.answers.push("close")
+            fake_send(f, l.id, Method.ChannelCloseOk)
+        }
+        QueueDeclare(queue, passive, durable, exclusive, auto_delete, arguments) => {
+            f.requests.push("declare {queue}")
+            let s = stack_of(f, queue) ?? {
+                let made = new(Stack { name: queue, parcels: [] })
+                f.stacks.push(made)
+                made
+            }
+            let consumers = f.takers.filter(fn(k) { k.queue == queue }).len
+            f.answers.push("declare {queue} {s.parcels.len} {consumers}")
+            fake_send(f, l.id, Method.QueueDeclareOk(queue, s.parcels.len, consumers))
+        }
+        QueuePurge(queue) => {
+            f.requests.push("purge {queue}")
+            match stack_of(f, queue) {
+                some(s) => {
+                    f.answers.push("purge {s.parcels.len}")
+                    fake_send(f, l.id, Method.QueuePurgeOk(s.parcels.len))
+                    s.parcels = []
+                }
+                none => fake_refuse_call(f, l, 404, "NOT_FOUND - no queue '{queue}'")
+            }
+        }
+        QueueDelete(queue, if_unused, if_empty) => {
+            f.requests.push("delete {queue}")
+            let s = stack_of(f, queue) ?? new(Stack { name: queue, parcels: [] })
+            for k in f.takers.filter(fn(k) { k.queue == queue }) {
+                fake_end_taker(f, k)
+                fake_send(f, k.line, Method.BasicCancel(k.tag, false))
+            }
+            f.stacks = f.stacks.filter(fn(x) { x.name != queue })
+            f.answers.push("delete {s.parcels.len}")
+            fake_send(f, l.id, Method.QueueDeleteOk(s.parcels.len))
+        }
+        BasicQos(size, count, global) => {
+            f.requests.push("qos {size} {count} {global}")
+            f.answers.push("qos")
+            fake_send(f, l.id, Method.BasicQosOk)
+        }
+        BasicConsume(queue, tag, no_local, no_ack, exclusive, arguments) => {
+            f.requests.push("consume {queue} {no_ack}")
+            if stack_of(f, queue) == none {
+                fake_refuse_call(f, l, 404, "NOT_FOUND - no queue '{queue}'")
+                return
+            }
+            f.takers.push(new(Taker { line: l.id, serial: l.serial, tag, queue, no_ack }))
+            f.answers.push("consume {tag}")
+            fake_send(f, l.id, Method.BasicConsumeOk(tag))
+            fake_dispatch(f)
+        }
+        BasicCancel(tag, no_wait) => {
+            f.requests.push("cancel {tag}")
+            for k in f.takers.filter(fn(k) { k.line == l.id && k.tag == tag }) {
+                fake_end_taker(f, k)
+            }
+            f.answers.push("cancel")
+            fake_send(f, l.id, Method.BasicCancelOk(tag))
+        }
+        BasicCancelOk(tag) => f.requests.push("cancel-ok {tag}")
+        BasicGet(queue, no_ack) => {
+            f.requests.push("get {queue} {no_ack}")
+            match stack_of(f, queue) {
+                some(s) => fake_get(f, l, s, no_ack)
+                none => fake_refuse_call(f, l, 404, "NOT_FOUND - no queue '{queue}'")
+            }
+        }
+        BasicAck(tag, multiple) => {
+            f.requests.push("ack {tag} {multiple}")
+            fake_settle(f, l, tag, multiple, false)
+        }
+        BasicNack(tag, multiple, requeue) => {
+            f.requests.push("nack {tag} {multiple} {requeue}")
+            fake_settle(f, l, tag, multiple, requeue)
+        }
+        BasicReject(tag, requeue) => {
+            f.requests.push("reject {tag} {requeue}")
+            fake_settle(f, l, tag, false, requeue)
+        }
+        ConfirmSelect => {
+            f.requests.push("confirm.select")
+            l.confirming = true
+            f.answers.push("confirm")
+            fake_send(f, l.id, Method.ConfirmSelectOk)
+        }
+        _ => f.requests.push("unexpected {testing.format(m)}")
+    }
+}
+
+fn fake_get(f: *Fake, l: *Line, s: *Stack, no_ack: bool) {
+    if s.parcels.len == 0 {
+        f.answers.push("get empty")
+        fake_send(f, l.id, Method.BasicGetEmpty)
+        return
+    }
+    let p = s.parcels[0]
+    s.parcels = s.parcels[1..]
+    l.next_tag += 1
+    if !no_ack {
+        l.unacked.push(Held { tag: l.next_tag, queue: s.name, parcel: p })
+    }
+    f.answers.push("get {l.next_tag} {p.redelivered} {s.name} {s.parcels.len} {p.body}")
+    fake_content(f, l.id, Method.BasicGetOk(l.next_tag, p.redelivered, "", s.name, s.parcels.len), p)
+}
+
+fn fake_settle(f: *Fake, l: *Line, tag: i64, multiple: bool, requeue: bool) {
+    let settled = l.unacked.filter(fn(h) { h.tag == tag || (multiple && h.tag < tag) })
+    f.answers.push("ok")
+    if !l.unacked.any(fn(h) { h.tag == tag }) {
+        fake_refuse(f, l, 406, "PRECONDITION_FAILED - unknown delivery tag {tag}")
+        return
+    }
+    l.unacked = l.unacked.filter(fn(h) { !(h.tag == tag || (multiple && h.tag < tag)) })
+    if requeue {
+        fake_requeue(f, settled)
+        fake_dispatch(f)
+    }
+}
+
+fn fake_requeue(f: *Fake, held: Held[]) {
+    var i = held.len
+    for i > 0 {
+        i -= 1
+        let h = held[i]
+        match stack_of(f, h.queue) {
+            some(s) => {
+                var back = [Parcel { body: h.parcel.body, properties: h.parcel.properties, redelivered: true }]
+                for p in s.parcels {
+                    back.push(p)
+                }
+                s.parcels = back
+            }
+            none => {}
+        }
+    }
+}
+
+fn fake_end_taker(f: *Fake, k: *Taker) {
+    fake_log_delivery(f, "{k.serial} {k.tag}", "end")
+    f.takers = f.takers.filter(fn(x) { !(x.line == k.line && x.tag == k.tag) })
+}
+
+fn fake_log_delivery(f: *Fake, key: str, entry: str) {
+    var list = f.delivered[key] ?? []
+    list.push(entry)
+    f.delivered[key] = list
+}
+
+fn fake_drop_line(f: *Fake, l: *Line, why: str) {
+    f.closures[l.serial] = why
+    f.lines.delete(l.id)
+    for k in f.takers.filter(fn(x) { x.line == l.id }) {
+        fake_end_taker(f, k)
+    }
+    fake_requeue(f, l.unacked)
+    l.unacked = []
+    fake_dispatch(f)
+}
+
+fn fake_refuse_call(f: *Fake, l: *Line, code: i64, reason: str) {
+    f.answers.push("error ChannelClosed {code} {reason}")
+    fake_refuse(f, l, code, reason)
+}
+
+fn fake_refuse(f: *Fake, l: *Line, code: i64, reason: str) {
+    fake_flush(f, l)
+    fake_drop_line(f, l, "ChannelClosed {code} {reason}")
+    fake_send(f, l.id, Method.ChannelClose(code, reason, 60, 40))
+}
+
+fn fake_flush_all(f: *Fake) {
+    for id, l in f.lines {
+        fake_flush(f, l)
+    }
+}
+
+fn fake_flush(f: *Fake, l: *Line) {
+    if l.held.len == 0 {
+        return
+    }
+    if l.held.len > 1 && !l.held.any(fn(v) { !v.ok }) {
+        fake_send(f, l.id, Method.BasicAck(l.held[l.held.len - 1].seq, true))
+        for v in l.held {
+            f.verdicts["{l.serial} {v.seq}"] = "true"
+        }
+    } else {
+        var i = l.held.len
+        for i > 0 {
+            i -= 1
+            let v = l.held[i]
+            fake_send(f, l.id, if v.ok { Method.BasicAck(v.seq, false) } else { Method.BasicNack(v.seq, false, false) })
+            f.verdicts["{l.serial} {v.seq}"] = "{v.ok}"
+        }
+    }
+    l.held = []
+}
+
+fn fake_publish(f: *Fake, inc: *Incoming) {
+    let l = f.lines[inc.channel] ?? {
+        f.requests.push("frame on closed channel {inc.channel}")
+        return
+    }
+    let body = str(inc.body)
+    f.requests.push("publish {inc.exchange} {inc.key} {inc.mandatory} {body} {testing.format(inc.properties)}")
+    var seq = 0
+    if l.confirming {
+        l.published += 1
+        seq = l.published
+    }
+    f.answers.push("publish {seq}")
+    if inc.exchange != "" {
+        let reason = "NOT_FOUND - no exchange '{inc.exchange}'"
+        if seq > 0 {
+            f.verdicts["{l.serial} {seq}"] = "error ChannelClosed 404 {reason}"
+        }
+        fake_refuse(f, l, 404, reason)
+        return
+    }
+    let ok = !text.starts_with(body, "n")
+    if seq > 0 {
+        l.held.push(Verdict { seq, ok })
+    }
+    if !ok {
+        return
+    }
+    let parcel = Parcel { body, properties: inc.properties, redelivered: false }
+    match stack_of(f, inc.key) {
+        some(s) => {
+            s.parcels.push(parcel)
+            fake_dispatch(f)
+        }
+        none => {
+            if inc.mandatory {
+                var list = f.returned[l.serial] ?? []
+                list.push("return 312 NO_ROUTE  {inc.key} {body}")
+                f.returned[l.serial] = list
+                fake_content(f, l.id, Method.BasicReturn(312, "NO_ROUTE", "", inc.key), parcel)
+            }
+        }
+    }
+}
+
+fn fake_dispatch(f: *Fake) {
+    for s in f.stacks {
+        for s.parcels.len > 0 {
+            let k = f.takers.filter(fn(x) { x.queue == s.name })
+            if k.len == 0 {
+                break
+            }
+            let taker = k[0]
+            let l = f.lines[taker.line] ?? break
+            let p = s.parcels[0]
+            s.parcels = s.parcels[1..]
+            l.next_tag += 1
+            if !taker.no_ack {
+                l.unacked.push(Held { tag: l.next_tag, queue: s.name, parcel: p })
+            }
+            fake_log_delivery(f, "{taker.serial} {taker.tag}", "deliver {l.next_tag} {p.redelivered} {s.name} {p.body} {testing.format(p.properties)}")
+            fake_content(f, l.id, Method.BasicDeliver(taker.tag, l.next_tag, p.redelivered, "", s.name), p)
+        }
+    }
+}
+
+fn random_body(mut r: rand.Rng) -> str {
+    match rand.below(mut r, 6) {
+        0 => "n{rand.below(mut r, 100)}"
+        3 => "n{rand.below(mut r, 100)}"
+        1 => text.repeat("b", rand.between(mut r, 4000, 9000))
+        2 => ""
+        _ => "m{rand.below(mut r, 100)}"
+    }
+}
+
+enum Act {
+    Open(slot: i64)
+    Shut(slot: i64)
+    Declare(slot: i64, queue: str)
+    Purge(slot: i64, queue: str)
+    Remove(slot: i64, queue: str)
+    Send(slot: i64, exchange: str, key: str, body: str, mandatory: bool, priority: i64)
+    Fetch(slot: i64, queue: str, no_ack: bool)
+    Take(slot: i64, queue: str, tag: str, no_ack: bool)
+    Stop(which: i64)
+    Settle(which: i64, how: i64, requeue: bool)
+    Confirms(slot: i64)
+    Prefetch(slot: i64, count: i64, size: i64, global: bool)
+}
+
+fn random_act(mut r: rand.Rng) -> Act {
+    let slot = rand.below(mut r, 2)
+    let queue = rand.pick(mut r, ["q1", "q2", "q1", "q2", "q3"]) ?? "q1"
+    match rand.below(mut r, 24) {
+        0 => Act.Open(slot)
+        1 => Act.Shut(slot)
+        2 => Act.Declare(slot, queue)
+        3 => Act.Purge(slot, queue)
+        4 => Act.Remove(slot, queue)
+        5 => Act.Fetch(slot, queue, rand.chance(mut r, 0.3))
+        6 => Act.Fetch(slot, queue, rand.chance(mut r, 0.3))
+        7 => Act.Take(slot, queue, rand.pick(mut r, ["", "c1", "c2"]) ?? "", rand.chance(mut r, 0.3))
+        8 => Act.Take(slot, queue, rand.pick(mut r, ["", "c1", "c2"]) ?? "", rand.chance(mut r, 0.3))
+        9 => Act.Stop(rand.below(mut r, 4))
+        10 => Act.Settle(rand.below(mut r, 4), rand.below(mut r, 5), rand.chance(mut r, 0.5))
+        11 => Act.Settle(rand.below(mut r, 4), rand.below(mut r, 5), rand.chance(mut r, 0.5))
+        12 => Act.Settle(rand.below(mut r, 4), rand.below(mut r, 5), rand.chance(mut r, 0.5))
+        13 => Act.Confirms(slot)
+        14 => Act.Prefetch(slot, rand.pick(mut r, [-1, 0, 10, 65535, 65536]) ?? 0, rand.pick(mut r, [-1, 0, 4096]) ?? 0, rand.chance(mut r, 0.5))
+        15 => Act.Open(slot)
+        _ => Act.Send(slot, if rand.chance(mut r, 0.05) { "missing" } else { "" }, queue, random_body(mut r), rand.chance(mut r, 0.5), rand.below(mut r, 10))
+    }
+}
+
+struct Opened {
+    channel: Channel
+    serial: i64
+}
+
+struct Taken {
+    consumer: Consumer
+    serial: i64
+    queue: str
+    live: bool
+}
+
+struct Unsettled {
+    delivery: Delivery
+    serial: i64
+}
+
+struct Outstanding {
+    channel: Channel
+    serial: i64
+    seq: i64
+}
+
+struct Session {
+    fake: *Fake
+    barrier: Channel
+    slots: i64[]
+    opened: Opened[]
+    serials: i64
+    takens: Taken[]
+    unsettled: Unsettled[]
+    outstanding: Outstanding[]
+    seen_deliveries: [str: str[]]
+    seen_returns: [i64: str[]]
+}
+
+struct Done {
+    outcome: str
+    local: str
+    want: str[]
+}
+
+fn skipped() -> Done {
+    Done { outcome: "skip", local: "skip", want: [] }
+}
+
+fn closure_of(s: *Session, serial: i64) -> str? {
+    sync.lock(s.fake.gate)
+    let why = s.fake.closures[serial]
+    sync.unlock(s.fake.gate)
+    why
+}
+
+fn queue_known(s: *Session, queue: str) -> bool {
+    sync.lock(s.fake.gate)
+    let known = stack_of(s.fake, queue) != none
+    sync.unlock(s.fake.gate)
+    known
+}
+
+fn lowest_free(s: *Session) -> i64 {
+    sync.lock(s.fake.gate)
+    var id = 1
+    for s.fake.lines[id] != none {
+        id += 1
+    }
+    sync.unlock(s.fake.gate)
+    id
+}
+
+fn failed_with(e: Error) -> str {
+    "error {label(e)}"
+}
+
+fn refusal(why: str?) -> str {
+    match why {
+        some(w) => "error {w}"
+        none => "answered"
+    }
+}
+
+fn requested(why: str?, sent: str[]) -> str[] {
+    if why == none { sent } else { [] }
+}
+
+fn closing_after(s: *Session, queue: str, sent: str) -> str[] {
+    if queue_known(s, queue) { [sent] } else { [sent, "channel.close-ok"] }
+}
+
+fn open_in(s: *Session, conn: Connection, slot: i64) -> Done {
+    let want_id = lowest_free(s)
+    let ch = open_channel(conn) catch {
+        e => return Done { outcome: failed_with(e), local: "answered", want: ["channel.open"] }
+    }
+    s.serials += 1
+    s.slots[slot] = s.opened.len
+    s.opened.push(Opened { channel: ch, serial: s.serials })
+    let shown = if ch.id == want_id { "open {ch.id}" } else { "open {ch.id} instead of {want_id}" }
+    Done { outcome: shown, local: "answered", want: ["channel.open"] }
+}
+
+fn closed_outcome(ch: Channel) -> str {
+    close_channel(ch) catch {
+        e => return failed_with(e)
+    }
+    "close"
+}
+
+fn perform(s: *Session, conn: Connection, a: Act) -> Done {
+    match a {
+        Open(slot) => return open_in(s, conn, slot)
+        Stop(which) => return stop_one(s, which)
+        Settle(which, how, requeue) => return settle_one(s, which, how, requeue)
+        _ => {}
+    }
+    let slot = match a {
+        Shut(n) => n
+        Declare(n, q) => n
+        Purge(n, q) => n
+        Remove(n, q) => n
+        Send(n, x, k, b, m, p) => n
+        Fetch(n, q, na) => n
+        Take(n, q, tag, na) => n
+        Confirms(n) => n
+        Prefetch(n, c, z, g) => n
+        _ => 0
+    }
+    if s.slots[slot] < 0 {
+        return skipped()
+    }
+    let o = s.opened[s.slots[slot]]
+    let why = closure_of(s, o.serial)
+    match a {
+        Shut(n) => {
+            Done { outcome: closed_outcome(o.channel), local: "close", want: requested(why, ["channel.close"]) }
+        }
+        Declare(n, queue) => {
+            let info = declare_queue(o.channel, queue, QueueOptions {}) catch {
+                e => return Done { outcome: failed_with(e), local: refusal(why), want: requested(why, ["declare {queue}"]) }
+            }
+            Done { outcome: "declare {info.name} {info.messages} {info.consumers}", local: refusal(why), want: requested(why, ["declare {queue}"]) }
+        }
+        Purge(n, queue) => {
+            let want = requested(why, closing_after(s, queue, "purge {queue}"))
+            let count = purge_queue(o.channel, queue) catch {
+                e => return Done { outcome: failed_with(e), local: refusal(why), want }
+            }
+            Done { outcome: "purge {count}", local: refusal(why), want }
+        }
+        Remove(n, queue) => {
+            var sent = ["delete {queue}"]
+            for t in s.takens {
+                if t.live && t.queue == queue {
+                    sent.push("cancel-ok {t.consumer.tag}")
+                }
+            }
+            let want = requested(why, sent)
+            let count = delete_queue(o.channel, queue, false, false) catch {
+                e => return Done { outcome: failed_with(e), local: refusal(why), want }
+            }
+            Done { outcome: "delete {count}", local: refusal(why), want }
+        }
+        Send(n, exchange, key, body, mandatory, priority) => {
+            let properties = Properties { priority }
+            var sent = ["publish {exchange} {key} {mandatory} {body} {testing.format(properties)}"]
+            if exchange != "" {
+                sent.push("channel.close-ok")
+            }
+            let want = requested(why, sent)
+            let seq = publish(o.channel, exchange, key, bytes(body), PublishOptions { properties, mandatory }) catch {
+                e => return Done { outcome: failed_with(e), local: refusal(why), want }
+            }
+            if seq > 0 {
+                s.outstanding.push(Outstanding { channel: o.channel, serial: o.serial, seq })
+            }
+            Done { outcome: "publish {seq}", local: refusal(why), want }
+        }
+        Fetch(n, queue, no_ack) => {
+            let want = requested(why, closing_after(s, queue, "get {queue} {no_ack}"))
+            let got = get(o.channel, queue, no_ack) catch {
+                e => return Done { outcome: failed_with(e), local: refusal(why), want }
+            }
+            match got {
+                some(d) => {
+                    if !no_ack {
+                        s.unsettled.push(Unsettled { delivery: d, serial: o.serial })
+                    }
+                    Done { outcome: "get {d.delivery_tag} {d.redelivered} {d.routing_key} {d.remaining} {str(d.body)}", local: refusal(why), want }
+                }
+                none => Done { outcome: "get empty", local: refusal(why), want }
+            }
+        }
+        Take(n, queue, tag, no_ack) => {
+            let taken = tag.len > 0 && s.takens.any(fn(t) { t.live && t.serial == o.serial && t.consumer.tag == tag })
+            let local = if why != none { refusal(why) } else if taken { "error Argument" } else { "answered" }
+            let want = if why != none || taken { [] } else { closing_after(s, queue, "consume {queue} {no_ack}") }
+            let cn = consume(o.channel, queue, ConsumeOptions { tag, no_ack }) catch {
+                e => return Done { outcome: failed_with(e), local, want }
+            }
+            s.takens.push(Taken { consumer: cn, serial: o.serial, queue, live: true })
+            let named = tag.len == 0 || cn.tag == tag
+            Done { outcome: if named { "consume {cn.tag}" } else { "consume {cn.tag} instead of {tag}" }, local, want }
+        }
+        Confirms(n) => {
+            let want = requested(why, ["confirm.select"])
+            confirm_mode(o.channel) catch {
+                e => return Done { outcome: failed_with(e), local: refusal(why), want }
+            }
+            Done { outcome: "confirm", local: refusal(why), want }
+        }
+        Prefetch(n, count, size, global) => {
+            let wrong = count < 0 || count > 65535 || size < 0
+            let local = if wrong { "error Argument" } else { refusal(why) }
+            let want = if wrong { [] } else { requested(why, ["qos {size} {count} {global}"]) }
+            qos(o.channel, count, size, global) catch {
+                e => return Done { outcome: failed_with(e), local, want }
+            }
+            Done { outcome: "qos", local, want }
+        }
+        _ => skipped()
+    }
+}
+
+fn stop_one(s: *Session, which: i64) -> Done {
+    var live: i64[] = []
+    for i, t in s.takens {
+        if t.live {
+            live.push(i)
+        }
+    }
+    if live.len == 0 {
+        return skipped()
+    }
+    let t = s.takens[live[which % live.len]]
+    let want = ["cancel {t.consumer.tag}"]
+    cancel(t.consumer) catch {
+        e => return Done { outcome: failed_with(e), local: "answered", want }
+    }
+    Done { outcome: "cancel", local: "answered", want }
+}
+
+fn settle_one(s: *Session, which: i64, how: i64, requeue: bool) -> Done {
+    if s.unsettled.len == 0 {
+        return skipped()
+    }
+    let u = s.unsettled[which % s.unsettled.len]
+    let d = u.delivery
+    let why = closure_of(s, u.serial)
+    let through = how == 1 || how == 3
+    s.unsettled = s.unsettled.filter(fn(x) { !(x.serial == u.serial && (x.delivery.delivery_tag == d.delivery_tag || (through && x.delivery.delivery_tag < d.delivery_tag))) })
+    let sent = match how {
+        0 => "ack {d.delivery_tag} false"
+        1 => "ack {d.delivery_tag} true"
+        2 => "nack {d.delivery_tag} false {requeue}"
+        3 => "nack {d.delivery_tag} true {requeue}"
+        _ => "reject {d.delivery_tag} {requeue}"
+    }
+    let want = requested(why, [sent])
+    let done = Done { outcome: "ok", local: refusal(why), want }
+    match how {
+        0 => ack(d) catch {
+            e => return Done { outcome: failed_with(e), local: refusal(why), want }
+        }
+        1 => ack_through(d) catch {
+            e => return Done { outcome: failed_with(e), local: refusal(why), want }
+        }
+        2 => nack(d, requeue) catch {
+            e => return Done { outcome: failed_with(e), local: refusal(why), want }
+        }
+        3 => nack_through(d, requeue) catch {
+            e => return Done { outcome: failed_with(e), local: refusal(why), want }
+        }
+        _ => reject(d, requeue) catch {
+            e => return Done { outcome: failed_with(e), local: refusal(why), want }
+        }
+    }
+    done
+}
+
+fn client_closed(ch: Channel) -> bool {
+    sync.lock(ch.state.link.sgate)
+    let closed = ch.state.closed
+    sync.unlock(ch.state.link.sgate)
+    closed
+}
+
+fn confirm_ready(ch: Channel, seq: i64) -> bool {
+    sync.lock(ch.state.link.sgate)
+    let ready = ch.state.closed || match ch.state.confirms[seq] {
+        some(cf) => cf.resolved
+        none => true
+    }
+    sync.unlock(ch.state.link.sgate)
+    ready
+}
+
+fn drain_consumer(s: *Session, i: i64) {
+    let t = s.takens[i]
+    let key = "{t.serial} {t.consumer.tag}"
+    var seen = s.seen_deliveries[key] ?? []
+    for {
+        let got = select {
+            v = <-t.consumer.deliveries => v
+            else => break
+        }
+        match got {
+            some(d) => {
+                seen.push("deliver {d.consumer_tag} {d.delivery_tag} {d.redelivered} {d.exchange}{d.routing_key} {str(d.body)} {testing.format(d.properties)}")
+                if !t.consumer.state.no_ack {
+                    s.unsettled.push(Unsettled { delivery: d, serial: t.serial })
+                }
+            }
+            none => {
+                seen.push("end")
+                s.takens[i].live = false
+                break
+            }
+        }
+    }
+    s.seen_deliveries[key] = seen
+}
+
+fn drain_returns(s: *Session, o: Opened) {
+    var seen = s.seen_returns[o.serial] ?? []
+    for {
+        let got = select {
+            v = <-o.channel.returns => v
+            else => break
+        }
+        match got {
+            some(r) => seen.push("return {r.code} {r.text} {r.exchange} {r.routing_key} {str(r.body)}")
+            none => break
+        }
+    }
+    s.seen_returns[o.serial] = seen
+}
+
+fn expected_delivery(f: *Fake, t: Taken) -> str {
+    var out: str[] = []
+    for entry in f.delivered["{t.serial} {t.consumer.tag}"] ?? [] {
+        out.push(if text.starts_with(entry, "deliver ") { "deliver {t.consumer.tag} {entry[8..]}" } else { entry })
+    }
+    text.join(out, "\n")
+}
+
+fn claim(o: Outstanding) -> str {
+    let acked = wait_confirm(o.channel, o.seq, 0) catch {
+        e => return "{o.serial} {o.seq} {failed_with(e)}"
+    }
+    "{o.serial} {o.seq} {acked}"
+}
+
+fn observed_agree(s: *Session) -> bool {
+    for i in 0..s.takens.len {
+        if s.takens[i].live {
+            drain_consumer(s, i)
+        }
+    }
+    for o in s.opened {
+        drain_returns(s, o)
+    }
+    var verdicts: str[] = []
+    var claimed: Outstanding[] = []
+    var kept: Outstanding[] = []
+    for o in s.outstanding {
+        sync.lock(s.fake.gate)
+        let known = s.fake.verdicts["{o.serial} {o.seq}"] != none
+        sync.unlock(s.fake.gate)
+        if confirm_ready(o.channel, o.seq) != known {
+            return false
+        }
+        if known {
+            verdicts.push(claim(o))
+            claimed.push(o)
+        } else {
+            kept.push(o)
+        }
+    }
+    sync.lock(s.fake.gate)
+    var same = true
+    for t in s.takens {
+        if text.join(s.seen_deliveries["{t.serial} {t.consumer.tag}"] ?? [], "\n") != expected_delivery(s.fake, t) {
+            same = false
+        }
+    }
+    for o in s.opened {
+        if text.join(s.seen_returns[o.serial] ?? [], "\n") != text.join(s.fake.returned[o.serial] ?? [], "\n") {
+            same = false
+        }
+        if client_closed(o.channel) != (s.fake.closures[o.serial] != none) {
+            same = false
+        }
+    }
+    for i, o in claimed {
+        let fake_says = s.fake.verdicts["{o.serial} {o.seq}"] ?? "missing"
+        if verdicts[i] != "{o.serial} {o.seq} {fake_says}" {
+            same = false
+        }
+    }
+    sync.unlock(s.fake.gate)
+    s.outstanding = kept
+    same
+}
+
+fn step_agrees(s: *Session, conn: Connection, a: Act) -> bool {
+    sync.lock(s.fake.gate)
+    s.fake.answers = []
+    s.fake.requests = []
+    sync.unlock(s.fake.gate)
+    let done = perform(s, conn, a)
+    qos(s.barrier, 0, 0, false) catch {
+        _ => return false
+    }
+    sync.lock(s.fake.gate)
+    let answers = s.fake.answers
+    let requests = text.join(s.fake.requests, "\n")
+    sync.unlock(s.fake.gate)
+    if answers.len > 1 {
+        return false
+    }
+    let expected = if answers.len == 1 { answers[0] } else { done.local }
+    if done.outcome != "skip" && done.outcome != expected {
+        return false
+    }
+    requests == text.join(done.want, "\n") && observed_agree(s)
+}
+
+fn standard_offer() -> Offer {
+    Offer { mechanisms: "PLAIN AMQPLAIN", channel_max: 2047, frame_max: 4096, heartbeat: 0, refuse: false, vhost: "/" }
+}
+
+fn session_agrees(acts: Act[]) -> bool {
+    let f = new_fake(standard_offer())
+    using conn = connect_stream(fake_stream(f), Options { heartbeat: 0, call_timeout: 0, buffer: 1024 }) catch {
+        _ => return false
+    }
+    let barrier = open_channel(conn) catch {
+        _ => return false
+    }
+    let s = new(Session { fake: f, barrier, slots: [-1, -1], opened: [], serials: 1, takens: [], unsettled: [], outstanding: [], seen_deliveries: [:], seen_returns: [:] })
+    if !step_agrees(s, conn, Act.Open(0)) {
+        return false
+    }
+    var opening = [Act.Open(1), Act.Declare(0, "q1"), Act.Declare(1, "q2")]
+    if acts.len % 2 == 0 {
+        opening.push(Act.Confirms(0))
+    }
+    for a in opening {
+        if !step_agrees(s, conn, a) {
+            return false
+        }
+    }
+    for a in acts {
+        if !step_agrees(s, conn, a) {
+            return false
+        }
+    }
+    true
+}
+
+fn test_a_client_session_agrees_with_a_model_of_the_broker(t: *testing.T) {
+    let _ = t.check_commands(300, 331, 14, random_act, session_agrees)
+}
+
+
+struct Greeting {
+    options: Options
+    offer: Offer
+}
+
+fn random_greeting(mut r: rand.Rng) -> Greeting {
+    var o = Options {
+        username: rand.pick(mut r, ["guest", "u", "ü"]) ?? "guest"
+        password: rand.pick(mut r, ["guest", "p", ""]) ?? "guest"
+        virtual_host: rand.pick(mut r, ["/", "v"]) ?? "/"
+        mechanism: rand.pick(mut r, [Mechanism.Plain, Mechanism.AmqPlain, Mechanism.External]) ?? Mechanism.Plain
+        name: rand.pick(mut r, ["", "app"]) ?? ""
+        properties: if rand.chance(mut r, 0.5) { [] } else { [Field { name: "x-a", value: Value.Int(rand.below(mut r, 9)) }] }
+        heartbeat: 0
+        call_timeout: 0
+    }
+    if rand.chance(mut r, 0.9) {
+        o.heartbeat = rand.pick(mut r, [0, 0, 60, 600, 65535]) ?? 0
+        o.frame_max = rand.pick(mut r, [0, 4096, 131072, 1000000, 4294967295]) ?? 0
+        o.channel_max = rand.pick(mut r, [0, 1, 2047, 65535]) ?? 0
+    } else {
+        match rand.below(mut r, 4) {
+            0 => {
+                o.heartbeat = rand.pick(mut r, [-1, 65536]) ?? -1
+            }
+            1 => {
+                o.frame_max = rand.pick(mut r, [1, 4095, 4294967296]) ?? 1
+            }
+            2 => {
+                o.channel_max = rand.pick(mut r, [-1, 65536]) ?? -1
+            }
+            _ => {
+                o.buffer = 0
+            }
+        }
+    }
+    let offer = Offer {
+        mechanisms: rand.pick(mut r, ["PLAIN AMQPLAIN", "AMQPLAIN", "PLAIN EXTERNAL", "EXTERNAL", ""]) ?? ""
+        channel_max: rand.pick(mut r, [0, 1, 2047, 65535]) ?? 0
+        frame_max: rand.pick(mut r, [0, 4095, 4096, 131072, 1000000]) ?? 0
+        heartbeat: rand.pick(mut r, [0, 60, 580]) ?? 0
+        refuse: rand.chance(mut r, 0.15)
+        vhost: rand.pick(mut r, ["/", "/", "v"]) ?? "/"
+    }
+    Greeting { options: o, offer }
+}
+
+fn within(n: i64, low: i64, high: i64) -> bool {
+    n >= low && n <= high
+}
+
+fn smaller_nonzero(a: i64, b: i64) -> i64 {
+    if a == 0 || (b != 0 && b < a) { b } else { a }
+}
+
+fn greeting_model(g: Greeting) -> str {
+    let o = g.options
+    let sane = within(o.channel_max, 0, 65535) && within(o.heartbeat, 0, 65535) && (o.frame_max == 0 || within(o.frame_max, 4096, 4294967295)) && o.buffer >= 1
+    if !sane {
+        return "error Argument"
+    }
+    let wanted = match o.mechanism {
+        Plain => "PLAIN"
+        AmqPlain => "AMQPLAIN"
+        External => "EXTERNAL"
+    }
+    if !text.fields(g.offer.mechanisms).any(fn(m) { m == wanted }) {
+        return "error Unsupported"
+    }
+    if g.offer.refuse {
+        return "error Auth ACCESS_REFUSED - Login was refused"
+    }
+    var channels = smaller_nonzero(o.channel_max, g.offer.channel_max)
+    if channels == 0 {
+        channels = 65535
+    }
+    var frames = smaller_nonzero(o.frame_max, g.offer.frame_max)
+    if frames == 0 {
+        frames = 131072
+    }
+    if frames < 4096 {
+        return "error Protocol"
+    }
+    let beat = if o.heartbeat == 0 { 0 } else { smaller_nonzero(o.heartbeat, g.offer.heartbeat) }
+    if o.virtual_host != g.offer.vhost {
+        return "error ConnectionClosed 530 NOT_ALLOWED - vhost {o.virtual_host} not found"
+    }
+    "ok {channels} {frames} {beat}"
+}
+
+fn credentials_sent(o: Options, response: u8[]) -> bool {
+    match o.mechanism {
+        Plain => str(response) == "\0{o.username}\0{o.password}"
+        AmqPlain => {
+            let fields = decode_fields(response) catch {
+                _ => return false
+            }
+            testing.format(fields) == testing.format([Field { name: "LOGIN", value: Value.Str(o.username) }, Field { name: "PASSWORD", value: Value.Str(o.password) }])
+        }
+        External => response.len == 0
+    }
+}
+
+fn announced(o: Options, properties: Field[]) -> bool {
+    let capabilities = match find(properties, "capabilities") ?? Value.Void {
+        Table(fields) => fields
+        _ => return false
+    }
+    let named = match find(properties, "connection_name") {
+        some(v) => o.name.len > 0 && testing.format(v) == testing.format(Value.Str(o.name))
+        none => o.name.len == 0
+    }
+    let tail = properties[properties.len - o.properties.len..]
+    capabilities.len > 0 && !capabilities.any(fn(c) { testing.format(c.value) != testing.format(Value.Bool(true)) }) && named && testing.format(tail) == testing.format(o.properties) && find(properties, "product") != none
+}
+
+fn handshake_seen(f: *Fake, g: Greeting, outcome: str) -> bool {
+    if outcome == "error Argument" {
+        return f.greeting == none
+    }
+    let hello = f.greeting ?? return false
+    if str(hello) != "AMQP\0\0\x09\x01" {
+        return false
+    }
+    if outcome == "error Unsupported" {
+        return f.start_ok == none
+    }
+    let start = match f.start_ok ?? Method.ConnectionOpenOk {
+        ConnectionStartOk(properties, mechanism, response, locale) => credentials_sent(g.options, response) && announced(g.options, properties) && locale == "en_US"
+        _ => false
+    }
+    if !start || !text.starts_with(outcome, "ok") {
+        return start
+    }
+    let parts = text.split(outcome, ' ')
+    let agreed_tune = Method.ConnectionTuneOk(text.parse_int(parts[1]) or -1, text.parse_int(parts[2]) or -1, text.parse_int(parts[3]) or -1)
+    testing.format(f.tune_ok ?? Method.ConnectionOpenOk) == testing.format(agreed_tune)
+}
+
+fn greeting_agrees(g: Greeting) -> bool {
+    let f = new_fake(g.offer)
+    let want = greeting_model(g)
+    using c = connect_stream(fake_stream(f), g.options) catch {
+        e => {
+            sync.lock(f.gate)
+            let seen = handshake_seen(f, g, want)
+            sync.unlock(f.gate)
+            return failed_with(e) == want && seen
+        }
+    }
+    let got = "ok {channel_limit(c)} {frame_limit(c)} {heartbeat_interval(c)} {testing.format(server_properties(c))}"
+    close_connection(c)
+    sync.lock(f.gate)
+    let seen = handshake_seen(f, g, want) && (f.opened ?? "") == g.options.virtual_host && text.join(f.requests, ",") == "connection.close 200"
+    sync.unlock(f.gate)
+    got == "{want} {testing.format([Field { name: "product", value: Value.Str("fake") }])}" && seen
+}
+
+fn test_a_handshake_agrees_the_smaller_limits_and_sends_the_credentials(t: *testing.T) {
+    let _ = t.check_property(400, 332, random_greeting, greeting_agrees)
+}

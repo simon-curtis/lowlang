@@ -1,0 +1,704 @@
+import std/crypto/md5
+import std/io
+import std/rand
+import std/sql
+import std/testing
+import std/text
+
+struct FakeStatement {
+    query: str
+    oids: i64[]
+}
+
+struct Cell {
+    present: bool
+    text: str
+}
+
+struct FakePortal {
+    oids: i64[]
+    cells: Cell[]
+}
+
+struct Fake {
+    inbox: u8[]
+    outbox: u8[]
+    started: bool
+    method: i64
+    user: str
+    password: str
+    closed: bool
+    statements: [str: FakeStatement]
+    portal: FakePortal
+    skipping: bool
+    pending: u8[]
+    script: u8[]
+    fatal_next: bool
+    received: i64
+    startup_style: bool
+}
+
+fn new_fake(method: i64, password: str) -> *Fake {
+    new(Fake { inbox: [], outbox: [], started: false, method, user: "", password, closed: false, statements: [:], portal: FakePortal { oids: [], cells: [] }, skipping: false, pending: [], script: [], fatal_next: false, received: 0, startup_style: true })
+}
+
+fn put32(mut b: u8[], n: i64) {
+    b.push(u8((n >> 24) & 0xFF))
+    b.push(u8((n >> 16) & 0xFF))
+    b.push(u8((n >> 8) & 0xFF))
+    b.push(u8(n & 0xFF))
+}
+
+fn put16(mut b: u8[], n: i64) {
+    b.push(u8((n >> 8) & 0xFF))
+    b.push(u8(n & 0xFF))
+}
+
+fn put_z(mut b: u8[], s: str) {
+    for i in 0..s.len {
+        b.push(s[i])
+    }
+    b.push(0)
+}
+
+fn server_message(mut out: u8[], kind: u8, body: u8[]) {
+    out.push(kind)
+    put32(mut out, body.len + 4)
+    for x in body {
+        out.push(x)
+    }
+}
+
+fn status_message(mut out: u8[], name: str, value: str) {
+    var b: u8[] = []
+    put_z(mut b, name)
+    put_z(mut b, value)
+    server_message(mut out, 'S', b)
+}
+
+fn report_message(mut out: u8[], kind: u8, severity: str, code: str) {
+    var b: u8[] = []
+    b.push('S')
+    put_z(mut b, severity)
+    b.push('V')
+    put_z(mut b, severity)
+    b.push('C')
+    put_z(mut b, code)
+    b.push('M')
+    put_z(mut b, "message {code}")
+    b.push(0)
+    server_message(mut out, kind, b)
+}
+
+fn ready_message(mut out: u8[]) {
+    server_message(mut out, 'Z', [u8('I')])
+}
+
+fn columns_message(mut out: u8[], oids: i64[]) {
+    var b: u8[] = []
+    put16(mut b, oids.len)
+    for i, oid in oids {
+        put_z(mut b, "c{i}")
+        put32(mut b, 0)
+        put16(mut b, 0)
+        put32(mut b, oid)
+        put16(mut b, 8)
+        put32(mut b, -1)
+        put16(mut b, 0)
+    }
+    server_message(mut out, 'T', b)
+}
+
+fn row_message(mut out: u8[], cells: Cell[]) {
+    var b: u8[] = []
+    put16(mut b, cells.len)
+    for c in cells {
+        if c.present {
+            put32(mut b, c.text.len)
+            for i in 0..c.text.len {
+                b.push(c.text[i])
+            }
+        } else {
+            put32(mut b, -1)
+        }
+    }
+    server_message(mut out, 'D', b)
+}
+
+fn complete_message(mut out: u8[], tag: str) {
+    var b: u8[] = []
+    put_z(mut b, tag)
+    server_message(mut out, 'C', b)
+}
+
+struct Cursor {
+    data: u8[]
+    at: i64
+}
+
+fn get32(c: *Cursor) -> i64 {
+    var v = 0
+    for _ in 0..4 {
+        v = v * 256 + i64(c.data[c.at])
+        c.at += 1
+    }
+    if v >= 0x80000000 { v - 0x100000000 } else { v }
+}
+
+fn get16(c: *Cursor) -> i64 {
+    let v = i64(c.data[c.at]) * 256 + i64(c.data[c.at + 1])
+    c.at += 2
+    v
+}
+
+fn get_z(c: *Cursor) -> str {
+    let start = c.at
+    for c.data[c.at] != 0 {
+        c.at += 1
+    }
+    c.at += 1
+    str(c.data[start..c.at - 1])
+}
+
+fn inferred_oid(query: str) -> i64 {
+    if text.ends_with(query, "B") { 20 } else { 25 }
+}
+
+fn effective_oids(s: FakeStatement, count: i64) -> i64[] {
+    var out: i64[] = []
+    for i in 0..count {
+        let declared = if i < s.oids.len { s.oids[i] } else { 0 }
+        out.push(if declared != 0 { declared } else { inferred_oid(s.query) })
+    }
+    out
+}
+
+fn md5_hex(data: u8[]) -> str {
+    text.encode_hex(md5.sum(data))
+}
+
+fn authenticated(f: *Fake) {
+    server_message(mut f.outbox, 'R', [0, 0, 0, 0])
+    status_message(mut f.outbox, "server_version", "16.0")
+    if f.startup_style {
+        status_message(mut f.outbox, "DateStyle", "ISO, MDY")
+    }
+    var key: u8[] = []
+    put32(mut key, 4242)
+    put32(mut key, 99)
+    server_message(mut f.outbox, 'K', key)
+    ready_message(mut f.outbox)
+}
+
+fn fake_startup(f: *Fake, body: u8[]) {
+    let c = new(Cursor { data: body, at: 8 })
+    for c.data[c.at] != 0 {
+        let key = get_z(c)
+        let value = get_z(c)
+        if key == "user" {
+            f.user = value
+        }
+    }
+    match f.method {
+        0 => authenticated(f)
+        3 => server_message(mut f.outbox, 'R', [0, 0, 0, 3])
+        _ => server_message(mut f.outbox, 'R', [0, 0, 0, 5, 7, 8, 9, 10])
+    }
+}
+
+fn fake_password(f: *Fake, body: u8[]) {
+    let c = new(Cursor { data: body, at: 0 })
+    let given = get_z(c)
+    var salted = bytes(md5_hex(bytes("{f.password}{f.user}")))
+    for x in [7, 8, 9, 10] {
+        salted.push(u8(x))
+    }
+    let want = if f.method == 3 { f.password } else { "md5{md5_hex(salted)}" }
+    if given == want {
+        authenticated(f)
+    } else {
+        report_message(mut f.outbox, 'E', "FATAL", "28P01")
+        f.closed = true
+    }
+}
+
+fn fake_query(f: *Fake) {
+    if f.fatal_next {
+        f.fatal_next = false
+        report_message(mut f.outbox, 'E', "FATAL", "57P01")
+        f.closed = true
+        return
+    }
+    for x in f.script {
+        f.outbox.push(x)
+    }
+    f.script = []
+    ready_message(mut f.outbox)
+}
+
+fn fake_bind(f: *Fake, c: *Cursor) {
+    let _ = get_z(c)
+    let name = get_z(c)
+    let formats = get16(c)
+    c.at += formats * 2
+    let n = get16(c)
+    var cells: Cell[] = []
+    for _ in 0..n {
+        let size = get32(c)
+        if size < 0 {
+            cells.push(Cell { present: false, text: "" })
+        } else {
+            cells.push(Cell { present: true, text: str(c.data[c.at..c.at + size]) })
+            c.at += size
+        }
+    }
+    match f.statements[name] {
+        some(s) => {
+            f.portal = FakePortal { oids: effective_oids(s, n), cells }
+            server_message(mut f.outbox, '2', [])
+        }
+        none => {
+            report_message(mut f.outbox, 'E', "ERROR", "26000")
+            f.skipping = true
+        }
+    }
+}
+
+fn fake_extended(f: *Fake, kind: u8, body: u8[]) {
+    let c = new(Cursor { data: body, at: 0 })
+    if kind == 'S' {
+        f.skipping = false
+        ready_message(mut f.outbox)
+        return
+    }
+    if f.skipping || kind == 'H' {
+        return
+    }
+    if kind == 'P' {
+        let name = get_z(c)
+        let query = get_z(c)
+        var oids: i64[] = []
+        for _ in 0..get16(c) {
+            oids.push(get32(c))
+        }
+        f.statements[name] = FakeStatement { query, oids }
+        server_message(mut f.outbox, '1', [])
+    } else if kind == 'B' {
+        fake_bind(f, c)
+    } else if kind == 'D' {
+        let what = c.data[0]
+        c.at = 1
+        let name = get_z(c)
+        if what == 'S' {
+            let s = f.statements[name] ?? FakeStatement { query: "", oids: [] }
+            var b: u8[] = []
+            put16(mut b, s.oids.len)
+            for oid in effective_oids(s, s.oids.len) {
+                put32(mut b, oid)
+            }
+            server_message(mut f.outbox, 't', b)
+            server_message(mut f.outbox, 'n', [])
+        } else {
+            columns_message(mut f.outbox, f.portal.oids)
+        }
+    } else if kind == 'E' {
+        row_message(mut f.outbox, f.portal.cells)
+        complete_message(mut f.outbox, "SELECT 1")
+    } else if kind == 'C' {
+        c.at = 1
+        f.statements.delete(get_z(c))
+        server_message(mut f.outbox, '3', [])
+    }
+}
+
+fn fake_handle(f: *Fake, kind: u8, body: u8[]) {
+    f.received += 1
+    if kind == 'p' {
+        fake_password(f, body)
+        return
+    }
+    if kind == 'X' {
+        f.closed = true
+        return
+    }
+    for x in f.pending {
+        f.outbox.push(x)
+    }
+    f.pending = []
+    if kind == 'Q' {
+        fake_query(f)
+    } else {
+        fake_extended(f, kind, body)
+    }
+}
+
+fn fake_drain(f: *Fake) {
+    for !f.closed {
+        if !f.started {
+            if f.inbox.len < 4 {
+                return
+            }
+            let size = (i64(f.inbox[0]) << 24) + (i64(f.inbox[1]) << 16) + (i64(f.inbox[2]) << 8) + i64(f.inbox[3])
+            if f.inbox.len < size {
+                return
+            }
+            f.started = true
+            fake_startup(f, f.inbox[..size])
+            f.inbox = f.inbox[size..]
+            continue
+        }
+        if f.inbox.len < 5 {
+            return
+        }
+        let size = (i64(f.inbox[1]) << 24) + (i64(f.inbox[2]) << 16) + (i64(f.inbox[3]) << 8) + i64(f.inbox[4])
+        if f.inbox.len < size + 1 {
+            return
+        }
+        let kind = f.inbox[0]
+        let body = f.inbox[5..size + 1]
+        f.inbox = f.inbox[size + 1..]
+        fake_handle(f, kind, body)
+    }
+}
+
+fn fake_stream(f: *Fake) -> io.Stream {
+    io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            var n = f.outbox.len
+            if n > buf.len {
+                n = buf.len
+            }
+            for i in 0..n {
+                buf[i] = f.outbox[i]
+            }
+            f.outbox = f.outbox[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            for x in data {
+                f.inbox.push(x)
+            }
+            fake_drain(f)
+            data.len
+        }
+        close: fn() {
+            f.closed = true
+        }
+    }
+}
+
+enum Step {
+    Rows(width: i64, height: i64, k: i64)
+    Echo(values: sql.Value[], query: str, batched: bool)
+    Update(count: i64)
+    Refuse(code: str)
+    Style(iso: bool)
+    Forget
+    Nul(at: i64)
+    Fatal
+}
+
+fn random_echo_values(mut r: rand.Rng, inferred_int: bool) -> sql.Value[] {
+    let patterns = if inferred_int { ["ni", "i"] } else { ["dib", "tn", "d"] }
+    let pattern = rand.pick(mut r, patterns) ?? "i"
+    var out: sql.Value[] = []
+    for i in 0..pattern.len {
+        out.push(match pattern[i] {
+            'i' => sql.Value.Int(rand.between(mut r, -100000, 100000))
+            't' => sql.Value.Text("w{rand.below(mut r, 100)}")
+            'b' => sql.Value.Bool(rand.chance(mut r, 0.5))
+            'd' => sql.Value.Date(rand.between(mut r, -700000, 2900000))
+            _ => sql.Value.Null
+        })
+    }
+    out
+}
+
+fn random_step(mut r: rand.Rng) -> Step {
+    match rand.below(mut r, 14) {
+        0 => Step.Rows(rand.between(mut r, 1, 3), rand.between(mut r, 0, 4), rand.below(mut r, 50))
+        1 => Step.Update(rand.between(mut r, 0, 1000))
+        2 => Step.Refuse(rand.pick(mut r, ["42601", "23505", "26000"]) ?? "42601")
+        3 => Step.Style(rand.chance(mut r, 0.5))
+        4 => Step.Forget
+        5 => Step.Nul(rand.between(mut r, 0, 4))
+        6 => if rand.chance(mut r, 0.2) { Step.Fatal } else { Step.Rows(1, 1, 7) }
+        _ => {
+            let inferred_int = rand.chance(mut r, 0.3)
+            let query = if inferred_int { "SELECT echo B" } else { "SELECT echo A" }
+            Step.Echo(random_echo_values(mut r, inferred_int), query, rand.chance(mut r, 0.3))
+        }
+    }
+}
+
+struct Model {
+    closed: bool
+    iso: bool
+    pending: str[]
+    cache: [str: i64]
+    server_has: [str: bool]
+    notices: str[]
+}
+
+fn error_text(e: sql.Error) -> str {
+    match e {
+        Server(ds) => "server {ds[ds.len - 1].code}"
+        Conversion => "conversion"
+        Closed => "closed"
+        Protocol => "protocol"
+        _ => "other"
+    }
+}
+
+fn rows_text(rows: sql.Value[][]) -> str {
+    var parts: str[] = []
+    for row in rows {
+        var cells: str[] = []
+        for v in row {
+            cells.push(shown(v))
+        }
+        parts.push(text.join(cells, ","))
+    }
+    text.join(parts, ";")
+}
+
+fn ran_query(h: sql.ConnectionHandle, q: str, values: sql.Value[]) -> str {
+    let rows = h.query(q, values) catch {
+        e => return error_text(e)
+    }
+    "count {rows.count}: {rows_text(rows.rows)}"
+}
+
+fn ran_each(h: sql.ConnectionHandle, q: str, values: sql.Value[]) -> str {
+    var seen: sql.Value[][] = []
+    h.each(q, values, fn(columns, row) -> bool {
+        seen.push(row)
+        true
+    }) catch {
+        e => return error_text(e)
+    }
+    "each: {rows_text(seen)}"
+}
+
+fn ran_execute(h: sql.ConnectionHandle, q: str) -> str {
+    let n = h.execute(q, []) catch {
+        e => return error_text(e)
+    }
+    "count {n}"
+}
+
+fn int_cell(n: i64, present: bool) -> Cell {
+    Cell { present, text: "{n}" }
+}
+
+fn rows_script(f: *Fake, width: i64, height: i64, k: i64) -> str {
+    var oids: i64[] = []
+    for _ in 0..width {
+        oids.push(20)
+    }
+    columns_message(mut f.script, oids)
+    var want: str[] = []
+    for row in 0..height {
+        var cells: Cell[] = []
+        var shown_cells: str[] = []
+        for col in 0..width {
+            let n = k * 1000 + row * 10 + col
+            let present = (row + col + k) % 4 != 0
+            cells.push(int_cell(n, present))
+            shown_cells.push(if present { shown(sql.Value.Int(n)) } else { shown(sql.Value.Null) })
+        }
+        row_message(mut f.script, cells)
+        if row == 0 {
+            report_message(mut f.script, 'N', "NOTICE", "01000")
+        }
+        want.push(text.join(shown_cells, ","))
+    }
+    complete_message(mut f.script, "SELECT {height}")
+    "count {height}: {text.join(want, ";")}"
+}
+
+fn echo_key(query: str, values: sql.Value[]) -> str {
+    var key = query
+    for v in values {
+        key = "{key}|{parameter_oid(v)}"
+    }
+    key
+}
+
+fn sends(m: *Model) {
+    for n in m.pending {
+        m.notices.push(n)
+    }
+    m.pending = []
+}
+
+fn demote(m: *Model) {
+    var prepared: str[] = []
+    for k, s in m.cache {
+        if s == 2 {
+            prepared.push(k)
+        }
+    }
+    for k in prepared {
+        m.cache[k] = 1
+    }
+}
+
+fn echo_outcome(m: *Model, values: sql.Value[], query: str, batched: bool) -> str {
+    let key = echo_key(query, values)
+    let state = m.cache[key] ?? 0
+    if state == 2 && !(m.server_has[key] ?? false) {
+        m.notices.push("message 26000")
+        demote(m)
+        return "server 26000"
+    }
+    if state == 1 {
+        m.server_has[key] = true
+    }
+    m.cache[key] = if state == 0 { 1 } else { 2 }
+    var cells: str[] = []
+    for v in values {
+        match v {
+            Date(_) => {
+                if !m.iso {
+                    return "conversion"
+                }
+            }
+            _ => {}
+        }
+        cells.push(shown(v))
+    }
+    let joined = text.join(cells, ",")
+    if batched { "each: {joined}" } else { "count 1: {joined}" }
+}
+
+fn step_agrees(f: *Fake, h: sql.ConnectionHandle, m: *Model, step: Step) -> bool {
+    if m.closed {
+        let got = match step {
+            Update(_) => ran_execute(h, "UPDATE t")
+            _ => ran_query(h, "SELECT 1", [])
+        }
+        return got == "closed"
+    }
+    match step {
+        Rows(width, height, k) => {
+            sends(m)
+            let want = rows_script(f, width, height, k)
+            if height > 0 {
+                m.notices.push("message 01000")
+            }
+            ran_query(h, "SELECT rows", []) == want
+        }
+        Echo(values, query, batched) => {
+            sends(m)
+            let want = echo_outcome(m, values, query, batched)
+            let got = if batched { ran_each(h, query, values) } else { ran_query(h, query, values) }
+            got == want
+        }
+        Update(count) => {
+            sends(m)
+            complete_message(mut f.script, "UPDATE {count}")
+            ran_execute(h, "UPDATE t") == "count {count}"
+        }
+        Refuse(code) => {
+            sends(m)
+            report_message(mut f.script, 'E', "ERROR", code)
+            m.notices.push("message {code}")
+            if code == "26000" {
+                demote(m)
+            }
+            ran_query(h, "SELECT boom", []) == "server {code}"
+        }
+        Style(iso) => {
+            let value = if iso { "ISO, DMY" } else { "SQL, DMY" }
+            status_message(mut f.pending, "DateStyle", value)
+            m.pending.push("setting DateStyle={value}")
+            m.iso = iso
+            true
+        }
+        Forget => {
+            let kept: [str: FakeStatement] = [:]
+            match f.statements[""] {
+                some(s) => { kept[""] = s }
+                none => {}
+            }
+            f.statements = kept
+            m.server_has = [:]
+            true
+        }
+        Nul(at) => {
+            let before = f.received
+            let q = "SELECT"
+            var broken: u8[] = []
+            for i in 0..q.len + 1 {
+                if i == at {
+                    broken.push(0)
+                }
+                if i < q.len {
+                    broken.push(q[i])
+                }
+            }
+            ran_query(h, str(broken), []) == "conversion" && f.received == before
+        }
+        Fatal => {
+            sends(m)
+            f.fatal_next = true
+            m.notices.push("message 57P01")
+            m.closed = true
+            ran_query(h, "SELECT 1", []) == "server 57P01"
+        }
+    }
+}
+
+fn session_agrees(steps: Step[]) -> bool {
+    let f = new_fake(0, "")
+    f.startup_style = steps.len % 2 == 0
+    using conn = connect_stream(fake_stream(f), sql.Options { user: "u", database: "d" }) catch {
+        _ => return false
+    }
+    let h = conn.handle
+    let m = new(Model { closed: false, iso: true, pending: [], cache: [:], server_has: [:], notices: [] })
+    var heard: str[] = []
+    h.on_notice(fn(n: sql.Notice) {
+        match n {
+            Message(d) => heard.push("message {d.code}")
+            Setting(name, value) => heard.push("setting {name}={value}")
+            Notification(_, _, _) => heard.push("notification")
+        }
+    })
+    for step in steps {
+        if !step_agrees(f, h, m, step) {
+            return false
+        }
+    }
+    text.join(heard, ";") == text.join(m.notices, ";")
+}
+
+fn test_a_session_agrees_with_a_model_of_the_server_and_statement_cache(t: *testing.T) {
+    let _ = t.check_commands(600, 61, 20, random_step, session_agrees)
+}
+
+struct Login {
+    method: i64
+    password: str
+    given: str
+    user: str
+}
+
+fn random_login(mut r: rand.Rng) -> Login {
+    let words = ["", "pw", "secret", "Secret", "u"]
+    let password = rand.pick(mut r, words) ?? ""
+    let given = if rand.chance(mut r, 0.6) { password } else { rand.pick(mut r, words) ?? "" }
+    Login { method: rand.pick(mut r, [0, 3, 5]) ?? 0, password, given, user: rand.pick(mut r, ["app", "u", "postgres"]) ?? "u" }
+}
+
+fn test_login_succeeds_exactly_when_the_server_accepts_the_password(t: *testing.T) {
+    let _ = t.check_property(300, 62, random_login, fn(l: Login) -> bool {
+        let f = new_fake(l.method, l.password)
+        let accepted = l.method == 0 || l.given == l.password
+        using conn = connect_stream(fake_stream(f), sql.Options { user: l.user, password: l.given }) catch {
+            e => return !accepted && error_text(e) == "server 28P01"
+        }
+        accepted && f.user == l.user && ran_execute(conn.handle, "UPDATE t") == "count 0"
+    })
+}

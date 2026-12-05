@@ -1,718 +1,800 @@
-import std/io
-import std/net
-import std/sync
+import std/rand
+import std/slices
 import std/testing
-import std/time
+import std/text
 
-fn fake_options(port: i64) -> Options {
-    Options { brokers: ["127.0.0.1:{port}"], timeout: 2000, retry_backoff: 1 }
+enum Ask {
+    Produce(topic: str, partition: i64, count: i64, acks: i64, codec: i64)
+    Send(topic: str, key: str?)
+    Fetch(topic: str, partition: i64, offset: i64, defaults: bool)
+    Offsets(topic: str, partition: i64, newest: bool)
+    Describe(names: str[], listing: bool)
+    Create(name: str, partitions: i64, replication: i64, compact: bool)
+    Remove(name: str)
+    Move(topic: str, partition: i64)
+    Fault(code: i64)
+    Shut
 }
 
-fn standard(port: i64, topic: str, partitions: i64) -> fn(Request) -> Reply {
-    fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, topic, partitions, 0))
-            _ => say_nothing()
+fn random_topic(mut r: rand.Rng) -> str {
+    rand.pick(mut r, ["t0", "t0", "t1", "t1", "t2", "x", ""]) ?? "t0"
+}
+
+fn random_ask(mut r: rand.Rng) -> Ask {
+    match rand.below(mut r, 22) {
+        < 4 => Ask.Produce(random_topic(mut r), rand.between(mut r, -1, 3), if rand.chance(mut r, 0.1) { 0 } else { rand.between(mut r, 1, 3) }, rand.pick(mut r, [-1, -1, 1, 0]) ?? -1, rand.below(mut r, 5))
+        < 7 => Ask.Send(random_topic(mut r), if rand.chance(mut r, 0.5) { some("k{rand.below(mut r, 40)}") } else { none })
+        < 11 => Ask.Fetch(random_topic(mut r), rand.between(mut r, -1, 3), rand.between(mut r, -1, 7), rand.chance(mut r, 0.5))
+        < 13 => Ask.Offsets(random_topic(mut r), rand.between(mut r, -1, 3), rand.chance(mut r, 0.5))
+        < 15 => Ask.Describe(random_names_of(mut r), rand.chance(mut r, 0.3))
+        < 17 => Ask.Create(random_topic(mut r), rand.between(mut r, 0, 3), rand.between(mut r, 0, 4), rand.chance(mut r, 0.5))
+        < 18 => Ask.Remove(random_topic(mut r))
+        < 20 => Ask.Move(random_topic(mut r), rand.between(mut r, 0, 2))
+        < 21 => Ask.Fault(rand.pick(mut r, [3, 6, 10, 2]) ?? 3)
+        _ => if rand.chance(mut r, 0.3) { Ask.Shut } else { Ask.Fault(rand.pick(mut r, [3, 6, 10, 2]) ?? 3) }
+    }
+}
+
+fn random_names_of(mut r: rand.Rng) -> str[] {
+    var names: str[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        names.push(random_topic(mut r))
+    }
+    names
+}
+
+fn failure_label(e: Error) -> str {
+    match e {
+        Broker(code, name) => "broker {code}"
+        _ => testing.format(e)
+    }
+}
+
+fn key_text(key: u8[]?) -> str {
+    match key {
+        some(k) => str(k)
+        none => "-"
+    }
+}
+
+fn entry_text(key: str?, serial: i64) -> str {
+    "{key ?? "-"} v{serial} {1000 + serial}"
+}
+
+fn fetch_options(defaults: bool) -> FetchOptions {
+    if defaults { FetchOptions {} } else { FetchOptions { max_wait: 0, min_bytes: 2, max_bytes: 1000000, partition_bytes: 50000 } }
+}
+
+fn topic_listing(topics: Topic[]) -> str {
+    var out: str[] = []
+    for tp in topics {
+        var parts: str[] = []
+        for p in tp.partitions {
+            parts.push("{p.id}:{p.leader}")
+        }
+        out.push("{tp.name} {tp.error} {text.join(parts, ",")}")
+    }
+    text.join(out, ";")
+}
+
+fn client_step(c: Client, cl: *Cluster, a: Ask, first: i64) -> str {
+    match a {
+        Produce(topic, partition, count, acks, codec) => {
+            var records: Record[] = []
+            for i in 0..count {
+                records.push(Record { timestamp: 1000 + first + i, value: some(bytes("v{first + i}")) })
+            }
+            let offset = produce(c, topic, partition, records, ProduceOptions { acks, compression: compressions()[codec] }) catch {
+                e => return failure_label(e)
+            }
+            "{offset}"
+        }
+        Send(topic, key) => {
+            let k: u8[]? = match key {
+                some(s) => some(bytes(s))
+                none => none
+            }
+            let sent = send(c, topic, Record { timestamp: 1000 + first, key: k, value: some(bytes("v{first}")) }, ProduceOptions {}) catch {
+                e => return failure_label(e)
+            }
+            "{sent.partition} {sent.offset}"
+        }
+        Fetch(topic, partition, offset, defaults) => {
+            let got = fetch(c, topic, partition, offset, fetch_options(defaults)) catch {
+                e => return failure_label(e)
+            }
+            var shown: str[] = []
+            for rec in got.records {
+                shown.push("{rec.offset} {key_text(rec.key)} {str(rec.value ?? [])} {rec.timestamp}")
+            }
+            "{got.high_watermark} {got.next_offset} {got.log_start_offset} {text.join(shown, ",")}"
+        }
+        Offsets(topic, partition, newest) => {
+            let offset = list_offsets(c, topic, partition, if newest { latest } else { earliest }) catch {
+                e => return failure_label(e)
+            }
+            "{offset}"
+        }
+        Describe(names, listing) => {
+            if listing {
+                let all = list_topics(c) catch {
+                    e => return failure_label(e)
+                }
+                return text.join(all, ";")
+            }
+            let topics = metadata(c, names) catch {
+                e => return failure_label(e)
+            }
+            topic_listing(topics)
+        }
+        Create(name, partitions, replication, compact) => {
+            let configs: [str: str] = if compact { ["cleanup.policy": "compact"] } else { [:] }
+            create_topic(c, name, partitions, replication, configs) catch {
+                e => return failure_label(e)
+            }
+            "ok"
+        }
+        Remove(name) => {
+            delete_topic(c, name) catch {
+                e => return failure_label(e)
+            }
+            "ok"
+        }
+        Move(topic, partition) => {
+            match cl.shelves[shelf_key(topic, partition)] {
+                some(shelf) => { shelf.leader = shelf.leader % 3 + 1 }
+                none => {}
+            }
+            "moved"
+        }
+        Fault(code) => {
+            cl.fault = code
+            "armed"
+        }
+        Shut => {
+            close(c)
+            close(c)
+            "{is_closed(c.state)} {c.state.conns.len}"
         }
     }
 }
 
-fn started(t: *testing.T, l: net.Listener, answer: fn(Request) -> Reply) -> *Fake {
-    start_fake(l, answer)
+struct Book {
+    leaders: [str: i64[]]
+    logs: [str: str[]]
+    created: i64
+    cache: [str: i64[]]
+    corr: [i64: i64]
+    lines: str[]
+    fault: i64
+    spread: i64
+    retries: i64
+    lacking: [i64: i64]
+    client: str
+    shut: bool
 }
 
-fn dialled(t: *testing.T, port: i64, o: Options) -> Client {
-    connect(o) catch {
-        e => {
-            t.fatal("connect failed: {testing.format(e)}")
-            panic("unreachable")
-        }
+struct Done {
+    label: str
+    value: str
+}
+
+struct Leader {
+    label: str
+    node: i64
+}
+
+fn failed(label: str) -> Done {
+    Done { label, value: label }
+}
+
+fn book_line(m: *Book, node: i64, api: i64, version: i64, detail: str) {
+    let id = m.corr[node] ?? 1
+    m.corr[node] = id + 1
+    m.lines.push("{node} {api} {version} {id} {detail}")
+}
+
+fn book_add(m: *Book, name: str, partitions: i64) {
+    var ls: i64[] = []
+    for p in 0..partitions {
+        ls.push(leader_for(m.created, p))
+        m.logs[shelf_key(name, p)] = []
     }
+    m.leaders[name] = ls
+    m.created += 1
 }
 
-fn first_batch(req: Request) -> Record[] {
-    let c = io.cursor(req.body)
-    take_compact_nullable_string(c) or return []
-    take_i16(c) or return []
-    take_i32(c) or return []
-    take_compact_count(c) or return []
-    take_compact_string(c) or return []
-    take_compact_count(c) or return []
-    take_i32(c) or return []
-    let batch = take_compact_bytes(c) or return []
-    decode_batches(batch ?? []) or []
-}
-
-fn produce_header(req: Request) -> [str: i64] {
-    let c = io.cursor(req.body)
-    take_compact_nullable_string(c) or return [:]
-    let acks = take_i16(c) or return [:]
-    let timeout = take_i32(c) or return [:]
-    take_compact_count(c) or return [:]
-    let topic = take_compact_string(c) or return [:]
-    take_compact_count(c) or return [:]
-    let partition = take_i32(c) or return [:]
-    ["acks": acks, "timeout": timeout, "partition": partition, "topic_len": topic.len]
-}
-
-fn test_connect_negotiates_versions_then_loads_metadata(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let f = started(t, l, standard(l.handle.addr.port, "events", 1))
-    let c = dialled(t, l.handle.addr.port, Options { brokers: ["127.0.0.1:{l.handle.addr.port}"], client_id: "tester" })
-    close(c)
-    t.equal_slice(apis_seen(f), [18, 3])
-    t.equal(requests_of(f, 18)[0].client, "tester")
-    t.equal(requests_of(f, 18)[0].version, 3)
-    t.equal(requests_of(f, 3)[0].version, 9)
-}
-
-fn test_a_broker_that_lacks_a_needed_api_fails_only_that_call(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            0 => say(produce_reply("events", 0, 0, 7))
-            _ => say_nothing()
+fn book_refresh(m: *Book, names: str[]?, create: bool) -> str {
+    var listed: str[] = []
+    var asked = "all"
+    match names {
+        some(ns) => {
+            listed = ns
+            asked = text.join(ns, "|")
         }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    t.equal(produce(c, "events", 0, [Record { value: some(bytes("a")) }], ProduceOptions {}) or -1, 7)
-    fetch(c, "events", 0, 0, FetchOptions {}) catch {
-        e => {
-            t.equal(e == Error.Unsupported, true)
-            t.equal(requests_of(f, 1).len, 0)
-            return
-        }
-    }
-    t.error("fetched from a broker without the Fetch API")
-}
-
-fn test_connect_fails_when_the_broker_has_no_metadata_api(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    started(t, l, fn(r: Request) -> Reply { say(versions_reply(3)) })
-    connect(fake_options(l.handle.addr.port)) catch {
-        e => {
-            t.equal(e == Error.Unsupported, true)
-            return
-        }
-    }
-    t.error("connected to a broker that cannot list metadata")
-}
-
-fn test_connect_maps_unsupported_version_to_unsupported(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    started(t, l, fn(r: Request) -> Reply {
-        var b: u8[] = []
-        put_i16(mut b, 35)
-        put_compact_count(mut b, 0)
-        put_i32(mut b, 0)
-        put_tags(mut b)
-        say(b)
-    })
-    connect(fake_options(l.handle.addr.port)) catch {
-        e => {
-            t.equal(e == Error.Unsupported, true)
-            return
-        }
-    }
-    t.error("connected to a broker that rejects ApiVersions v3")
-}
-
-fn test_connect_rejects_options_out_of_range(t: *testing.T) {
-    for o in [Options { brokers: [] }, Options { brokers: ["nohost"] }, Options { brokers: ["h:0"] }, Options { timeout: 0 }, Options { retries: -1 }, Options { max_response: 3 }] {
-        connect(o) catch {
-            e => {
-                t.equal(e == Error.Argument, true)
-                continue
+        none => {
+            for name, ls in m.leaders {
+                listed.push(name)
             }
         }
-        t.error("accepted invalid options")
     }
-}
-
-fn test_connect_tries_the_next_bootstrap_broker(t: *testing.T) {
-    using dead = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let dead_port = dead.handle.addr.port
-    net.close_listener(dead)
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, standard(port, "events", 1))
-    let c = connect(Options { brokers: ["127.0.0.1:{dead_port}", "127.0.0.1:{port}"], timeout: 2000 }) or panic("connect failed")
-    close(c)
-}
-
-fn test_a_response_larger_than_the_limit_ends_the_connection(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, standard(port, "events", 1))
-    connect(Options { brokers: ["127.0.0.1:{port}"], timeout: 2000, max_response: 40 }) catch {
-        e => {
-            t.equal(e == Error.TooLarge, true)
-            return
+    book_line(m, 1, 3, 9, "{asked} {create} false false")
+    var out: str[] = []
+    for name in listed {
+        match m.leaders[name] {
+            some(ls) => {
+                m.cache[name] = slices.clone(ls)
+                var parts: str[] = []
+                for p, leader in ls {
+                    parts.push("{p}:{leader}")
+                }
+                out.push("{name} 0 {text.join(parts, ",")}")
+            }
+            none => {
+                m.cache.delete(name)
+                out.push("{name} 3 ")
+            }
         }
     }
-    t.error("accepted a response above max_response")
+    text.join(out, ";")
 }
 
-fn test_produce_sends_one_batch_and_returns_the_base_offset(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 3, 0))
-            0 => say(produce_reply("events", 2, 0, 41))
-            _ => say_nothing()
+fn book_known(m: *Book, topic: str, create: bool) -> str {
+    if m.cache[topic] != none {
+        return ""
+    }
+    if m.shut {
+        return "Closed"
+    }
+    let _ = book_refresh(m, some([topic]), create)
+    if m.leaders[topic] == none { "broker 3" } else { "" }
+}
+
+fn book_leader(m: *Book, topic: str, partition: i64, create: bool) -> Leader {
+    let label = book_known(m, topic, create)
+    if label != "" {
+        return Leader { label, node: -1 }
+    }
+    let ls = m.cache[topic] ?? []
+    if partition >= ls.len {
+        return Leader { label: "broker 3", node: -1 }
+    }
+    Leader { label: "", node: ls[partition] }
+}
+
+fn book_code(m: *Book, topic: str, partition: i64, node: i64, consume: bool) -> i64 {
+    let ls = m.leaders[topic] ?? []
+    if partition >= ls.len {
+        return 3
+    }
+    if ls[partition] != node {
+        return 6
+    }
+    if consume && m.fault != 0 {
+        let code = m.fault
+        m.fault = 0
+        return code
+    }
+    0
+}
+
+fn book_retriable(label: str) -> bool {
+    ["broker 3", "broker 5", "broker 6", "broker 8", "broker 9", "broker 13", "broker 14", "broker 15", "broker 16", "broker 74", "broker 75"].any(fn(x) { x == label })
+}
+
+fn book_retried(m: *Book, topic: str, attempt: fn() -> Done) -> Done {
+    var tries = 0
+    for {
+        let d = attempt()
+        if d.label == "" || tries >= m.retries || !book_retriable(d.label) {
+            return d
         }
+        m.cache.delete(topic)
+        tries += 1
+    }
+    failed("unreachable")
+}
+
+fn book_lacks(m: *Book, node: i64, api: i64) -> bool {
+    (m.lacking[node] ?? -1) == api
+}
+
+fn book_produce(m: *Book, topic: str, partition: i64, entries: str[], acks: i64) -> Done {
+    if topic == "" || partition < 0 || entries.len == 0 {
+        return failed("Argument")
+    }
+    book_retried(m, topic, fn() -> Done {
+        let at = book_leader(m, topic, partition, true)
+        if at.label != "" {
+            return failed(at.label)
+        }
+        if m.shut {
+            m.cache.delete(topic)
+            return failed("Closed")
+        }
+        book_line(m, at.node, 0, 9, "{topic} {partition} {acks} 30000 {entries.len}")
+        let code = book_code(m, topic, partition, at.node, acks != 0)
+        let key = shelf_key(topic, partition)
+        let base = (m.logs[key] ?? []).len
+        if code == 0 {
+            var log = slices.clone(m.logs[key] ?? [])
+            for entry in entries {
+                log.push(entry)
+            }
+            m.logs[key] = log
+        }
+        if acks == 0 {
+            return Done { label: "", value: "-1" }
+        }
+        if code != 0 {
+            return failed("broker {code}")
+        }
+        Done { label: "", value: "{base}" }
     })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let base = produce(c, "events", 2, [Record { key: some(bytes("k")), value: some(bytes("v1")), timestamp: 5 }, Record { value: some(bytes("v2")), timestamp: 6 }], ProduceOptions { acks: 1, timeout: 1234 }) or -1
-    t.equal(base, 41)
-    let sent = requests_of(f, 0)
-    t.equal(sent.len, 1)
-    t.equal(sent[0].version, 9)
-    let head = produce_header(sent[0])
-    t.equal(head["acks"] ?? -9, 1)
-    t.equal(head["timeout"] ?? -9, 1234)
-    t.equal(head["partition"] ?? -9, 2)
-    t.equal(head["topic_len"] ?? -9, 6)
-    let records = first_batch(sent[0])
-    t.equal(records.len, 2)
-    t.equal(str(records[0].key ?? []), "k")
-    t.equal(str(records[1].value ?? []), "v2")
-    t.equal(records[1].timestamp, 6)
 }
 
-fn test_produce_with_no_acks_does_not_wait_for_an_answer(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, standard(port, "events", 1))
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let base = produce(c, "events", 0, [Record { value: some(bytes("fire")) }], ProduceOptions { acks: 0 }) or -9
-    t.equal(base, -1)
-    await_requests(f, 0, 1)
-    t.equal(requests_of(f, 0).len, 1)
+fn book_partition_of(key: str, partitions: i64) -> i64 {
+    (murmur2_by_halves(bytes(key)) & 0x7FFFFFFF) % partitions
 }
 
-fn test_produce_retries_a_leader_change_after_refreshing_the_metadata(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let attempts = new(Counter { n: 0 })
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            0 => {
-                attempts.n += 1
-                if attempts.n == 1 {
-                    say(produce_reply("events", 0, 6, -1))
-                } else {
-                    say(produce_reply("events", 0, 0, 9))
+fn book_step(m: *Book, a: Ask, first: i64) -> str {
+    match a {
+        Produce(topic, partition, count, acks, codec) => {
+            var entries: str[] = []
+            for i in 0..count {
+                entries.push(entry_text(none, first + i))
+            }
+            book_produce(m, topic, partition, entries, acks).value
+        }
+        Send(topic, key) => {
+            if topic == "" {
+                return "Argument"
+            }
+            let known = book_retried(m, topic, fn() -> Done { failed(book_known(m, topic, true)) })
+            if known.label != "" {
+                return known.label
+            }
+            let ls = m.cache[topic] ?? []
+            var partition = 0
+            match key {
+                some(k) => { partition = book_partition_of(k, ls.len) }
+                none => {
+                    partition = m.spread % ls.len
+                    m.spread += 1
                 }
             }
-            _ => say_nothing()
+            let d = book_produce(m, topic, partition, [entry_text(key, first)], -1)
+            if d.label != "" { d.label } else { "{partition} {d.value}" }
         }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    t.equal(produce(c, "events", 0, [Record { value: some(bytes("x")) }], ProduceOptions {}) or -1, 9)
-    t.equal(requests_of(f, 0).len, 2)
-    t.equal(requests_of(f, 3).len, 2)
-}
-
-struct Counter {
-    n: i64
-}
-
-fn test_produce_does_not_retry_a_refusal(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            0 => say(produce_reply("events", 0, 10, -1))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    produce(c, "events", 0, [Record { value: some(bytes("x")) }], ProduceOptions {}) catch {
-        e => {
-            t.equal(code_of(e), 10)
-            match e {
-                Broker(code, name) => t.equal(name, "MESSAGE_TOO_LARGE")
-                _ => t.error("not a broker error")
+        Fetch(topic, partition, offset, defaults) => {
+            if topic == "" || partition < 0 || offset < 0 {
+                return "Argument"
             }
-            t.equal(requests_of(f, 0).len, 1)
-            return
-        }
-    }
-    t.error("produce hid the broker's refusal")
-}
-
-fn test_produce_gives_up_after_the_retries(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            0 => say(produce_reply("events", 0, 6, -1))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, Options { brokers: ["127.0.0.1:{port}"], timeout: 2000, retries: 2, retry_backoff: 1 })
-    defer close(c)
-    produce(c, "events", 0, [Record { value: some(bytes("x")) }], ProduceOptions {}) catch {
-        e => {
-            t.equal(code_of(e), 6)
-            t.equal(requests_of(f, 0).len, 3)
-            return
-        }
-    }
-    t.error("produce did not fail")
-}
-
-fn test_produce_reconnects_after_the_connection_is_lost(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let attempts = new(Counter { n: 0 })
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            0 => {
-                attempts.n += 1
-                if attempts.n == 1 {
-                    hang_up()
-                } else {
-                    say(produce_reply("events", 0, 0, 3))
+            let asked = if defaults { "500 1 52428800 1048576" } else { "0 2 1000000 50000" }
+            book_retried(m, topic, fn() -> Done {
+                let at = book_leader(m, topic, partition, false)
+                if at.label != "" {
+                    return failed(at.label)
                 }
+                if m.shut {
+                    m.cache.delete(topic)
+                    return failed("Closed")
+                }
+                if book_lacks(m, at.node, 1) {
+                    return failed("Unsupported")
+                }
+                book_line(m, at.node, 1, 12, "{topic} {partition} {offset} {asked}")
+                var code = book_code(m, topic, partition, at.node, true)
+                let log = m.logs[shelf_key(topic, partition)] ?? []
+                if code == 0 && offset > log.len {
+                    code = 1
+                }
+                if code != 0 {
+                    return failed("broker {code}")
+                }
+                var shown: str[] = []
+                for i in offset..log.len {
+                    shown.push("{i} {log[i]}")
+                }
+                Done { label: "", value: "{log.len} {log.len} 0 {text.join(shown, ",")}" }
+            }).value
+        }
+        Offsets(topic, partition, newest) => {
+            if topic == "" || partition < 0 {
+                return "Argument"
             }
-            _ => say_nothing()
+            book_retried(m, topic, fn() -> Done {
+                let at = book_leader(m, topic, partition, false)
+                if at.label != "" {
+                    return failed(at.label)
+                }
+                if m.shut {
+                    m.cache.delete(topic)
+                    return failed("Closed")
+                }
+                if book_lacks(m, at.node, 2) {
+                    return failed("Unsupported")
+                }
+                book_line(m, at.node, 2, 6, "{topic} {partition} {if newest { -1 } else { -2 }}")
+                let code = book_code(m, topic, partition, at.node, true)
+                if code != 0 {
+                    return failed("broker {code}")
+                }
+                Done { label: "", value: if newest { "{(m.logs[shelf_key(topic, partition)] ?? []).len}" } else { "0" } }
+            }).value
         }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    t.equal(produce(c, "events", 0, [Record { value: some(bytes("x")) }], ProduceOptions {}) or -1, 3)
-    t.equal(requests_of(f, 18).len, 2)
-}
-
-fn test_a_closed_client_fails_without_retrying(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, standard(port, "events", 1))
-    let c = dialled(t, port, Options { brokers: ["127.0.0.1:{port}"], timeout: 2000, retries: 5, retry_backoff: 5000 })
-    close(c)
-    close(c)
-    let started_at = time.now_millis()
-    produce(c, "events", 0, [Record { value: some(bytes("x")) }], ProduceOptions {}) catch {
-        e => {
-            t.equal(e == Error.Closed, true)
-            t.is_true(time.now_millis() - started_at < 1000)
-            return
-        }
-    }
-    t.error("produced through a closed client")
-}
-
-fn test_produce_rejects_bad_arguments(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, standard(port, "events", 1))
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let one = [Record { value: some(bytes("x")) }]
-    t.equal(produce(c, "", 0, one, ProduceOptions {}) or -7, -7)
-    t.equal(produce(c, "events", -1, one, ProduceOptions {}) or -7, -7)
-    t.equal(produce(c, "events", 0, [], ProduceOptions {}) or -7, -7)
-    t.equal(fetch(c, "events", 0, -1, FetchOptions {}) catch { e => FetchResult { records: [], high_watermark: -7, log_start_offset: 0, next_offset: 0 } }.high_watermark, -7)
-}
-
-fn test_send_places_a_keyed_record_by_its_key(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 6, 0))
-            0 => say(produce_reply("events", 0, 0, 0))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let key = bytes("order-17")
-    let sent = send(c, "events", Record { key: some(key), value: some(bytes("v")) }, ProduceOptions {}) or panic("send failed")
-    t.equal(sent.partition, partition_for(key, 6))
-    t.equal(produce_header(requests_of(f, 0)[0])["partition"] ?? -9, partition_for(key, 6))
-}
-
-fn test_send_spreads_records_without_a_key(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 3, 0))
-            0 => say(produce_reply("events", 0, 0, 0))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    var seen: i64[] = []
-    for i in 0..6 {
-        seen.push((send(c, "events", Record { value: some(bytes("v")) }, ProduceOptions {}) or panic("send failed")).partition)
-    }
-    t.equal_slice(seen, [0, 1, 2, 0, 1, 2])
-}
-
-fn test_fetch_decodes_batches_and_skips_a_cut_batch(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let whole = encode_batch([Record { value: some(bytes("a")), timestamp: 1 }, Record { value: some(bytes("b")), timestamp: 1 }], Compression.None, 1) or []
-    let second = encode_batch([Record { value: some(bytes("c")), timestamp: 1 }], Compression.None, 1) or []
-    var data = whole
-    var shifted = second
-    put_i64_at(mut shifted, 2)
-    for b in shifted[..shifted.len - 5] {
-        data.push(b)
-    }
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            1 => say(fetch_reply("events", 0, 0, 3, data))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let got = fetch(c, "events", 0, 0, FetchOptions { max_wait: 77, min_bytes: 5, partition_bytes: 4096 }) or panic("fetch failed")
-    t.equal(got.records.len, 2)
-    t.equal(str(got.records[1].value ?? []), "b")
-    t.equal(got.next_offset, 2)
-    t.equal(got.high_watermark, 3)
-    let sent = requests_of(f, 1)
-    t.equal(sent[0].version, 12)
-    let cur = io.cursor(sent[0].body)
-    t.equal(take_i32(cur) or 0, -1)
-    t.equal(take_i32(cur) or 0, 77)
-    t.equal(take_i32(cur) or 0, 5)
-}
-
-fn put_i64_at(mut batch: u8[], base: i64) {
-    var head: u8[] = []
-    put_i64(mut head, base)
-    for i in 0..8 {
-        batch[i] = head[i]
-    }
-}
-
-fn test_fetch_from_inside_a_batch_drops_the_earlier_records(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let batch = encode_batch([Record { value: some(bytes("a")), timestamp: 1 }, Record { value: some(bytes("b")), timestamp: 1 }, Record { value: some(bytes("c")), timestamp: 1 }], Compression.None, 1) or []
-    started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            1 => say(fetch_reply("events", 0, 0, 3, batch))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let got = fetch(c, "events", 0, 1, FetchOptions {}) or panic("fetch failed")
-    t.equal(got.records.len, 2)
-    t.equal(got.records[0].offset, 1)
-    t.equal(got.next_offset, 3)
-}
-
-fn test_fetch_with_nothing_returns_the_requested_offset(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            1 => say(fetch_reply("events", 0, 0, 12, []))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let got = fetch(c, "events", 0, 12, FetchOptions {}) or panic("fetch failed")
-    t.equal(got.records.len, 0)
-    t.equal(got.next_offset, 12)
-}
-
-fn test_fetch_reports_an_offset_out_of_range(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            1 => say(fetch_reply("events", 0, 1, 12, []))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    fetch(c, "events", 0, 99, FetchOptions {}) catch {
-        e => {
-            t.equal(code_of(e), 1)
-            return
-        }
-    }
-    t.error("fetch hid the out of range error")
-}
-
-fn test_an_unknown_topic_is_reported_with_its_code(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let _ = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 3))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, Options { brokers: ["127.0.0.1:{port}"], timeout: 2000, retries: 1, retry_backoff: 1 })
-    defer close(c)
-    fetch(c, "events", 0, 0, FetchOptions {}) catch {
-        e => {
-            t.equal(code_of(e), 3)
-            return
-        }
-    }
-    t.error("fetched from a topic that does not exist")
-}
-
-fn test_metadata_lists_partitions_and_their_leaders(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, standard(port, "events", 3))
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let topics = metadata(c, ["events"]) or panic("metadata failed")
-    t.equal(topics.len, 1)
-    t.equal(topics[0].name, "events")
-    t.equal(topics[0].partitions.len, 3)
-    t.equal(topics[0].partitions[2].id, 2)
-    t.equal(topics[0].partitions[2].leader, 1)
-    t.equal(topics[0].partitions[2].leader_epoch, 4)
-    t.equal_slice(topics[0].partitions[2].replicas, [1])
-    t.equal_slice(topics[0].partitions[2].isr, [1])
-    t.equal_slice(list_topics(c) or [], ["events"])
-}
-
-fn test_list_offsets_asks_for_the_timestamp_and_returns_the_offset(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            2 => say(list_offsets_reply("events", 0, 0, 55))
-            _ => say_nothing()
-        }
-    })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    t.equal(list_offsets(c, "events", 0, earliest) or -9, 55)
-    let cur = io.cursor(requests_of(f, 2)[0].body)
-    take_i32(cur) or 0
-    take_i8(cur) or 0
-    take_compact_count(cur) or 0
-    take_compact_string(cur) or ""
-    take_compact_count(cur) or 0
-    t.equal(take_i32(cur) or 0, 0)
-    take_i32(cur) or 0
-    t.equal(take_i64(cur) or 0, -2)
-}
-
-fn test_create_and_delete_topic_send_their_requests(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, fn(r: Request) -> Reply {
-        var b: u8[] = []
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            19 => {
-                put_i32(mut b, 0)
-                put_compact_count(mut b, 1)
-                put_compact_string(mut b, "made")
-                put_i16(mut b, 36)
-                put_compact_nullable_string(mut b, none)
-                put_i32(mut b, 1)
-                put_i16(mut b, 1)
-                put_compact_count(mut b, 0)
-                put_tags(mut b)
-                put_tags(mut b)
-                say(b)
+        Describe(names, listing) => {
+            if m.shut {
+                return "Closed"
             }
-            20 => {
-                put_i32(mut b, 0)
-                put_compact_count(mut b, 1)
-                put_compact_string(mut b, "made")
-                put_i16(mut b, 0)
-                put_tags(mut b)
-                put_tags(mut b)
-                say(b)
+            if listing || names.len == 0 {
+                let all = book_refresh(m, none, false)
+                if !listing {
+                    return all
+                }
+                var only: str[] = []
+                for name, ls in m.leaders {
+                    only.push(name)
+                }
+                return text.join(only, ";")
             }
-            _ => say_nothing()
+            book_refresh(m, some(names), false)
         }
+        Create(name, partitions, replication, compact) => {
+            if name == "" || partitions < 1 || replication < 1 {
+                return "Argument"
+            }
+            if m.shut {
+                return "Closed"
+            }
+            book_line(m, 1, 19, 5, "{name} {partitions} {replication} {if compact { "cleanup.policy=compact" } else { "" }} 30000")
+            if m.leaders[name] != none {
+                return "broker 36"
+            }
+            if replication > 3 {
+                return "broker 38"
+            }
+            book_add(m, name, partitions)
+            "ok"
+        }
+        Remove(name) => {
+            if name == "" {
+                return "Argument"
+            }
+            if m.shut {
+                return "Closed"
+            }
+            book_line(m, 1, 20, 4, "{name} 30000")
+            let ls = m.leaders[name] ?? []
+            if m.leaders[name] == none {
+                return "broker 3"
+            }
+            for p in 0..ls.len {
+                m.logs.delete(shelf_key(name, p))
+            }
+            m.leaders.delete(name)
+            m.cache.delete(name)
+            "ok"
+        }
+        Move(topic, partition) => {
+            let ls = slices.clone(m.leaders[topic] ?? [])
+            if partition < ls.len {
+                ls[partition] = ls[partition] % 3 + 1
+                m.leaders[topic] = ls
+            }
+            "moved"
+        }
+        Fault(code) => {
+            m.fault = code
+            "armed"
+        }
+        Shut => {
+            m.shut = true
+            "true 0"
+        }
+    }
+}
+
+
+fn records_drawn(a: Ask) -> i64 {
+    match a {
+        Produce(topic, partition, count, acks, codec) => count
+        Send(topic, key) => 1
+        _ => 0
+    }
+}
+
+fn without_client(lines: str[], client: str) -> str {
+    var out: str[] = []
+    for line in lines {
+        let words = text.split(line, ' ')
+        if words.len < 5 || words[4] != client {
+            out.push("{line} without client")
+        } else {
+            var kept = slices.clone(words[..4])
+            for w in words[5..] {
+                kept.push(w)
+            }
+            out.push(text.join(kept, " "))
+        }
+    }
+    text.join(out, "\n")
+}
+
+fn client_session_agrees(asks: Ask[]) -> bool {
+    let cl = new_cluster()
+    let m = new(Book { leaders: [:], logs: [:], created: 0, cache: [:], corr: [:], lines: [], fault: 0, spread: 0, retries: asks.len % 3, lacking: [:], client: "tester", shut: false })
+    for name, count in ["t0": 3, "t1": 2] {
+        add_topic(cl, name, count)
+        book_add(m, name, count)
+    }
+    if asks.len % 4 == 1 {
+        cl.lacking[2] = 1
+        m.lacking[2] = 1
+    } else if asks.len % 4 == 2 {
+        cl.lacking[3] = 2
+        m.lacking[3] = 2
+    }
+    let o = Options { client_id: "tester", retries: m.retries, retry_backoff: 0 }
+    let s = fake_state(cl, o) or return false
+    for node in 1..4 {
+        book_line(m, node, 18, 3, "low 0")
+    }
+    let _ = refresh(s, none, false) or return false
+    let _ = book_refresh(m, none, false)
+    let c = Client { state: s }
+    var serial = 0
+    for a in asks {
+        let got = client_step(c, cl, a, serial)
+        let want = book_step(m, a, serial)
+        serial += records_drawn(a)
+        if got != want || without_client(cl.lines, "tester") != text.join(m.lines, "\n") {
+            return false
+        }
+    }
+    true
+}
+
+fn test_a_client_session_agrees_with_a_model_of_the_cluster(t: *testing.T) {
+    let _ = t.check_commands(300, 541, 16, random_ask, client_session_agrees)
+}
+
+struct Hello {
+    highest: i64
+    versions_code: i64
+    lacking: i64
+    sasl: i64
+    offer_plain: bool
+    max_response: i64
+    user: str
+    partitions: i64
+}
+
+fn random_hello(mut r: rand.Rng) -> Hello {
+    Hello {
+        highest: rand.pick(mut r, [0, 1, 2, 8, 9, 15, 15, 15]) ?? 15
+        versions_code: rand.pick(mut r, [0, 0, 0, 0, 35, 2]) ?? 0
+        lacking: rand.pick(mut r, [-1, -1, -1, 3, 17, 36]) ?? -1
+        sasl: rand.below(mut r, 3)
+        offer_plain: rand.chance(mut r, 0.8)
+        max_response: if rand.chance(mut r, 0.7) { 134217728 } else { rand.between(mut r, 4, 400) }
+        user: rand.pick(mut r, ["ann", "bo", "", "carol"]) ?? "ann"
+        partitions: rand.between(mut r, 0, 4)
+    }
+}
+
+struct Exchange {
+    outcome: str
+    lines: str[]
+    closed: bool
+}
+
+fn hello_client(h: Hello) -> Exchange {
+    let cl = new_cluster()
+    add_topic(cl, "t0", h.partitions)
+    cl.highest = h.highest
+    cl.versions_code = h.versions_code
+    cl.lacking[1] = h.lacking
+    cl.mechanisms = if h.offer_plain { ["SCRAM-SHA-256", "PLAIN"] } else { ["SCRAM-SHA-256"] }
+    cl.password = "secret"
+    let mechanism: Mechanism? = match h.sasl {
+        0 => none
+        1 => some(Mechanism.Plain(h.user, "secret"))
+        _ => some(Mechanism.Plain(h.user, "guess"))
+    }
+    let o = Options { client_id: "hi", sasl: mechanism, max_response: h.max_response }
+    let c = fake_conn(cl, 1, o)
+    var outcome = "ok"
+    prepare(c, o) catch {
+        e => { outcome = failure_label(e) }
+    }
+    if outcome == "ok" {
+        outcome = cluster_outcome(c)
+    }
+    var lines = slices.clone(cl.lines)
+    for size in cl.sizes {
+        lines.push("size {size}")
+    }
+    Exchange { outcome, lines, closed: c.closed }
+}
+
+fn cluster_outcome(c: *Conn) -> str {
+    let got = api_metadata_request(c, none, false) catch {
+        e => return failure_label(e)
+    }
+    var nodes: str[] = []
+    for n in got.nodes {
+        nodes.push("{n.id}@{n.host}:{n.port}")
+    }
+    "{text.join(nodes, ",")} {topic_listing(got.topics)}"
+}
+
+fn hello_model(h: Hello, sizes: i64[]) -> Exchange {
+    var lines: str[] = ["1 18 3 1 hi low 0"]
+    var answered = 0
+    let fits = fn() -> bool {
+        let size = if answered < sizes.len { sizes[answered] } else { -1 }
+        answered += 1
+        size >= 4 && size <= h.max_response
+    }
+    let finish_with = fn(outcome: str, closed: bool) -> Exchange {
+        for i in 0..answered {
+            if i < sizes.len {
+                lines.push("size {sizes[i]}")
+            }
+        }
+        Exchange { outcome, lines, closed }
+    }
+    if !fits() {
+        return finish_with("TooLarge", true)
+    }
+    if h.versions_code == 35 {
+        return finish_with("Unsupported", false)
+    }
+    if h.versions_code != 0 {
+        return finish_with("broker {h.versions_code}", false)
+    }
+    let offers = fn(api: i64, version: i64) -> bool { h.lacking != api && version <= h.highest }
+    if h.sasl > 0 {
+        if !offers(17, 1) {
+            return finish_with("Unsupported", false)
+        }
+        lines.push("1 17 1 2 hi PLAIN")
+        if !fits() {
+            return finish_with("TooLarge", true)
+        }
+        if !h.offer_plain {
+            return finish_with("Unsupported", false)
+        }
+        if !offers(36, 2) {
+            return finish_with("Unsupported", false)
+        }
+        lines.push("1 36 2 3 hi |{h.user}|{if h.sasl == 1 { "secret" } else { "guess" }}")
+        if !fits() {
+            return finish_with("TooLarge", true)
+        }
+        if h.sasl == 2 {
+            return finish_with(testing.format(Error.Auth("no entry for {h.user}")), false)
+        }
+    }
+    if !offers(3, 9) {
+        return finish_with("Unsupported", false)
+    }
+    lines.push("1 3 9 {if h.sasl > 0 { 4 } else { 2 }} hi all false false false")
+    if !fits() {
+        return finish_with("TooLarge", true)
+    }
+    var nodes: str[] = []
+    for n in 1..4 {
+        nodes.push("{n}@n{n}:{node_port(n)}")
+    }
+    var parts: str[] = []
+    for p in 0..h.partitions {
+        parts.push("{p}:{leader_for(0, p)}")
+    }
+    finish_with("{text.join(nodes, ",")} t0 0 {text.join(parts, ",")}", false)
+}
+
+fn test_a_connection_negotiates_versions_and_credentials_before_its_first_request(t: *testing.T) {
+    let _ = t.check_property(2000, 542, random_hello, fn(h: Hello) -> bool {
+        let got = hello_client(h)
+        var sizes: i64[] = []
+        for line in got.lines {
+            if text.starts_with(line, "size ") {
+                sizes.push(text.parse_int(line[5..]) or -1)
+            }
+        }
+        let want = hello_model(h, sizes)
+        got.outcome == want.outcome && text.join(got.lines, "\n") == text.join(want.lines, "\n") && got.closed == want.closed
     })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    var code = 0
-    create_topic(c, "made", 3, 2, ["cleanup.policy": "compact"]) catch {
-        e => {
-            code = code_of(e)
-        }
+}
+
+struct Settings {
+    o: Options
+    broken: bool
+}
+
+fn random_settings(mut r: rand.Rng) -> Settings {
+    let good = ["h:9092", "127.0.0.1:1", "h:65535", "h:0007", "a:b:7", "[::1]:9092"]
+    let bad = [":9092", "h:0", "h:65536", "h:x", "h", "h:", "h:-1"]
+    var brokers: str[] = []
+    for _ in 0..rand.between(mut r, 1, 3) {
+        brokers.push(rand.pick(mut r, good) ?? "h:1")
     }
-    t.equal(code, 36)
-    let cur = io.cursor(requests_of(f, 19)[0].body)
-    t.equal(take_compact_count(cur) or 0, 1)
-    t.equal(take_compact_string(cur) or "", "made")
-    t.equal(take_i32(cur) or 0, 3)
-    t.equal(take_i16(cur) or 0, 2)
-    take_compact_count(cur) or 0
-    t.equal(take_compact_count(cur) or 0, 1)
-    t.equal(take_compact_string(cur) or "", "cleanup.policy")
-    t.equal(take_compact_nullable_string(cur) or none, some("compact"))
-    delete_topic(c, "made") or panic("delete failed")
-    t.equal(requests_of(f, 20).len, 1)
-    create_topic(c, "", 1, 1, [:]) catch {
-        e => {
-            t.equal(e == Error.Argument, true)
-            return
-        }
+    var o = Options { brokers, timeout: rand.between(mut r, 1, 3), connect_timeout: rand.between(mut r, 0, 2), retries: rand.between(mut r, 0, 2), retry_backoff: rand.between(mut r, 0, 2), max_response: rand.between(mut r, 4, 6) }
+    let fault = rand.below(mut r, 8)
+    match fault {
+        1 => { o.brokers = [] }
+        2 => { o.brokers[rand.below(mut r, o.brokers.len)] = rand.pick(mut r, bad) ?? "h" }
+        3 => { o.timeout = rand.between(mut r, -2, 0) }
+        4 => { o.connect_timeout = rand.between(mut r, -2, -1) }
+        5 => { o.retries = rand.between(mut r, -2, -1) }
+        6 => { o.retry_backoff = rand.between(mut r, -2, -1) }
+        7 => { o.max_response = rand.between(mut r, 0, 3) }
+        _ => {}
     }
-    t.error("create_topic accepted an empty name")
+    Settings { o, broken: fault != 0 }
 }
 
-fn sasl_server(port: i64, accept: bool, seen: *Tokens) -> fn(Request) -> Reply {
-    fn(r: Request) -> Reply {
-        var b: u8[] = []
-        match r.api {
-            18 => say(versions_reply(-1))
-            17 => {
-                put_i16(mut b, 0)
-                put_i32(mut b, 1)
-                put_string(mut b, "PLAIN")
-                say(b)
-            }
-            36 => {
-                let c = io.cursor(r.body)
-                seen.token = take_compact_bytes(c) or none
-                put_i16(mut b, if accept { 0 } else { 58 })
-                put_compact_nullable_string(mut b, if accept { none } else { some("bad credentials") })
-                put_compact_bytes(mut b, [])
-                put_i64(mut b, 0)
-                put_tags(mut b)
-                say(b)
-            }
-            3 => say(metadata_reply(port, "events", 1, 0))
-            _ => say_nothing()
+fn test_options_out_of_range_are_an_argument_error(t: *testing.T) {
+    let _ = t.check_property(5000, 543, random_settings, fn(s: Settings) -> bool {
+        check_options(s.o) catch {
+            e => return s.broken && e == Error.Argument
         }
-    }
-}
-
-struct Tokens {
-    token: u8[]?
-}
-
-fn test_sasl_plain_sends_authzid_user_and_password(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let seen = new(Tokens { token: none })
-    let f = started(t, l, sasl_server(port, true, seen))
-    let c = connect(Options { brokers: ["127.0.0.1:{port}"], timeout: 2000, sasl: some(Mechanism.Plain("alice", "s3cret")) }) or panic("connect failed")
-    close(c)
-    t.equal_slice(seen.token ?? [], [0, 97, 108, 105, 99, 101, 0, 115, 51, 99, 114, 101, 116])
-    t.equal_slice(apis_seen(f), [18, 17, 36, 3])
-    let cur = io.cursor(requests_of(f, 17)[0].body)
-    t.equal(take_string(cur) or "", "PLAIN")
-}
-
-fn test_sasl_refusal_is_auth_with_the_broker_message(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    started(t, l, sasl_server(port, false, new(Tokens { token: none })))
-    connect(Options { brokers: ["127.0.0.1:{port}"], timeout: 2000, sasl: some(Mechanism.Plain("alice", "nope")) }) catch {
-        e => {
-            match e {
-                Auth(message) => t.equal(message, "bad credentials")
-                _ => t.error("expected Auth")
-            }
-            return
-        }
-    }
-    t.error("connected with refused credentials")
-}
-
-fn test_sasl_mechanism_the_broker_lacks_is_unsupported(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    started(t, l, fn(r: Request) -> Reply {
-        var b: u8[] = []
-        if r.api == 17 {
-            put_i16(mut b, 33)
-            put_i32(mut b, 1)
-            put_string(mut b, "PLAIN")
-            return say(b)
-        }
-        say(versions_reply(-1))
+        !s.broken
     })
-    connect(Options { brokers: ["127.0.0.1:{l.handle.addr.port}"], timeout: 2000, sasl: some(Mechanism.Scram512("a", "b")) }) catch {
-        e => {
-            t.equal(e == Error.Unsupported, true)
-            return
-        }
-    }
-    t.error("connected although the broker lacks the mechanism")
 }
 
-fn test_concurrent_calls_share_one_client(t: *testing.T) {
-    using l = net.listen("127.0.0.1", 0) or panic("listen failed")
-    let port = l.handle.addr.port
-    let f = started(t, l, fn(r: Request) -> Reply {
-        match r.api {
-            18 => say(versions_reply(-1))
-            3 => say(metadata_reply(port, "events", 1, 0))
-            0 => say(produce_reply("events", 0, 0, 1))
-            _ => say_nothing()
+struct Wide {
+    field: i64
+    value: i64
+}
+
+fn random_wide(mut r: rand.Rng) -> Wide {
+    let value = match rand.below(mut r, 4) {
+        0 => (1 << 31) + rand.between(mut r, -3, 2)
+        1 => -(1 << 31) + rand.between(mut r, -2, 3)
+        2 => rand.between(mut r, 0, 100000)
+        _ => rand.between(mut r, -(1 << 40), 1 << 40)
+    }
+    Wide { field: rand.below(mut r, 6), value }
+}
+
+fn wide_reaches_the_broker(w: Wide) -> bool {
+    let fits = w.value >= -(1 << 31) && w.value < 1 << 31 && (w.field != 5 || w.value >= 0)
+    let cl = new_cluster()
+    add_topic(cl, "a", 1)
+    let s = fake_state(cl, Options { client_id: "hi", retry_backoff: 0 }) or return false
+    let _ = refresh(s, none, false) or return false
+    let c = Client { state: s }
+    let before = cl.lines.len
+    let partition = if w.field == 5 { w.value } else { 0 }
+    var at = 8
+    if w.field == 0 || w.field == 5 {
+        let _ = produce(c, "a", partition, [Record { timestamp: 1, value: some(bytes("v")) }], ProduceOptions { timeout: if w.field == 0 { w.value } else { 30000 } }) catch {
+            e => return if fits { w.field == 5 && e != Error.Argument } else { e == Error.Argument && cl.lines.len == before }
         }
+        at = if w.field == 0 { 8 } else { 6 }
+    } else {
+        var o = FetchOptions {}
+        match w.field {
+            1 => { o.max_wait = w.value }
+            2 => { o.min_bytes = w.value }
+            3 => { o.max_bytes = w.value }
+            _ => { o.partition_bytes = w.value }
+        }
+        let _ = fetch(c, "a", 0, 0, o) catch {
+            e => return !fits && e == Error.Argument && cl.lines.len == before
+        }
+        at = w.field + 7
+    }
+    let sent = cl.lines[before..].filter(fn(line) { text.contains(line, " hi a ") })
+    fits && sent.len > 0 && sent.all(fn(line) {
+        let fields = text.fields(line)
+        fields.len > at && fields[at] == "{w.value}"
     })
-    let c = dialled(t, port, fake_options(port))
-    defer close(c)
-    let done = sync.wait_group()
-    sync.add(done, 8)
-    let failures = new(Counter { n: 0 })
-    for i in 0..8 {
-        spawn writer(c, done, failures)
-    }
-    sync.wait(done)
-    t.equal(failures.n, 0)
-    t.equal(requests_of(f, 0).len, 40)
 }
 
-fn writer(c: Client, done: sync.WaitGroup, failures: *Counter) {
-    defer sync.done(done)
-    for i in 0..5 {
-        if (produce(c, "events", 0, [Record { value: some(bytes("x")) }], ProduceOptions {}) or -1) < 0 {
-            failures.n += 1
-        }
-    }
+fn test_a_produce_or_fetch_field_reaches_the_broker_unchanged_or_is_an_argument_error_when_an_int32_cannot_hold_it(t: *testing.T) {
+    let _ = t.check_property(300, 544, random_wide, wide_reaches_the_broker)
 }

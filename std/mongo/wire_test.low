@@ -1,147 +1,200 @@
 import std/bson
 import std/io
+import std/rand
 import std/testing
+import std/text
 
-const flag_exhaust_allowed = 65536
-
-fn sample_body() -> u8[] {
-    let fields = [int_of("ping", 1), text_of("$db", "admin")]
-    bson.encode(fields) or []
+struct Drip {
+    data: u8[]
+    piece: i64
 }
 
-fn sample_message(flags: i64) -> Message {
-    let first: u8[] = bson.encode([text_of("_id", "a")]) or []
-    let second: u8[] = bson.encode([text_of("_id", "b")]) or []
-    Message {
-        request_id: 7
-        response_to: 3
-        flags
-        body: sample_body()
-        sequences: [Sequence { identifier: "documents", documents: [first, second] }]
-    }
-}
-
-fn outcome(frame: u8[]) -> str {
-    decode_message(frame) catch {
-        Protocol => return "protocol"
-        Unsupported => return "unsupported"
-        _ => return "other"
-    }
-    "ok"
-}
-
-fn same_documents(t: *testing.T, got: u8[][], want: u8[][]) {
-    t.equal(got.len, want.len)
-    for i, d in want {
-        if i < got.len {
-            t.equal_slice(got[i], d)
+fn dripping(data: u8[], piece: i64) -> io.Stream {
+    let d = new(Drip { data, piece })
+    io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            var n = if d.piece < buf.len { d.piece } else { buf.len }
+            n = if n > d.data.len { d.data.len } else { n }
+            for i in 0..n {
+                buf[i] = d.data[i]
+            }
+            d.data = d.data[n..]
+            n
         }
+        write: fn(data) -> i64 ! io.Error { data.len }
+        close: fn() {}
     }
 }
 
-fn test_round_trip(t: *testing.T) {
-    let m = sample_message(0)
-    let frame = encode_message(m, false)
-    t.equal(io.le32(frame, 0), frame.len)
-    t.equal(io.le32(frame, 12), op_msg)
-    let back = decode_message(frame) catch {
-        e => {
-            t.error("decode failed")
-            return
+fn random_document(mut r: rand.Rng) -> u8[] {
+    var fields: bson.Field[] = []
+    for i in 0..rand.between(mut r, 0, 3) {
+        fields.push(match rand.below(mut r, 3) {
+            0 => int_of("n{i}", rand.between(mut r, -5, 5))
+            1 => text_of("s{i}", text.repeat("x", rand.between(mut r, 0, 30)))
+            _ => bool_of("b{i}", rand.chance(mut r, 0.5))
+        })
+    }
+    bson.encode(fields) catch {
+        _ => []
+    }
+}
+
+struct Sent {
+    message: Message
+    checksum: bool
+    compressor: i64
+    piece: i64
+}
+
+fn random_sent(mut r: rand.Rng) -> Sent {
+    var sequences: Sequence[] = []
+    for _ in 0..rand.between(mut r, 0, 2) {
+        var documents: u8[][] = []
+        for _ in 0..rand.between(mut r, 0, 3) {
+            documents.push(random_document(mut r))
         }
+        sequences.push(Sequence { identifier: rand.pick(mut r, ["documents", "updates", ""]) ?? "", documents })
     }
-    t.equal(back.request_id, 7)
-    t.equal(back.response_to, 3)
-    t.equal(back.flags, 0)
-    t.equal_slice(back.body, m.body)
-    t.equal(back.sequences.len, 1)
-    t.equal(back.sequences[0].identifier, "documents")
-    same_documents(t, back.sequences[0].documents, m.sequences[0].documents)
+    let flags = (if rand.chance(mut r, 0.3) { 2 } else { 0 }) | (if rand.chance(mut r, 0.3) { 65536 } else { 0 })
+    let message = Message { request_id: rand.between(mut r, 0, 2147483647), response_to: rand.between(mut r, 0, 2147483647), flags, body: random_document(mut r), sequences }
+    Sent { message, checksum: rand.chance(mut r, 0.4), compressor: rand.between(mut r, 0, 3), piece: rand.between(mut r, 1, 64) }
 }
 
-fn test_known_frame(t: *testing.T) {
-    let body: u8[] = [5, 0, 0, 0, 0]
-    let m = Message { request_id: 1, response_to: 0, flags: 0, body, sequences: [] }
-    let frame = encode_message(m, false)
-    t.equal_slice(frame, [26, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 221, 7, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0])
-}
-
-fn test_checksum(t: *testing.T) {
-    let m = sample_message(flag_exhaust_allowed)
-    let frame = encode_message(m, true)
-    t.equal(io.le32(frame, 16) & flag_checksum, flag_checksum)
-    let back = decode_message(frame) catch {
-        e => {
-            t.error("decode failed")
-            return
+fn message_text(m: Message) -> str {
+    var parts = ["{m.request_id} {m.response_to} {m.flags} {text.encode_hex(m.body)}"]
+    for s in m.sequences {
+        var docs: str[] = []
+        for d in s.documents {
+            docs.push(text.encode_hex(d))
         }
+        parts.push("{s.identifier}:{text.join(docs, ",")}")
     }
-    t.equal(back.flags, flag_checksum | flag_exhaust_allowed)
-    var damaged = frame
-    damaged[30] = damaged[30] ^ 1
-    t.equal(outcome(damaged), "protocol")
+    text.join(parts, " ")
 }
 
-fn test_unknown_flags(t: *testing.T) {
-    let m = sample_message(4)
-    let frame = encode_message(m, false)
-    t.equal(outcome(frame), "protocol")
+fn framed(s: Sent) -> u8[] {
+    let frame = encode_message(s.message, s.checksum)
+    if s.checksum { frame } else { compress_frame(frame, s.compressor, 1) }
 }
 
-fn test_malformed(t: *testing.T) {
-    let m = sample_message(0)
-    let frame = encode_message(m, false)
-    t.equal(outcome(frame[..20]), "protocol")
-    var bad = frame
-    bad[12] = 1
-    t.equal(outcome(bad), "protocol")
-    var kind = frame
-    kind[21 + m.body.len] = 9
-    t.equal(outcome(kind), "protocol")
-}
-
-fn compressed_round_trip(t: *testing.T, compressor: i64) {
-    let m = sample_message(flag_more_to_come)
-    let frame = encode_message(m, false)
-    let packed = compress_frame(frame, compressor, 3)
-    t.equal(io.le32(packed, 12), op_compressed)
-    t.equal(io.le32(packed, 16), op_msg)
-    t.equal(io.le32(packed, 0), packed.len)
-    t.equal(i64(packed[24]), compressor)
-    let back = decode_message(packed) catch {
-        e => {
-            t.error("decode failed")
-            return
+fn test_a_message_reads_and_decodes_back_from_its_frame(t: *testing.T) {
+    let _ = t.check_property(800, 201, random_sent, fn(s: Sent) -> bool {
+        let frame = framed(s)
+        var stream: u8[] = []
+        io.append(mut stream, frame)
+        io.append(mut stream, frame)
+        let r = io.reader(dripping(stream, s.piece))
+        var expected = s.message
+        if s.checksum {
+            expected.flags = expected.flags | 1
         }
+        for _ in 0..2 {
+            let read = read_frame(r) catch {
+                _ => return false
+            }
+            let back = decode_message(read) catch {
+                _ => return false
+            }
+            if message_text(back) != message_text(expected) || io.le32(read, 0) != frame.len {
+                return false
+            }
+        }
+        let _ = read_frame(r) catch {
+            _ => return true
+        }
+        false
+    })
+}
+
+fn test_any_frame_decodes_to_a_message_that_encodes_back_to_it(t: *testing.T) {
+    var r = rand.seeded(202)
+    var seeds: u8[][] = []
+    for _ in 0..6 {
+        var s = random_sent(mut r)
+        s.checksum = false
+        seeds.push(encode_message(s.message, false))
     }
-    t.equal(back.flags, flag_more_to_come)
-    t.equal_slice(back.body, m.body)
-    same_documents(t, back.sequences[0].documents, m.sequences[0].documents)
+    let _ = t.check_bytes(4000, 203, 200, seeds, fn(data: u8[]) -> bool {
+        if data.len < 16 {
+            return true
+        }
+        let m = decode_message(data) catch {
+            Protocol => return true
+            Unsupported => return io.le32(data, 12) == 2012
+            _ => return false
+        }
+        if (m.flags & 1) != 0 || io.le32(data, 12) != 2013 || data[20] != 0 {
+            return true
+        }
+        let again = encode_message(m, false)
+        text.encode_hex(again[4..]) == text.encode_hex(data[4..])
+    })
 }
 
-fn test_snappy(t: *testing.T) {
-    compressed_round_trip(t, compressor_snappy)
+struct Flip {
+    sent: Sent
+    at: i64
+    bit: i64
 }
 
-fn test_zlib(t: *testing.T) {
-    compressed_round_trip(t, compressor_zlib)
+fn test_a_checksum_catches_any_flipped_bit_after_the_flags(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Flip {
+        var s = random_sent(mut r)
+        s.checksum = true
+        Flip { sent: s, at: rand.below(mut r, 4096), bit: rand.below(mut r, 8) }
+    }
+    let _ = t.check_property(800, 204, gen, fn(f: Flip) -> bool {
+        var frame = encode_message(f.sent.message, true)
+        let at = 20 + f.at % (frame.len - 20)
+        frame[at] = frame[at] ^ u8(1 << f.bit)
+        let _ = decode_message(frame) catch {
+            Protocol => return true
+            _ => return false
+        }
+        false
+    })
 }
 
-fn test_zstd(t: *testing.T) {
-    compressed_round_trip(t, compressor_zstd)
+struct Flagged {
+    sent: Sent
+    extra: i64
 }
 
-fn test_noop_compressor(t: *testing.T) {
-    let m = sample_message(0)
-    let frame = encode_message(m, false)
-    let packed = compress_frame(frame, compressor_none, 0)
-    t.equal_slice(packed, frame)
+fn test_flags_outside_the_known_low_bits_are_refused(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Flagged { Flagged { sent: random_sent(mut r), extra: 1 << rand.between(mut r, 2, 20) } }
+    let _ = t.check_property(400, 205, gen, fn(f: Flagged) -> bool {
+        var m = f.sent.message
+        m.flags = m.flags | f.extra
+        let ok = decode_message(encode_message(m, false)) catch {
+            Protocol => return f.extra < 65536
+            _ => return false
+        }
+        f.extra >= 65536 && ok.flags == m.flags
+    })
 }
 
-fn test_unknown_compressor(t: *testing.T) {
-    let m = sample_message(0)
-    let frame = encode_message(m, false)
-    var packed = compress_frame(frame, compressor_snappy, 0)
-    packed[24] = 9
-    t.equal(outcome(packed), "unsupported")
+struct Packed {
+    sent: Sent
+    byte: i64
+}
+
+fn test_a_compressed_frame_names_a_known_compressor_or_is_unsupported(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Packed {
+        var s = random_sent(mut r)
+        s.checksum = false
+        s.compressor = rand.between(mut r, 1, 3)
+        Packed { sent: s, byte: rand.between(mut r, 0, 255) }
+    }
+    let _ = t.check_property(400, 206, gen, fn(p: Packed) -> bool {
+        var frame = framed(p.sent)
+        let original = frame[24]
+        frame[24] = u8(p.byte)
+        let back = decode_message(frame) catch {
+            Unsupported => return p.byte > 3
+            Protocol => return p.byte <= 3 && p.byte != i64(original)
+            _ => return false
+        }
+        p.byte == i64(original) && message_text(back) == message_text(p.sent.message)
+    })
 }

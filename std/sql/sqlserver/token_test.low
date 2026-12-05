@@ -1,0 +1,452 @@
+import std/io
+import std/rand
+import std/slices
+import std/sql
+import std/testing
+import std/text
+
+enum ColumnKind {
+    BigInt
+    Int4
+    Flag
+    Wide
+    WideMax
+    Blob
+    Legacy
+}
+
+struct Cell {
+    present: bool
+    number: i64
+    words: str
+}
+
+enum Item {
+    Results(kinds: ColumnKind[], rows: Cell[][], compressed: bool[])
+    Finished(kind: u8, counted: bool, count: i64)
+    Report(error: bool, number: i64, class: i64)
+    Env(kind: u8, value: str)
+}
+
+fn random_cell(mut r: rand.Rng, kind: ColumnKind) -> Cell {
+    let present = kind == Int4 || rand.chance(mut r, 0.75)
+    let number = match kind {
+        Int4 => rand.between(mut r, -0x80000000, 0x7FFFFFFF)
+        Flag => rand.below(mut r, 2)
+        _ => i64(rand.next(mut r))
+    }
+    Cell { present, number, words: random_text(mut r, if kind == WideMax { 9 } else { 5 }) }
+}
+
+fn random_item(mut r: rand.Rng) -> Item {
+    match rand.below(mut r, 8) {
+        0 => Item.Finished(u8(rand.pick(mut r, [0xFD, 0xFF, 0xFE]) ?? 0xFD), rand.chance(mut r, 0.7), rand.between(mut r, 0, 1 << 40))
+        1 => Item.Report(rand.chance(mut r, 0.4), rand.between(mut r, -5, 60000), rand.between(mut r, 0, 19))
+        2 => Item.Env(u8(rand.pick(mut r, [1, 2, 3, 7]) ?? 1), random_text(mut r, 6))
+        _ => {
+            var kinds: ColumnKind[] = []
+            for _ in 0..rand.between(mut r, 1, 10) {
+                kinds.push(rand.pick(mut r, [ColumnKind.BigInt, ColumnKind.Int4, ColumnKind.Flag, ColumnKind.Wide, ColumnKind.WideMax, ColumnKind.Blob, ColumnKind.Legacy]) ?? ColumnKind.BigInt)
+            }
+            var rows: Cell[][] = []
+            var compressed: bool[] = []
+            for _ in 0..rand.between(mut r, 0, 3) {
+                var row: Cell[] = []
+                for k in kinds {
+                    row.push(random_cell(mut r, k))
+                }
+                let nbc = rand.chance(mut r, 0.5)
+                if !nbc {
+                    for i, k in kinds {
+                        if k == Int4 {
+                            row[i].present = true
+                        }
+                    }
+                }
+                rows.push(row)
+                compressed.push(nbc)
+            }
+            Item.Results(kinds, rows, compressed)
+        }
+    }
+}
+
+fn put_le(mut b: u8[], v: i64, n: i64) {
+    io.append(mut b, le(v, n))
+}
+
+fn put_wide_name(mut b: u8[], s: str) {
+    let units = utf16_bytes(s)
+    b.push(u8(units.len / 2))
+    io.append(mut b, units)
+}
+
+fn put_type(mut b: u8[], kind: ColumnKind) {
+    let collation: u8[] = [9, 4, 0xD0, 0, 0x34]
+    match kind {
+        BigInt => io.append(mut b, [0x26, 8])
+        Int4 => b.push(0x38)
+        Flag => io.append(mut b, [0x68, 1])
+        Wide => {
+            io.append(mut b, [0xE7, 0x40, 0x1F])
+            io.append(mut b, collation)
+        }
+        WideMax => {
+            io.append(mut b, [0xE7, 0xFF, 0xFF])
+            io.append(mut b, collation)
+        }
+        Blob => io.append(mut b, [0xA5, 0x40, 0x1F])
+        Legacy => {
+            io.append(mut b, octets([0x23, 0xFF, 0xFF, 0xFF, 0x7F]))
+            io.append(mut b, collation)
+            b.push(1)
+            let table = utf16_bytes("t")
+            put_le(mut b, table.len / 2, 2)
+            io.append(mut b, table)
+        }
+    }
+}
+
+fn put_cell(mut b: u8[], kind: ColumnKind, cell: Cell) {
+    match kind {
+        BigInt => if cell.present { io.append(mut b, slices.concat(octets([8]), le(cell.number, 8))) } else { b.push(0) }
+        Int4 => put_le(mut b, cell.number, 4)
+        Flag => if cell.present { io.append(mut b, [1, u8(cell.number)]) } else { b.push(0) }
+        Wide => {
+            if cell.present {
+                let units = utf16_bytes(cell.words)
+                put_le(mut b, units.len, 2)
+                io.append(mut b, units)
+            } else {
+                put_le(mut b, 0xFFFF, 2)
+            }
+        }
+        WideMax => {
+            if !cell.present {
+                put_le(mut b, -1, 8)
+                return
+            }
+            let units = utf16_bytes(cell.words)
+            put_le(mut b, if cell.number % 2 == 0 { units.len } else { -2 }, 8)
+            var at = 0
+            for at < units.len {
+                let piece = if units.len - at > 6 { 6 } else { units.len - at }
+                put_le(mut b, piece, 4)
+                io.append(mut b, units[at..at + piece])
+                at += piece
+            }
+            put_le(mut b, 0, 4)
+        }
+        Legacy => {
+            if !cell.present {
+                b.push(0)
+                return
+            }
+            b.push(16)
+            io.append(mut b, random_pointer())
+            put_le(mut b, cell.number & 0xFFFF, 8)
+            let ascii = ascii_of(cell.words)
+            put_le(mut b, ascii.len, 4)
+            io.append(mut b, ascii)
+        }
+        Blob => {
+            if cell.present {
+                let data = utf16_bytes(cell.words)
+                put_le(mut b, data.len, 2)
+                io.append(mut b, data)
+            } else {
+                put_le(mut b, 0xFFFF, 2)
+            }
+        }
+    }
+}
+
+fn random_pointer() -> u8[] {
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+}
+
+fn ascii_of(s: str) -> u8[] {
+    var out: u8[] = []
+    for i in 0..s.len {
+        if s[i] < 0x80 {
+            out.push(s[i])
+        }
+    }
+    out
+}
+
+fn cell_value(kind: ColumnKind, cell: Cell) -> sql.Value {
+    if !cell.present {
+        return sql.Value.Null
+    }
+    match kind {
+        BigInt => sql.Value.Int(cell.number)
+        Int4 => sql.Value.Int(cell.number)
+        Flag => sql.Value.Bool(cell.number != 0)
+        Blob => sql.Value.Bytes(utf16_bytes(cell.words))
+        Legacy => sql.Value.Text(str(ascii_of(cell.words)))
+        _ => sql.Value.Text(cell.words)
+    }
+}
+
+fn put_results(mut b: u8[], kinds: ColumnKind[], rows: Cell[][], compressed: bool[]) {
+    b.push(0x81)
+    put_le(mut b, kinds.len, 2)
+    for i, k in kinds {
+        io.append(mut b, [0, 0, 0, 0, 9, 0])
+        put_type(mut b, k)
+        put_wide_name(mut b, "c{i}")
+    }
+    for j, row in rows {
+        if compressed[j] {
+            b.push(0xD2)
+            let bitmap: u8[] = __make((kinds.len + 7) / 8)
+            for i, cell in row {
+                if !cell.present {
+                    bitmap[i / 8] = bitmap[i / 8] | u8(1 << (i % 8))
+                }
+            }
+            io.append(mut b, bitmap)
+            for i, cell in row {
+                if cell.present {
+                    put_cell(mut b, kinds[i], cell)
+                }
+            }
+        } else {
+            b.push(0xD1)
+            for i, cell in row {
+                put_cell(mut b, kinds[i], cell)
+            }
+        }
+    }
+}
+
+fn put_report(mut b: u8[], error: bool, number: i64, class: i64) {
+    var body: u8[] = []
+    put_le(mut body, number, 4)
+    body.push(3)
+    body.push(u8(class))
+    let message = utf16_bytes("m{number}")
+    put_le(mut body, message.len / 2, 2)
+    io.append(mut body, message)
+    put_wide_name(mut body, "srv")
+    put_wide_name(mut body, "")
+    put_le(mut body, 12, 4)
+    b.push(if error { 0xAA } else { 0xAB })
+    put_le(mut b, body.len, 2)
+    io.append(mut b, body)
+}
+
+fn put_env(mut b: u8[], kind: u8, value: str) {
+    var body: u8[] = [kind]
+    put_wide_name(mut body, value)
+    put_wide_name(mut body, "old")
+    b.push(0xE3)
+    put_le(mut b, body.len, 2)
+    io.append(mut b, body)
+}
+
+fn put_done(mut b: u8[], kind: u8, status: i64, count: i64) {
+    b.push(kind)
+    put_le(mut b, status, 2)
+    put_le(mut b, 0xC1, 2)
+    put_le(mut b, count, 8)
+}
+
+fn token_bytes(items: Item[]) -> u8[] {
+    var b: u8[] = []
+    for item in items {
+        match item {
+            Results(kinds, rows, compressed) => put_results(mut b, kinds, rows, compressed)
+            Finished(kind, counted, count) => put_done(mut b, kind, if counted { 0x11 } else { 0x01 }, count)
+            Report(error, number, class) => put_report(mut b, error, number, class)
+            Env(kind, value) => put_env(mut b, kind, value)
+        }
+    }
+    put_done(mut b, 0xFD, 0, 0)
+    b
+}
+
+fn framed(tokens: u8[], piece: i64) -> u8[] {
+    var out: u8[] = []
+    var at = 0
+    for {
+        let stop = if tokens.len - at > piece { at + piece } else { tokens.len }
+        let length = stop - at + 8
+        io.append(mut out, [0x04, if stop == tokens.len { 1 } else { 0 }, u8(length / 256), u8(length % 256), 0, 0, 1, 0])
+        io.append(mut out, tokens[at..stop])
+        at = stop
+        if at == tokens.len {
+            return out
+        }
+    }
+    out
+}
+
+struct Reply {
+    items: Item[]
+    piece: i64
+}
+
+fn random_reply(mut r: rand.Rng) -> Reply {
+    var items: Item[] = []
+    for _ in 0..rand.between(mut r, 0, 6) {
+        items.push(random_item(mut r))
+    }
+    Reply { items, piece: rand.between(mut r, 1, 64) }
+}
+
+fn expected_events(items: Item[]) -> str {
+    var events: str[] = []
+    var notices: str[] = []
+    var errors: str[] = []
+    var total = 0
+    for item in items {
+        match item {
+            Results(kinds, rows, _) => {
+                var names: str[] = []
+                for i in 0..kinds.len {
+                    names.push("c{i}")
+                }
+                events.push("columns {text.join(names, ",")}")
+                for row in rows {
+                    var cells: str[] = []
+                    for i, cell in row {
+                        cells.push(shown(cell_value(kinds[i], cell)))
+                    }
+                    events.push("row {text.join(cells, ",")}")
+                }
+            }
+            Finished(kind, counted, count) => {
+                if kind != 0xFE {
+                    events.push(if counted { "done {count}" } else { "done none" })
+                }
+                if counted && kind != 0xFE {
+                    total += count
+                }
+            }
+            Report(error, number, _) => {
+                notices.push("message {number}")
+                if error {
+                    errors.push("{number}")
+                }
+            }
+            Env(kind, value) => {
+                if kind == 1 {
+                    notices.push("setting database={value}")
+                } else if kind == 2 {
+                    notices.push("setting language={value}")
+                }
+            }
+        }
+    }
+    events.push("done none")
+    let outcome = if errors.len > 0 { "server {text.join(errors, ",")}" } else { "count {total}" }
+    "{text.join(events, ";")} | {text.join(notices, ";")} | {outcome}"
+}
+
+fn driven_events(reply: Reply) -> str {
+    let sink = new(Sink { written: [], reply: framed(token_bytes(reply.items), reply.piece) })
+    let c = conn_on(sink)
+    var events: str[] = []
+    var notices: str[] = []
+    c.session.notice = fn(n: sql.Notice) {
+        match n {
+            Message(d) => notices.push("message {d.code}")
+            Setting(name, value) => notices.push("setting {name}={value}")
+            _ => notices.push("other")
+        }
+    }
+    let receive = fn(e: sql.Event) -> bool {
+        match e {
+            Columns(columns) => {
+                var names: str[] = []
+                for column in columns {
+                    names.push(column.name)
+                }
+                events.push("columns {text.join(names, ",")}")
+            }
+            Row(values) => {
+                var cells: str[] = []
+                for v in values {
+                    cells.push(shown(v))
+                }
+                events.push("row {text.join(cells, ",")}")
+            }
+            Done(count) => {
+                events.push(match count {
+                    some(n) => "done {n}"
+                    none => "done none"
+                })
+            }
+        }
+        true
+    }
+    let count = drive(c, receive) catch {
+        Server(ds) => {
+            var codes: str[] = []
+            for d in ds {
+                codes.push(d.code)
+            }
+            return "{text.join(events, ";")} | {text.join(notices, ";")} | server {text.join(codes, ",")}"
+        }
+        _ => return "failed"
+    }
+    "{text.join(events, ";")} | {text.join(notices, ";")} | count {count}"
+}
+
+fn test_a_token_stream_split_across_packets_reports_what_a_model_expects(t: *testing.T) {
+    let _ = t.check_shrunk(800, 92, random_reply, fn(reply: Reply) -> bool { driven_events(reply) == expected_events(reply.items) }, fn(reply: Reply) -> Reply[] {
+        var out: Reply[] = []
+        for items in testing.shrink_slice(reply.items) {
+            out.push(Reply { items, piece: reply.piece })
+        }
+        if reply.piece < 64 {
+            out.push(Reply { items: reply.items, piece: 64 })
+        }
+        out
+    })
+}
+
+fn packet_size_after(value: str) -> str {
+    let sink = new(Sink { written: [] })
+    let c = conn_on(sink)
+    var body: u8[] = [4]
+    put_wide_name(mut body, value)
+    put_wide_name(mut body, "4096")
+    c.payload = slices.concat(le(body.len, 2), body)
+    c.at = 0
+    c.last = true
+    env_change(c) catch {
+        Protocol => return "protocol"
+        _ => return "other"
+    }
+    "{c.packet_size}"
+}
+
+fn test_a_packet_size_change_is_kept_only_within_the_tds_limits(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str {
+        match rand.below(mut r, 3) {
+            0 => "{rand.between(mut r, 0, 40000)}"
+            1 => random_text(mut r, 3)
+            _ => "{rand.between(mut r, 500, 520)}"
+        }
+    }
+    let _ = t.check_property(1500, 93, gen, fn(value: str) -> bool {
+        let n = text.parse_int(value) or -1
+        let want = if n >= 512 && n <= 32767 { "{n}" } else { "protocol" }
+        packet_size_after(value) == want
+    })
+}
+
+fn test_any_reply_bytes_end_in_a_result_or_a_clean_error(t: *testing.T) {
+    let seeds = [framed(token_bytes([Item.Results([ColumnKind.BigInt, ColumnKind.Wide, ColumnKind.WideMax], [[Cell { present: true, number: 5, words: "ab" }, Cell { present: false, number: 0, words: "" }, Cell { present: true, number: 2, words: "xyz" }]], [true])]), 7), framed(token_bytes([Item.Report(true, 208, 16), Item.Env(1, "db")]), 64)]
+    let _ = t.check_bytes(1500, 94, 120, seeds, fn(data: u8[]) -> bool {
+        let sink = new(Sink { written: [], reply: data })
+        let c = conn_on(sink)
+        let _ = drive(c, fn(e) -> bool { true }) catch {
+            _ => return true
+        }
+        true
+    })
+}
