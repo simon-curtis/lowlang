@@ -42,7 +42,19 @@ All three are `Unsupported` on Linux.
 | Area | Functions |
 | --- | --- |
 | Files | `open` with an `Open` mode, `stat`, `fstat`, `access`, `chmod`, `chown`, `set_times`, `unlink`, `rmdir`, `mkdir`, `rename`, `symlink`, `link`, `readlink`, `statfs`, `lock`, `seek`, `fsync`, `ftruncate`, `list_dir`, `random_bytes`, and `memory_file` and `seal`, which make an in-memory file and seal it against changes |
-| Processes | `fork_exec`, `reap`, `kill`, `kill_group`, signal dispositions and handlers, identity, working directory, `arguments`, `environment`, `executable_path`, anonymous and executable memory, `map_fork_marker` (a page that reads 0 in a forked child) and `exit_process` |
+| Processes | `fork_exec`, `reap`, `poll_child`, `kill`, `kill_group`, signal dispositions and handlers, identity, working directory, `arguments`, `environment`, `executable_path`, anonymous and executable memory, `map_fork_marker` (a page that reads 0 in a forked child) and `exit_process` |
+
+### Job control
+
+These functions let a shell run each job in its own process group and hand it the terminal. On Windows they fail with `Unsupported`. The exceptions are `process_group`, which returns the process id, and `poll_child`, which reports only an ended child.
+
+| Function | What it does |
+| --- | --- |
+| `process_group` and `set_process_group` | Read the caller's process group and move a process into a group. |
+| `foreground_group` and `set_foreground_group` | Read and set the foreground process group of a terminal. Setting it blocks `SIGTTOU`, so a caller in the background is not stopped. |
+| `poll_child` | Reports a `ChildEvent` without waiting: `Ended`, `Stopped` or `Continued`. The process descriptor becomes readable only when the child ends. So a caller watches `SIGCHLD` to learn of a stop. |
+
+`Launch.process_group` places the child in a group before the program runs, and `Launch.foreground` gives that group the terminal.
 
 ### Error numbers
 
@@ -3474,8 +3486,10 @@ A `Command` also takes these settings:
 - `Credentials` to run as
 - a `root` directory to change into first
 - a `program_fd` to execute in place of a path
+- a `process_group` to start or join, as a job-control shell places each job. Unlike `group`, it does not end the child with the parent.
+- a `foreground` terminal, whose foreground process group becomes the child's group before the program runs
 
-On Windows, a `Session` other than `Same`, `Credentials`, a `root` and a `program_fd` fail with `Unsupported`.
+On Windows, a `Session` other than `Same`, `Credentials`, a `root`, a `program_fd`, a `process_group` and a `foreground` fail with `Unsupported`.
 
 | Function | What it does |
 | --- | --- |
@@ -3488,10 +3502,10 @@ The module also has these functions:
 - `start_handle` and `adopt`
 - `wait`
 - `kill`, which takes a `std/os/signal` `Signal`
-- `wait_on`, `wait_exit_on` and `kill_on` on the shared `ChildHandle`
+- `wait_on`, `wait_exit_on`, `poll_on` and `kill_on` on the shared `ChildHandle`
 - `success`, which tells whether an `Exit` is a normal exit with status `0`
 
-An `Exit` is `Exited(code)` or `Signaled(signal)`, and `signal` has the same `Signal` type. `wait_exit_on` waits without reaping, so the process group can still be signalled.
+An `Exit` is `Exited(code)` or `Signaled(signal)`, and `signal` has the same `Signal` type. `wait_exit_on` waits without reaping, so the process group can still be signalled. `poll_on` does not wait. It returns an `Event`, which is `Ended(exit)`, `Stopped(signal)` or `Continued`, or `none` when nothing changed.
 
 ## std/perf
 

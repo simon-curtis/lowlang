@@ -432,6 +432,9 @@ struct Child {
     has_identity: bool
     has_root: bool
     has_dir: bool
+    process_group: i64
+    foreground: i64
+    scratch: u8[]
 }
 
 fn exec_child(c: *Child) {
@@ -440,6 +443,12 @@ fn exec_child(c: *Child) {
         r = __syscall(112)
     } else if c.group {
         __syscall(109, 0, 0)
+    }
+    if r >= 0 && c.process_group >= 0 {
+        r = __syscall(109, 0, c.process_group)
+    }
+    if r >= 0 && c.foreground >= 0 {
+        r = take_terminal(c.foreground, __syscall(111), c.scratch)
     }
     r = redirect(r, c.stdin, 0)
     r = redirect(r, c.stdout, 1)
@@ -471,6 +480,61 @@ fn exec_child(c: *Child) {
     report_failure(c.failure, r)
 }
 
+/// Makes `group` the foreground process group of the terminal `fd` and returns the result of the `ioctl`. It blocks `SIGTTOU` meanwhile, as a process in the background must. `scratch` holds 24 bytes for the group id and the signal masks.
+fn take_terminal(fd: i64, group: i64, scratch: u8[]) -> i64 {
+    io.set_le32(scratch, 0, group)
+    io.set_le64(scratch, 8, 1 << 21)
+    __syscall(14, 0, __slice_ptr(scratch[8..]), __slice_ptr(scratch[16..]), 8)
+    let r = __syscall(16, fd, 0x5410, __slice_ptr(scratch))
+    __syscall(14, 2, __slice_ptr(scratch[16..]), 0, 8)
+    r
+}
+
+/// Returns the process group of the calling process. On Windows, which has no process groups, it returns the process id.
+pub fn process_group() -> i64 {
+    __syscall(111)
+}
+
+/// Moves the process `pid` into the process group `group`. A `pid` of `0` moves the caller, and a `group` of `0` starts a group that the process leads. Windows fails with `Unsupported`.
+pub fn set_process_group(pid: i64, group: i64) ! io.Error {
+    io.syscall_result(__syscall(109, pid, group))?
+}
+
+/// Returns the foreground process group of the terminal `fd`. Windows fails with `Unsupported`.
+pub fn foreground_group(fd: i64) -> i64 ! io.Error {
+    let b = io.buffer(4)
+    io.syscall_result(__syscall(16, fd, 0x540F, __slice_ptr(b)))?
+    io.le32(b, 0)
+}
+
+/// Makes `group` the foreground process group of the terminal `fd`. A job-control shell does this to hand a job the terminal or take it back. It blocks `SIGTTOU` meanwhile, so the kernel does not stop a caller in the background. Windows fails with `Unsupported`.
+pub fn set_foreground_group(fd: i64, group: i64) ! io.Error {
+    io.syscall_result(take_terminal(fd, group, io.buffer(24)))?
+}
+
+/// Reports a change in the state of the child behind the process descriptor `pidfd` without waiting. The change is an end, a stop or a resumption, and an end reaps the child. Returns `none` when nothing has changed since the last report.
+///
+/// The descriptor becomes readable only when the child ends. So a caller that waits for a stop also watches `SIGCHLD`. Windows reports only the end.
+pub fn poll_child(pidfd: i64) -> ChildEvent? ! io.Error {
+    let info = io.buffer(128)
+    for {
+        let r = __syscall(247, 3, pidfd, __slice_ptr(info), 1 | 2 | 4 | 8, 0)
+        if r == -4 {
+            continue
+        }
+        io.syscall_result(r)?
+        break
+    }
+    if io.le32(info, 16) == 0 {
+        return none
+    }
+    match io.le32(info, 8) {
+        5 => some(Stopped(io.le32(info, 24)))
+        6 => some(Continued)
+        code => some(Ended(Reaped { exited: code == 1, value: io.le32(info, 24) }))
+    }
+}
+
 fn abandon(pid: i64) {
     __syscall(62, pid, 9)
     wait_child(1, pid) or Reaped { exited: false, value: 0 }
@@ -481,6 +545,7 @@ fn abandon(pid: i64) {
 /// On Linux the child does these steps in order:
 ///
 /// - It changes its session.
+/// - It joins `l.process_group` and gives that group the terminal `l.foreground`.
 /// - It takes its standard streams and keeps the descriptors of `l.keep` open.
 /// - For `Session.Terminal`, it makes its standard input the controlling terminal.
 /// - It changes its root to `l.root`.
@@ -490,7 +555,7 @@ fn abandon(pid: i64) {
 ///
 /// A step that fails ends the child before the program runs. So the program never runs with the caller's credentials when the caller asked for others. The caller waits for the child to report on a pipe that closes when the program is executed. So the call parks the green thread until then.
 ///
-/// Fails with the system error when the pipe, the fork or, on Windows, the start fails. On Linux a failed step in the child comes back in `Spawned.failure`. The value is `Denied` when the caller may not take the credentials, or the error of `chroot`, `chdir`, `execve` or `execveat`. On Windows `Spawned.failure` is always `none`. On Windows a `Session` other than `Same`, an identity, a root or a program descriptor fails with `Unsupported`.
+/// Fails with the system error when the pipe, the fork or, on Windows, the start fails. On Linux a failed step in the child comes back in `Spawned.failure`. The value is `Denied` when the caller may not take the credentials, or the error of `chroot`, `chdir`, `execve` or `execveat`. On Windows `Spawned.failure` is always `none`. On Windows a `Session` other than `Same`, an identity, a root, a program descriptor, a process group or a foreground terminal fails with `Unsupported`.
 pub fn fork_exec(l: Launch) -> Spawned ! io.Error {
     record("exec", l.path)
     let argv_strings = c_strings(l.argv)
@@ -527,6 +592,9 @@ pub fn fork_exec(l: Launch) -> Spawned ! io.Error {
         has_identity: l.identity != none
         has_root: l.root.len > 0
         has_dir: l.dir.len > 0
+        process_group: l.process_group
+        foreground: l.foreground
+        scratch: io.buffer(24)
     })
     let pid = __syscall(57)
     if pid == 0 {
