@@ -1,5 +1,6 @@
 import std/crypto/hash
 import std/net
+import std/rand
 import std/slices
 import std/stun
 import std/testing
@@ -11,18 +12,21 @@ struct Server {
     nonce: str
     relayed: net.Addr
     mapped: net.Addr
+    omit_relayed: bool
     allocated: bool
     stale_nonces: i64
     lifetimes: i64[]
     permissions: u8[][]
+    refused: u8[][]
     channels: [i64: net.Addr]
     methods: i64[]
     to_client: u8[][]
     to_peers: Payload[]
+    answering: bool
 }
 
-fn addr(text: str) -> net.Addr {
-    net.parse_addr(text) or panic("addr {text}")
+fn address(text: str) -> net.Addr {
+    net.parse_addr(text) or panic("address {text}")
 }
 
 fn server() -> *Server {
@@ -31,34 +35,32 @@ fn server() -> *Server {
         password: "secret"
         realm: "example.org"
         nonce: "n1"
-        relayed: addr("198.51.100.7:49152")
-        mapped: addr("203.0.113.5:40000")
+        relayed: address("198.51.100.7:49152")
+        mapped: address("203.0.113.5:40000")
+        omit_relayed: false
         allocated: false
         stale_nonces: 0
         lifetimes: []
         permissions: []
+        refused: []
         channels: [:]
         methods: []
         to_client: []
         to_peers: []
+        answering: true
     })
 }
 
-fn permitted(s: *Server, ip: u8[]) -> bool {
-    for p in s.permissions {
-        if hash.equal(p, ip) {
-            return true
-        }
-    }
-    false
+fn listed(ips: u8[][], ip: u8[]) -> bool {
+    ips.any(fn(p) { hash.equal(p, ip) })
 }
 
-fn answer(s: *Server, request: stun.Message, class: stun.Class) -> stun.Message {
+fn reply_to(request: stun.Message, class: stun.Class) -> stun.Message {
     stun.Message { class, method: request.method, transaction: request.transaction }
 }
 
 fn refuse(s: *Server, request: stun.Message, code: i64) {
-    var m = answer(s, request, stun.Class.Error)
+    var m = reply_to(request, stun.Class.Error)
     stun.add_error_code(mut m, code, "refused")
     stun.add_text(mut m, stun.attr_realm, s.realm)
     stun.add_text(mut m, stun.attr_nonce, s.nonce)
@@ -88,11 +90,7 @@ fn authenticated(s: *Server, m: stun.Message) -> bool {
     ok
 }
 
-fn succeed(s: *Server, request: stun.Message, m: stun.Message) {
-    s.to_client.push(stun.seal(m, stun.Protection { key: stun.long_term_key(s.username, s.realm, s.password) }))
-}
-
-fn serve(s: *Server, datagram: u8[]) {
+fn take(s: *Server, datagram: u8[]) {
     if is_channel_data(datagram) {
         let framed = parse_channel_data(datagram) or return
         let peer = s.channels[framed.number] ?? return
@@ -103,9 +101,12 @@ fn serve(s: *Server, datagram: u8[]) {
     s.methods.push(m.method)
     if m.class == stun.Class.Indication {
         let peer = stun.get_xor_address(m, stun.attr_xor_peer_address) or return
-        if m.method == stun.send && permitted(s, peer.ip) {
+        if m.method == stun.send && listed(s.permissions, peer.ip) {
             s.to_peers.push(Payload { peer, data: stun.find(m, stun.attr_data) ?? [] })
         }
+        return
+    }
+    if !s.answering {
         return
     }
     if s.stale_nonces > 0 && stun.get_text(m, stun.attr_username) != none {
@@ -115,10 +116,12 @@ fn serve(s: *Server, datagram: u8[]) {
     if !authenticated(s, m) {
         return
     }
-    var ok = answer(s, m, stun.Class.Success)
+    var ok = reply_to(m, stun.Class.Success)
     if m.method == stun.allocate {
         s.allocated = true
-        stun.add_xor_address(mut ok, stun.attr_xor_relayed_address, s.relayed)
+        if !s.omit_relayed {
+            stun.add_xor_address(mut ok, stun.attr_xor_relayed_address, s.relayed)
+        }
         stun.add_xor_address(mut ok, stun.attr_xor_mapped_address, s.mapped)
         stun.add_u32(mut ok, stun.attr_lifetime, 600)
     } else if m.method == stun.refresh {
@@ -128,6 +131,10 @@ fn serve(s: *Server, datagram: u8[]) {
         stun.add_u32(mut ok, stun.attr_lifetime, lifetime)
     } else if m.method == stun.create_permission {
         let peer = stun.get_xor_address(m, stun.attr_xor_peer_address) or return
+        if listed(s.refused, peer.ip) {
+            refuse(s, m, 403)
+            return
+        }
         s.permissions.push(peer.ip)
     } else if m.method == stun.channel_bind {
         let peer = stun.get_xor_address(m, stun.attr_xor_peer_address) or return
@@ -135,11 +142,11 @@ fn serve(s: *Server, datagram: u8[]) {
         s.channels[number] = peer
         s.permissions.push(peer.ip)
     }
-    succeed(s, m, ok)
+    s.to_client.push(stun.seal(ok, stun.Protection { key: stun.long_term_key(s.username, s.realm, s.password) }))
 }
 
-fn from_peer(s: *Server, peer: net.Addr, data: u8[]) {
-    if !permitted(s, peer.ip) {
+fn arrive_from_peer(s: *Server, peer: net.Addr, data: u8[]) {
+    if !listed(s.permissions, peer.ip) {
         return
     }
     for number, bound in s.channels {
@@ -154,15 +161,54 @@ fn from_peer(s: *Server, peer: net.Addr, data: u8[]) {
     s.to_client.push(stun.encode(m))
 }
 
-fn exchange(c: *Client, s: *Server, now: i64) -> Payload[] {
+fn is_response(d: u8[]) -> bool {
+    let m = stun.parse(d) or return false
+    m.class == stun.Class.Success || m.class == stun.Class.Error
+}
+
+fn joined(parts: u8[][]) -> u8[] {
+    var out: u8[] = []
+    for p in parts {
+        for b in p {
+            out.push(b)
+        }
+    }
+    out
+}
+
+fn exchange(c: *Client, s: *Server, now: i64, chunk: i64, twice: bool) -> Payload[] {
     var delivered: Payload[] = []
-    for round in 0..8 {
+    let from_server = framer()
+    for _ in 0..8 {
+        var sent: u8[][] = []
         for {
             let d = poll_transmit(c) ?? break
-            serve(s, d)
+            sent.push(d)
         }
-        let replies = s.to_client
+        if streamed(c) {
+            let at_server = framer()
+            sent = feed(at_server, joined(sent)) or panic("client framing")
+        }
+        for d in sent {
+            take(s, d)
+        }
+        var replies = s.to_client
         s.to_client = []
+        if twice {
+            replies = slices.concat(replies, slices.filter(replies, is_response))
+        }
+        if streamed(c) {
+            let wire = joined(replies)
+            replies = []
+            var at = 0
+            for at < wire.len {
+                let end = if chunk == 0 || at + chunk > wire.len { wire.len } else { at + chunk }
+                for m in feed(from_server, wire[at..end]) or panic("server framing") {
+                    replies.push(m)
+                }
+                at = end
+            }
+        }
         for d in replies {
             match receive(c, d, now) {
                 some(p) => delivered.push(p)
@@ -173,258 +219,518 @@ fn exchange(c: *Client, s: *Server, now: i64) -> Payload[] {
     delivered
 }
 
-fn allocated_client(s: *Server) -> *Client {
-    let c = client(Config { server: addr("192.0.2.1:3478"), username: "alice", password: "secret" })
+fn config_for(transport: Transport) -> Config {
+    Config { server: address("192.0.2.1:3478"), transport, username: "alice", password: "secret" }
+}
+
+fn allocated_over(s: *Server, transport: Transport) -> *Client {
+    let c = client(config_for(transport))
     start(c, 0)
-    exchange(c, s, 0)
+    let _ = exchange(c, s, 0, 0, false)
     c
 }
 
-fn test_allocate_answers_the_401_challenge_with_long_term_credentials(t: *testing.T) {
-    let s = server()
-    let c = allocated_client(s)
-    testing.error_if(t, c.state != State.Allocated || !s.allocated, "state {c.state}")
-    testing.error_if(t, !slices.equal(s.methods, [stun.allocate, stun.allocate]), "methods {s.methods}")
-    match poll_event(c) {
-        some(e) => match e {
-            Allocated(relayed, mapped) => {
-                testing.error_if(t, relayed.port != 49152 || mapped.port != 40000, "addresses")
-            }
-            Failed(code, _) => testing.error(t, "failed {code}")
-        }
-        none => testing.error(t, "no event")
+fn peer_at(k: i64) -> net.Addr {
+    address(["198.51.100.20:5000", "198.51.100.21:6000", "[2001:db8::5]:7000"][k])
+}
+
+enum Step {
+    Send(peer: i64, size: i64)
+    FromPeer(peer: i64, size: i64)
+    Exchange(chunk: i64)
+    ExchangeTwice
+    Wait(ms: i64)
+    Refuse(peer: i64)
+    Lose
+}
+
+fn random_step(mut r: rand.Rng) -> Step {
+    let peer = rand.below(mut r, 3)
+    match rand.below(mut r, 12) {
+        < 3 => Step.Send(peer, rand.between(mut r, 0, 9))
+        < 5 => Step.FromPeer(peer, rand.between(mut r, 0, 9))
+        < 7 => Step.Exchange(rand.pick(mut r, [0, 1, 3, 7, 64]) ?? 0)
+        < 8 => Step.ExchangeTwice
+        < 10 => Step.Wait(rand.pick(mut r, [1, 499, 500, 60000, 120000, 239999, 240000, 300000, 540000]) ?? 1)
+        < 11 => Step.Refuse(peer)
+        _ => Step.Lose
     }
 }
 
-fn test_a_stale_nonce_gets_the_new_nonce_and_the_request_sent_again(t: *testing.T) {
-    let s = server()
-    s.stale_nonces = 1
-    let c = allocated_client(s)
-    testing.error_if(t, c.state != State.Allocated, "state {c.state}")
-    testing.error_if(t, s.methods.len != 3, "{s.methods.len} requests")
+struct PeerModel {
+    stage: i64 = 0
+    queued: i64 = 0
+    refused: bool = false
+    issued_at: i64 = 0
+    expires: i64 = 0
+    bound_until: i64 = 0
+    to_peer: str[] = []
+    arrived: str[] = []
+    to_client: str[] = []
+    received: str[] = []
+    indications: i64 = 0
 }
 
-fn test_a_wrong_password_fails_the_allocation_with_401(t: *testing.T) {
-    let s = server()
-    s.password = "other"
-    let c = allocated_client(s)
-    testing.error_if(t, c.state != State.Failed, "state {c.state}")
-    let e = poll_event(c) ?? panic("no event")
-    match e {
-        Failed(code, _) => testing.error_if(t, code != 401, "code {code}")
-        _ => testing.error(t, "allocated")
+struct Model {
+    now: i64 = 0
+    wait: i64
+    refresh_at: i64 = 540000
+    lossy: bool = false
+    peers: PeerModel[]
+    refreshes: i64 = 0
+    permissions: i64 = 0
+    binds: i64 = 0
+    sent: str[][]
+    heard: str[][]
+}
+
+fn payload(tag: str, n: i64, size: i64) -> u8[] {
+    var out = bytes("{tag}{n}:")
+    for i in 0..size {
+        out.push(u8(i))
+    }
+    out
+}
+
+fn settle(m: *Model) {
+    for k in 0..m.peers.len {
+        if m.peers[k].stage == 1 {
+            m.permissions += 1
+            if m.peers[k].refused {
+                m.peers[k].stage = 0
+                m.peers[k].queued = 0
+                m.peers[k].to_peer = []
+            } else {
+                m.peers[k].stage = 2
+                m.peers[k].expires = m.now + 240000
+                m.peers[k].bound_until = m.now + 540000
+                m.peers[k].indications += m.peers[k].queued
+                m.binds += 1
+            }
+        }
+        if m.peers[k].stage == 2 {
+            m.peers[k].arrived = m.peers[k].to_peer
+            m.peers[k].received = m.peers[k].to_client
+        }
     }
 }
 
-fn test_data_waits_for_a_permission_then_moves_to_a_channel(t: *testing.T) {
-    let s = server()
-    let fresh = allocated_client(s)
-    let peer = addr("198.51.100.20:5000")
-    send_to(fresh, peer, [1, 2, 3], 10)
-    send_to(fresh, peer, [4], 10)
-    testing.error_if(t, fresh.outbox.len != 1, "{fresh.outbox.len} datagrams before the permission")
-    exchange(fresh, s, 10)
-    testing.error_if(t, s.to_peers.len != 2 || !slices.equal(s.to_peers[0].data, [1, 2, 3]) || !slices.equal(s.to_peers[1].data, [4]), "queued data {s.to_peers.len}")
-    testing.error_if(t, !slices.contains(s.methods, stun.create_permission) || !slices.contains(s.methods, stun.channel_bind), "methods {s.methods}")
-    let indications = s.methods.len
-    send_to(fresh, peer, [5, 6], 20)
-    exchange(fresh, s, 20)
-    testing.error_if(t, s.methods.len != indications, "a bound channel still sent a Send indication")
-    testing.error_if(t, s.to_peers.len != 3 || !slices.equal(s.to_peers[2].data, [5, 6]), "channel data to the peer")
-    from_peer(s, peer, [7, 8, 9])
-    let back = exchange(fresh, s, 20)
-    testing.error_if(t, back.len != 1 || !slices.equal(back[0].data, [7, 8, 9]) || back[0].peer.port != 5000, "channel data from the peer")
-    from_peer(s, addr("198.51.100.99:1"), [0])
-    testing.error_if(t, exchange(fresh, s, 20).len != 0, "data from a peer without a permission")
-}
-
-fn test_data_indications_from_a_permitted_peer_are_unwrapped(t: *testing.T) {
-    let s = server()
-    let c = allocated_client(s)
-    let peer = addr("198.51.100.20:5000")
-    s.permissions.push(peer.ip)
-    c.permissions.push(Permission { ip: peer.ip, granted: true, expires: 1000000, queued: [] })
-    from_peer(s, peer, [42])
-    let got = exchange(c, s, 0)
-    testing.error_if(t, got.len != 1 || got[0].data[0] != 42, "data indication")
-}
-
-fn test_the_allocation_is_refreshed_a_minute_before_it_expires_and_released_on_close(t: *testing.T) {
-    let s = server()
-    let c = allocated_client(s)
-    testing.error_if(t, next_timeout(c) != 540000, "refresh due at {next_timeout(c)}")
-    tick(c, 539999)
-    exchange(c, s, 539999)
-    testing.error_if(t, s.lifetimes.len != 0, "refreshed early")
-    tick(c, 540000)
-    exchange(c, s, 540000)
-    testing.error_if(t, !slices.equal(s.lifetimes, [600]), "refresh {s.lifetimes}")
-    close(c, 540001)
-    exchange(c, s, 540001)
-    testing.error_if(t, !slices.equal(s.lifetimes, [600, 0]) || s.allocated, "release {s.lifetimes}")
-}
-
-fn test_an_unanswered_allocate_fails_after_the_last_transmission(t: *testing.T) {
-    let c = client(Config { server: addr("192.0.2.1:3478"), username: "u", password: "p", transmissions: 3 })
-    start(c, 0)
-    var sends = 0
-    var now = 0
-    for c.state == State.Allocating && now < 100000 {
-        for poll_transmit(c) != none {
-            sends += 1
+fn next_due(m: *Model) -> i64 {
+    var due = m.refresh_at
+    for p in m.peers {
+        let candidates: i64[] = match p.stage {
+            1 => [p.issued_at + m.wait]
+            2 => [p.expires, p.bound_until]
+            _ => []
         }
-        now = next_timeout(c)
-        tick(c, now)
+        for d in candidates {
+            if d < due {
+                due = d
+            }
+        }
     }
-    testing.error_if(t, sends != 3 || c.state != State.Failed, "{sends} sends, state {c.state}")
+    due
 }
 
-fn test_channel_data_framing(t: *testing.T) {
-    let framed = encode_channel_data(0x4001, [1, 2, 3, 4, 5])
-    testing.error_if(t, framed.len != 12 || framed[0] != 0x40 || framed[1] != 0x01 || framed[3] != 5, "frame {framed}")
-    let back = parse_channel_data(framed) or panic("parse")
-    testing.error_if(t, back.number != 0x4001 || !slices.equal(back.data, [1, 2, 3, 4, 5]), "round trip")
-    testing.error_if(t, (parse_channel_data([0x40, 0x01, 0, 9, 1, 2, 3, 4]) or ChannelData { number: -1, data: [] }).number != -1, "length past the end")
-    testing.error_if(t, (parse_channel_data([0x50, 0x00, 0, 0]) or ChannelData { number: -1, data: [] }).number != -1, "number above 0x4FFF")
-    testing.error_if(t, is_channel_data([0x40, 0, 0]) || is_channel_data([0x00, 0x01, 0, 0]), "short or STUN")
+fn on_send(m: *Model, k: i64, data: str) {
+    m.sent[k].push(data)
+    let stage = m.peers[k].stage
+    if stage == 0 {
+        m.peers[k].stage = 1
+        m.peers[k].queued = 1
+        m.peers[k].issued_at = m.now
+        m.peers[k].to_peer.push(data)
+    } else if stage == 2 || m.peers[k].queued < 16 {
+        m.peers[k].to_peer.push(data)
+        if stage == 1 {
+            m.peers[k].queued += 1
+        }
+    }
 }
 
-fn stream_exchange(c: *Client, s: *Server, now: i64, chunk: i64) -> Payload[] {
-    let f = framer()
-    var delivered: Payload[] = []
-    for round in 0..8 {
-        var wire: u8[] = []
-        for {
-            let d = poll_transmit(c) ?? break
-            for b in d {
-                wire.push(b)
+fn on_wait(m: *Model) {
+    if m.now >= m.refresh_at {
+        m.refreshes += 1
+        m.refresh_at = m.now + 540000
+    }
+    for k in 0..m.peers.len {
+        let p = m.peers[k]
+        if p.stage == 1 && m.now >= p.issued_at + m.wait {
+            m.lossy = true
+        }
+        if p.stage == 2 && m.now >= p.expires {
+            m.permissions += 1
+            m.peers[k].expires = m.now + 240000
+        }
+        if p.stage == 2 && m.now >= p.bound_until {
+            m.binds += 1
+            m.peers[k].bound_until = m.now + 540000
+        }
+    }
+}
+
+fn run_steps(steps: Step[], transport: Transport) -> bool {
+    let s = server()
+    let c = allocated_over(s, transport)
+    let m = new(Model { wait: if transport == Transport.Udp { 500 } else { 39500 }, peers: [PeerModel {}, PeerModel {}, PeerModel {}], sent: [[], [], []], heard: [[], [], []] })
+    var counter = 0
+    var lose_next = false
+    var got: Payload[] = []
+    for step in steps {
+        counter += 1
+        match step {
+            Send(k, size) => {
+                let data = payload("c", counter, size)
+                send_to(c, peer_at(k), data, m.now)
+                on_send(m, k, testing.format(data))
             }
-        }
-        let server_side = framer()
-        for message in feed(server_side, wire) or panic("client framing") {
-            serve(s, message)
-        }
-        var replies: u8[] = []
-        for d in s.to_client {
-            for b in d {
-                replies.push(b)
-            }
-        }
-        s.to_client = []
-        var at = 0
-        for at < replies.len {
-            let end = if chunk == 0 || at + chunk > replies.len { replies.len } else { at + chunk }
-            for message in feed(f, replies[at..end]) or panic("server framing") {
-                match receive(c, message, now) {
-                    some(p) => delivered.push(p)
-                    none => {}
+            FromPeer(k, size) => {
+                let data = payload("p", counter, size)
+                arrive_from_peer(s, peer_at(k), data)
+                m.heard[k].push(testing.format(data))
+                if m.peers[k].stage == 2 {
+                    m.peers[k].to_client.push(testing.format(data))
                 }
             }
-            at = end
+            Exchange(chunk) => {
+                if lose_next {
+                    let _ = poll_transmit(c)
+                    lose_next = false
+                }
+                got = slices.concat(got, exchange(c, s, m.now, chunk, false))
+                settle(m)
+            }
+            ExchangeTwice => {
+                got = slices.concat(got, exchange(c, s, m.now, 0, transport == Transport.Udp))
+                settle(m)
+            }
+            Wait(ms) => {
+                m.now += ms
+                tick(c, m.now)
+                on_wait(m)
+                got = slices.concat(got, exchange(c, s, m.now, 0, false))
+                settle(m)
+            }
+            Refuse(k) => {
+                if m.peers[k].stage == 0 && !m.peers[k].refused {
+                    m.peers[k].refused = true
+                    s.refused.push(peer_at(k).ip)
+                }
+            }
+            Lose => {
+                lose_next = true
+                m.lossy = true
+            }
+        }
+        if !safe(m, s, got) || (!m.lossy && !exact(m, s, c, got)) {
+            return false
         }
     }
-    if partial(f) != 0 {
-        panic("{partial(f)} bytes left over")
-    }
-    delivered
+    true
 }
 
-fn stream_config() -> Config {
-    Config { server: addr("192.0.2.1:3478"), transport: Transport.Tcp, username: "alice", password: "secret" }
-}
-
-fn test_framer_splits_coalesced_messages_and_reassembles_split_ones(t: *testing.T) {
-    var request = stun.message(stun.Class.Request, stun.allocate)
-    stun.add(mut request, stun.attr_requested_transport, [17, 0, 0, 0])
-    let first = stun.encode(request)
-    let channel = encode_channel_data(0x4001, [1, 2, 3, 4, 5])
-    let second = stun.encode(stun.message(stun.Class.Indication, stun.send))
-    var wire: u8[] = []
-    for part in [first, channel, second] {
-        for b in part {
-            wire.push(b)
+fn subsequence(xs: str[], of: str[]) -> bool {
+    var at = 0
+    for x in xs {
+        for at < of.len && of[at] != x {
+            at += 1
         }
-    }
-    for cut in 0..wire.len + 1 {
-        let f = framer()
-        var got = feed(f, wire[..cut]) or panic("feed")
-        for m in feed(f, wire[cut..]) or panic("feed") {
-            got.push(m)
+        if at == of.len {
+            return false
         }
-        testing.error_if(t, got.len != 3, "cut at {cut}: {got.len} messages")
-        if got.len == 3 {
-            testing.error_if(t, !slices.equal(got[0], first) || !slices.equal(got[2], second), "cut at {cut}: STUN messages")
-            testing.error_if(t, !slices.equal(got[1], [0x40, 0x01, 0, 5, 1, 2, 3, 4, 5]), "cut at {cut}: channel data {got[1]}")
-        }
-        testing.error_if(t, partial(f) != 0, "cut at {cut}: {partial(f)} bytes left")
+        at += 1
     }
-    let byte_at_a_time = framer()
-    var count = 0
-    for b in wire {
-        count += (feed(byte_at_a_time, [b]) or panic("feed")).len
-    }
-    testing.error_if(t, count != 3, "{count} messages a byte at a time")
+    true
 }
 
-fn test_framer_holds_a_partial_message_and_refuses_a_foreign_byte(t: *testing.T) {
-    let f = framer()
-    let message = stun.encode(stun.message(stun.Class.Request, stun.allocate))
-    testing.error_if(t, (feed(f, message[..13]) or panic("feed")).len != 0 || partial(f) != 13, "partial message")
-    let wrong = framer()
-    testing.error_if(t, (feed(wrong, [0x80, 0x60, 0, 1]) or [[1]]).len != 1, "an RTP packet is not a TURN message")
-    let unaligned = framer()
-    testing.error_if(t, (feed(unaligned, [0, 1, 0, 3]) or [[1]]).len != 1, "a STUN length that is not a multiple of four")
+fn per_peer(payloads: Payload[], k: i64) -> str[] {
+    let want = peer_at(k)
+    slices.map(slices.filter(payloads, fn(p) { p.peer.port == want.port && hash.equal(p.peer.ip, want.ip) }), fn(p) { testing.format(p.data) })
 }
 
-fn test_an_allocation_over_a_stream_survives_any_split_of_the_server_bytes(t: *testing.T) {
-    for chunk in [0, 1, 3, 7, 64] {
+fn safe(m: *Model, s: *Server, got: Payload[]) -> bool {
+    var ok = true
+    for k in 0..3 {
+        ok = ok && subsequence(per_peer(s.to_peers, k), m.sent[k]) && subsequence(per_peer(got, k), m.heard[k])
+    }
+    ok
+}
+
+fn count(xs: i64[], v: i64) -> i64 {
+    slices.count(xs, fn(x) { x == v })
+}
+
+fn exact(m: *Model, s: *Server, c: *Client, got: Payload[]) -> bool {
+    var ok = c.state == State.Allocated
+    var indications = 0
+    for k in 0..3 {
+        ok = ok && slices.equal(per_peer(s.to_peers, k), m.peers[k].arrived) && slices.equal(per_peer(got, k), m.peers[k].received)
+        indications += m.peers[k].indications
+    }
+    let methods = s.methods
+    ok = ok && count(methods, stun.refresh) == m.refreshes && count(methods, stun.create_permission) == m.permissions && count(methods, stun.channel_bind) == m.binds && count(methods, stun.allocate) == 2
+    ok && count(methods, stun.send) == indications && next_timeout(c) == next_due(m) && slices.equal(s.lifetimes, slices.repeat([600], m.refreshes))
+}
+
+fn test_an_allocation_over_udp_delivers_what_a_relay_model_delivers(t: *testing.T) {
+    let _ = t.check_commands(400, 801, 30, random_step, fn(steps: Step[]) -> bool { run_steps(steps, Transport.Udp) })
+}
+
+fn test_an_allocation_over_a_stream_delivers_what_a_relay_model_delivers(t: *testing.T) {
+    let _ = t.check_commands(300, 802, 30, random_step, fn(steps: Step[]) -> bool { run_steps(steps, Transport.Tcp) })
+}
+
+struct Setup {
+    transport: Transport
+    stale: i64
+    empty_realm: bool
+    wrong_password: bool
+    omit_relayed: bool
+}
+
+fn random_setup(mut r: rand.Rng) -> Setup {
+    Setup {
+        transport: [Transport.Udp, Transport.Tcp, Transport.Tls][rand.below(mut r, 3)]
+        stale: rand.between(mut r, 0, 3)
+        empty_realm: rand.chance(mut r, 0.2)
+        wrong_password: rand.chance(mut r, 0.2)
+        omit_relayed: rand.chance(mut r, 0.2)
+    }
+}
+
+fn event_text(c: *Client) -> str {
+    let e = poll_event(c) ?? return "none"
+    match e {
+        Allocated(relayed, mapped) => "allocated {net.format(relayed)} {net.format(mapped)}"
+        Failed(code, _) => "failed {code}"
+    }
+}
+
+fn test_allocation_answers_challenges_and_stale_nonces_as_rfc_8656_says(t: *testing.T) {
+    let _ = t.check_property(600, 803, random_setup, fn(setup: Setup) -> bool {
         let s = server()
-        let c = client(stream_config())
-        start(c, 0)
-        stream_exchange(c, s, 0, chunk)
-        testing.error_if(t, c.state != State.Allocated, "chunk {chunk}: state {c.state}")
-        let peer = addr("198.51.100.20:5000")
-        send_to(c, peer, [1, 2, 3], 10)
-        stream_exchange(c, s, 10, chunk)
-        send_to(c, peer, [4, 5, 6, 7, 8], 10)
-        stream_exchange(c, s, 10, chunk)
-        testing.error_if(t, s.to_peers.len != 2 || !slices.equal(s.to_peers[1].data, [4, 5, 6, 7, 8]), "chunk {chunk}: channel data to the peer")
-        from_peer(s, peer, [9])
-        from_peer(s, peer, [10, 11])
-        let back = stream_exchange(c, s, 10, chunk)
-        testing.error_if(t, back.len != 2 || !slices.equal(back[0].data, [9]) || !slices.equal(back[1].data, [10, 11]), "chunk {chunk}: padded channel data from the peer")
-    }
-}
-
-fn test_a_request_over_a_stream_is_sent_once_and_times_out_after_ti(t: *testing.T) {
-    let c = client(stream_config())
-    start(c, 0)
-    var sends = 0
-    for poll_transmit(c) != none {
-        sends += 1
-    }
-    testing.error_if(t, next_timeout(c) != 39500, "timeout at {next_timeout(c)}")
-    tick(c, 39499)
-    testing.error_if(t, poll_transmit(c) != none || c.state != State.Allocating, "retransmitted over a stream")
-    tick(c, 39500)
-    testing.error_if(t, sends != 1 || c.state != State.Failed, "{sends} sends, state {c.state}")
-}
-
-fn test_a_lost_connection_fails_the_allocation(t: *testing.T) {
-    let s = server()
-    let c = client(stream_config())
-    start(c, 0)
-    stream_exchange(c, s, 0, 0)
-    poll_event(c)
-    connection_lost(c)
-    testing.error_if(t, c.state != State.Failed || next_timeout(c) != -1, "state {c.state}")
-    match poll_event(c) {
-        some(e) => match e {
-            Failed(code, _) => testing.error_if(t, code != 0, "code {code}")
-            _ => testing.error(t, "allocated")
+        s.stale_nonces = setup.stale
+        if setup.empty_realm {
+            s.realm = ""
         }
-        none => testing.error(t, "no event")
+        if setup.wrong_password {
+            s.password = "other"
+        }
+        s.omit_relayed = setup.omit_relayed
+        let c = allocated_over(s, setup.transport)
+        var outcome = "allocated 198.51.100.7:49152 203.0.113.5:40000"
+        var requests = 2 + setup.stale
+        if setup.empty_realm {
+            outcome = "failed 401"
+            requests = 1
+        } else if setup.stale >= 2 {
+            outcome = "failed 438"
+            requests = 3
+        } else if setup.wrong_password {
+            outcome = "failed 401"
+            requests = 2 + setup.stale
+        } else if setup.omit_relayed {
+            outcome = "failed 0"
+        }
+        let state = if outcome == "failed 0" || outcome == "failed 401" || outcome == "failed 438" { State.Failed } else { State.Allocated }
+        let relayed_ok = if state == State.Allocated { net.format(c.relayed ?? address("0.0.0.0:0")) == "198.51.100.7:49152" } else { true }
+        event_text(c) == outcome && event_text(c) == "none" && c.state == state && count(s.methods, stun.allocate) == requests && relayed_ok && (state == State.Allocated || next_timeout(c) == -1)
+    })
+}
+
+struct Schedule {
+    transport: Transport
+    rto: i64
+    transmissions: i64
+    stream_timeout: i64
+    refresh: bool
+}
+
+fn random_schedule(mut r: rand.Rng) -> Schedule {
+    Schedule {
+        transport: if rand.chance(mut r, 0.7) { Transport.Udp } else { Transport.Tls }
+        rto: rand.between(mut r, 1, 1000)
+        transmissions: rand.between(mut r, 1, 9)
+        stream_timeout: rand.between(mut r, 1, 50000)
+        refresh: rand.chance(mut r, 0.5)
     }
-    send_to(c, addr("198.51.100.20:5000"), [1], 1)
-    testing.error_if(t, poll_transmit(c) != none, "sent after the connection closed")
+}
+
+fn model_send_times(p: Schedule, start: i64) -> i64[] {
+    if p.transport != Transport.Udp {
+        return [start, start + p.stream_timeout]
+    }
+    var times: i64[] = [start]
+    var wait = p.rto
+    for i in 1..p.transmissions {
+        times.push(times[i - 1] + wait)
+        wait *= 2
+    }
+    times.push(times[times.len - 1] + 16 * p.rto)
+    times
+}
+
+fn test_an_unanswered_request_is_sent_on_the_rfc_8489_schedule_then_fails(t: *testing.T) {
+    let _ = t.check_property(600, 804, random_schedule, fn(p: Schedule) -> bool {
+        let s = server()
+        let c = client(Config { server: address("192.0.2.1:3478"), transport: p.transport, username: "alice", password: "secret", rto: p.rto, transmissions: p.transmissions, stream_timeout: p.stream_timeout })
+        start(c, 0)
+        var start_time = 0
+        if p.refresh {
+            let _ = exchange(c, s, 0, 0, false)
+            if event_text(c) != "allocated 198.51.100.7:49152 203.0.113.5:40000" || next_timeout(c) != 540000 {
+                return false
+            }
+            start_time = 540000
+            tick(c, start_time - 1)
+            if poll_transmit(c) != none {
+                return false
+            }
+            tick(c, start_time)
+        }
+        let want = model_send_times(p, start_time)
+        var ok = true
+        for i, at in want {
+            if i > 0 {
+                tick(c, at - 1)
+                ok = ok && poll_transmit(c) == none && c.state != State.Failed
+                tick(c, at)
+            }
+            if i == want.len - 1 {
+                ok = ok && poll_transmit(c) == none && c.state == State.Failed
+            } else {
+                ok = ok && poll_transmit(c) != none && poll_transmit(c) == none && (p.refresh || next_timeout(c) == want[i + 1])
+            }
+        }
+        ok && event_text(c) == "failed 0" && next_timeout(c) == -1
+    })
+}
+
+fn test_close_releases_the_allocation_once_and_stops_the_client(t: *testing.T) {
+    let _ = t.check_commands(200, 805, 12, random_step, fn(steps: Step[]) -> bool {
+        let s = server()
+        let c = allocated_over(s, Transport.Udp)
+        var now = 0
+        for step in steps {
+            match step {
+                Send(k, size) => send_to(c, peer_at(k), payload("c", now, size), now)
+                Wait(ms) => {
+                    now += ms
+                    tick(c, now)
+                    let _ = exchange(c, s, now, 0, false)
+                }
+                _ => { let _ = exchange(c, s, now, 0, false) }
+            }
+        }
+        let before = s.lifetimes.len
+        close(c, now)
+        let _ = exchange(c, s, now, 0, false)
+        let released = s.lifetimes.len == before + 1 && s.lifetimes[before] == 0 && !s.allocated
+        send_to(c, peer_at(0), [1], now + 1)
+        tick(c, now + 1000000)
+        arrive_from_peer(s, peer_at(0), [2])
+        let quiet = poll_transmit(c) == none && exchange(c, s, now + 1000000, 0, false).len == 0
+        released && quiet && c.state == State.Closed && next_timeout(c) == -1
+    })
+}
+
+fn test_a_lost_connection_fails_the_allocation_with_code_0(t: *testing.T) {
+    let _ = t.check_commands(200, 806, 12, random_step, fn(steps: Step[]) -> bool {
+        let s = server()
+        let c = allocated_over(s, Transport.Tcp)
+        let _ = event_text(c)
+        let now = 0
+        for step in steps {
+            match step {
+                Send(k, size) => send_to(c, peer_at(k), payload("c", now, size), now)
+                _ => { let _ = exchange(c, s, now, 0, false) }
+            }
+        }
+        for poll_transmit(c) != none {}
+        connection_lost(c)
+        send_to(c, peer_at(1), [1], now)
+        tick(c, now + 1000000)
+        event_text(c) == "failed 0" && c.state == State.Failed && next_timeout(c) == -1 && poll_transmit(c) == none
+    })
+}
+
+struct Renewal {
+    kind: i64
+    stale: i64
+    transport: Transport
+}
+
+fn outbox_kinds(c: *Client) -> str[] {
+    var out: str[] = []
+    for {
+        let d = poll_transmit(c) ?? break
+        if is_channel_data(d) {
+            out.push("data")
+        } else {
+            let m = stun.parse(d) or panic("unreadable datagram")
+            out.push("{testing.format(m.class)} {m.method}")
+        }
+    }
+    out
+}
+
+fn test_a_renewal_survives_two_stale_nonces_and_fails_on_the_third(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Renewal { Renewal { kind: rand.below(mut r, 3), stale: rand.between(mut r, 0, 3), transport: if rand.chance(mut r, 0.5) { Transport.Udp } else { Transport.Tcp } } }
+    let _ = t.check_property(300, 807, gen, fn(w: Renewal) -> bool {
+        let s = server()
+        let c = allocated_over(s, w.transport)
+        let _ = event_text(c)
+        let peer = peer_at(0)
+        send_to(c, peer, [1], 100000)
+        let _ = exchange(c, s, 100000, 0, false)
+        let target = [540000, 340000, 640000][w.kind]
+        let method = [stun.refresh, stun.create_permission, stun.channel_bind][w.kind]
+        for at in [340000, 540000, 580000, 640000] {
+            if at < target {
+                tick(c, at)
+                let _ = exchange(c, s, at, 0, false)
+            }
+        }
+        let before = count(s.methods, method)
+        s.stale_nonces = w.stale
+        tick(c, target)
+        let _ = exchange(c, s, target, 0, false)
+        let attempts = count(s.methods, method) - before
+        send_to(c, peer, [9], target)
+        let kinds = outbox_kinds(c)
+        let survived = w.stale <= 2
+        let want: str[] = if survived { ["data"] } else {
+            match w.kind {
+                0 => []
+                1 => ["Request {stun.create_permission}"]
+                _ => ["Indication {stun.send}", "Request {stun.channel_bind}"]
+            }
+        }
+        let state = if survived || w.kind != 0 { State.Allocated } else { State.Failed }
+        attempts == (if survived { w.stale + 1 } else { 3 }) && slices.equal(kinds, want) && c.state == state && event_text(c) == (if state == State.Failed { "failed 438" } else { "none" })
+    })
+}
+
+
+fn test_next_timeout_after_a_tick_lies_in_the_future(t: *testing.T) {
+    let _ = t.check_commands(300, 808, 20, random_step, fn(steps: Step[]) -> bool {
+        let s = server()
+        let c = allocated_over(s, Transport.Udp)
+        var now = 0
+        for step in steps {
+            match step {
+                Send(k, size) => send_to(c, peer_at(k), payload("c", now, size), now)
+                Wait(ms) => {
+                    now += ms
+                    tick(c, now)
+                    let due = next_timeout(c)
+                    if due >= 0 && due <= now {
+                        return false
+                    }
+                }
+                _ => { let _ = exchange(c, s, now, 0, false) }
+            }
+        }
+        true
+    })
 }

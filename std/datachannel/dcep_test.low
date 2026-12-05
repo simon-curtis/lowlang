@@ -1,58 +1,183 @@
+import std/rand
+import std/sctp
 import std/slices
 import std/testing
 
-fn test_a_reliable_open_is_the_rfc_8832_layout(t: *testing.T) {
-    let wire = encode_open(Open { reliability: Reliability.Reliable, ordered: true, priority: 0, parameter: 0, label: "chat", protocol: "" })
-    testing.error_if(t, !slices.equal(wire, [3, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 99, 104, 97, 116]), "reliable open bytes")
+const runs = 3000
+
+fn some_text(mut r: rand.Rng) -> str {
+    let pieces = ["", "chat", "a", "l\u{e9}", "x y", "\u{1F600}", "json"]
+    var out = ""
+    for _ in 0..rand.between(mut r, 0, 3) {
+        out = "{out}{rand.pick(mut r, pieces) ?? ""}"
+    }
+    out
 }
 
-fn test_an_unordered_timed_open_sets_the_type_priority_and_parameter(t: *testing.T) {
-    let wire = encode_open(Open { reliability: Reliability.Timed, ordered: false, priority: 0x0102, parameter: 0x0A0B0C0D, label: "a", protocol: "b" })
-    testing.error_if(t, !slices.equal(wire, [3, 0x82, 1, 2, 10, 11, 12, 13, 0, 1, 0, 1, 97, 98]), "timed unordered open bytes")
+fn random_open(mut r: rand.Rng) -> Open {
+    let kind = rand.below(mut r, 3)
+    let reliability = [Reliability.Reliable, Reliability.Retransmits, Reliability.Timed][kind]
+    let parameter = if kind == 0 { 0 } else if rand.chance(mut r, 0.2) { 0xFFFFFFFF } else { rand.between(mut r, 0, 70000) }
+    let priority = if rand.chance(mut r, 0.2) { 0xFFFF } else { rand.between(mut r, 0, 512) }
+    Open { reliability, ordered: rand.chance(mut r, 0.5), priority, parameter, label: some_text(mut r), protocol: some_text(mut r) }
 }
 
-fn test_every_channel_type_round_trips(t: *testing.T) {
-    for r in [Reliability.Reliable, Reliability.Retransmits, Reliability.Timed] {
-        for ordered in [true, false] {
-            let parameter = if r == Reliability.Reliable { 0 } else { 7 }
-            let back = parse_open(encode_open(Open { reliability: r, ordered, priority: 9, parameter, label: "l\u{e9}", protocol: "p" })) or {
-                testing.fatal(t, "open did not parse")
-                return
-            }
-            testing.error_if(t, back.reliability != r || back.ordered != ordered || back.priority != 9 || back.parameter != parameter || back.label != "l\u{e9}" || back.protocol != "p", "fields changed")
-        }
+fn be(value: i64, width: i64) -> u8[] {
+    var out: u8[] = []
+    var shift = 8 * width
+    for shift > 0 {
+        shift -= 8
+        out.push(u8((value >> shift) % 256))
+    }
+    out
+}
+
+fn model_open_bytes(o: Open) -> u8[] {
+    let type_byte = (if o.ordered { 0 } else { 128 }) + match o.reliability {
+        Reliable => 0
+        Retransmits => 1
+        Timed => 2
+    }
+    let label = bytes(o.label)
+    let protocol = bytes(o.protocol)
+    var out: u8[] = [3, u8(type_byte)]
+    for part in [be(o.priority, 2), be(o.parameter, 4), be(label.len, 2), be(protocol.len, 2), label, protocol] {
+        out = slices.concat(out, part)
+    }
+    out
+}
+
+fn test_encode_open_writes_the_layout_of_rfc_8832(t: *testing.T) {
+    let _ = t.check_property(runs, 501, random_open, fn(o: Open) -> bool { slices.equal(encode_open(o), model_open_bytes(o)) })
+}
+
+fn parsed_open(payload: u8[]) -> str {
+    let o = parse_open(payload) catch {
+        e => return "fail {testing.format(e)}"
+    }
+    testing.format(o)
+}
+
+fn test_parse_open_reverses_encode_open(t: *testing.T) {
+    let _ = t.check_property(runs, 502, random_open, fn(o: Open) -> bool { parsed_open(encode_open(o)) == testing.format(o) })
+}
+
+fn number(data: u8[], at: i64, width: i64) -> i64 {
+    var v = 0
+    for i in 0..width {
+        v = v * 256 + i64(data[at + i])
+    }
+    v
+}
+
+fn model_parse_open(p: u8[]) -> str {
+    if p.len < 12 || p[0] != 3 || p[1] % 128 > 2 {
+        return "fail Invalid"
+    }
+    let label_end = 12 + number(p, 8, 2)
+    if label_end + number(p, 10, 2) != p.len {
+        return "fail Invalid"
+    }
+    let reliability = [Reliability.Reliable, Reliability.Retransmits, Reliability.Timed][p[1] % 128]
+    testing.format(Open {
+        reliability
+        ordered: p[1] < 128
+        priority: number(p, 2, 2)
+        parameter: if p[1] % 128 == 0 { 0 } else { number(p, 4, 4) }
+        label: str(p[12..label_end])
+        protocol: str(p[label_end..])
+    })
+}
+
+fn open_seeds() -> u8[][] {
+    var r = rand.seeded(503)
+    var out: u8[][] = []
+    for _ in 0..30 {
+        out.push(model_open_bytes(random_open(mut r)))
+    }
+    out.push([3, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0])
+    out.push([2, 0, 0, 0])
+    out
+}
+
+fn test_parse_open_agrees_with_a_reader_model_on_mutated_payloads(t: *testing.T) {
+    let _ = t.check_bytes(6000, 504, 64, open_seeds(), fn(p: u8[]) -> bool { parsed_open(p) == model_parse_open(p) })
+}
+
+fn test_is_ack_holds_for_a_first_byte_of_two(t: *testing.T) {
+    let _ = t.check_bytes(3000, 505, 8, [encode_ack(), [2, 0, 0, 0], [3]], fn(p: u8[]) -> bool {
+        is_ack(p) == (p.len > 0 && p[0] == 2) && slices.equal(encode_ack(), [u8(2)])
+    })
+}
+
+struct Choice {
+    label: str
+    protocol: str
+    ordered: bool
+    retransmits: i64
+    lifetime: i64
+    priority: i64
+}
+
+fn random_choice(mut r: rand.Rng) -> Choice {
+    let limit = rand.below(mut r, 3)
+    Choice {
+        label: some_text(mut r)
+        protocol: some_text(mut r)
+        ordered: rand.chance(mut r, 0.5)
+        retransmits: if limit == 1 { rand.between(mut r, 0, 9) } else { -1 }
+        lifetime: if limit == 2 { rand.between(mut r, 0, 3000) } else { -1 }
+        priority: rand.between(mut r, 0, 3) * 128
     }
 }
 
-fn test_a_reliable_open_ignores_its_reliability_parameter(t: *testing.T) {
-    let back = parse_open([3, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0]) or {
-        testing.fatal(t, "open did not parse")
-        return
+fn options_from(c: Choice) -> Options {
+    var o = Options {}
+    if c.label != "" {
+        o.label = c.label
     }
-    testing.error_if(t, back.parameter != 0, "parameter of a reliable channel")
-}
-
-fn parses(payload: u8[]) -> bool {
-    parse_open(payload) catch {
-        _ => return false
+    if c.protocol != "" {
+        o.protocol = c.protocol
     }
-    true
+    if !c.ordered {
+        o.ordered = false
+    }
+    if c.retransmits >= 0 {
+        o.max_retransmits = c.retransmits
+    }
+    if c.lifetime >= 0 {
+        o.max_lifetime = c.lifetime
+    }
+    if c.priority != 0 {
+        o.priority = c.priority
+    }
+    o
 }
 
-fn test_malformed_opens_are_refused(t: *testing.T) {
-    testing.error_if(t, parses([]), "empty payload")
-    testing.error_if(t, parses([3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), "short header")
-    testing.error_if(t, parses([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), "wrong message type")
-    testing.error_if(t, parses([3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), "unknown channel type")
-    testing.error_if(t, parses([3, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), "reserved channel type bit")
-    testing.error_if(t, parses([3, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 97]), "label longer than the payload")
-    testing.error_if(t, parses([3, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 97, 98]), "bytes after the protocol")
-    testing.error_if(t, !parses([3, 0x81, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]), "a valid partially reliable open")
+fn test_open_message_carries_the_options_through_the_wire_and_back(t: *testing.T) {
+    let _ = t.check_property(runs, 506, random_choice, fn(c: Choice) -> bool {
+        let o = options_from(c)
+        let back = parse_open(encode_open(open_message(o))) or return false
+        let kind = if c.lifetime >= 0 { Reliability.Timed } else if c.retransmits >= 0 { Reliability.Retransmits } else { Reliability.Reliable }
+        let parameter = if c.lifetime >= 0 { c.lifetime } else { c.retransmits }
+        let want_open = Open { reliability: kind, ordered: c.ordered, priority: c.priority, parameter: if kind == Reliability.Reliable { 0 } else { parameter }, label: c.label, protocol: c.protocol }
+        let want_options = Options { label: c.label, protocol: c.protocol, ordered: c.ordered, max_retransmits: c.retransmits, max_lifetime: c.lifetime, priority: c.priority, negotiated: false, id: -1 }
+        let delivery = delivery_of(o)
+        let delivered = delivery.ordered == c.ordered && delivery.max_retransmits == c.retransmits && delivery.lifetime == c.lifetime
+        testing.format(back) == testing.format(want_open) && testing.format(options_of(back, -1)) == testing.format(want_options) && testing.format(o) == testing.format(want_options) && delivered
+    })
 }
 
-fn test_an_ack_is_recognised_by_its_first_byte_and_may_be_padded(t: *testing.T) {
-    testing.error_if(t, !is_ack(encode_ack()), "the ack message")
-    testing.error_if(t, !is_ack([2, 0, 0, 0]), "ack padded to four bytes")
-    testing.error_if(t, is_ack([3]), "open type")
-    testing.error_if(t, is_ack([]), "empty")
+fn test_user_messages_are_told_apart_by_their_ppid(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> sctp.Message {
+        let ppid = rand.pick(mut r, [0, 50, 51, 52, 53, 54, 55, 56, 57, 58]) ?? 0
+        sctp.Message { stream: rand.between(mut r, 0, 9), ppid, data: if rand.chance(mut r, 0.5) { [0] } else { [1, 2, 3] } }
+    }
+    let _ = t.check_property(runs, 507, gen, fn(m: sctp.Message) -> bool {
+        let texts = [51, 56]
+        let users = [51, 53, 56, 57]
+        let empty = m.ppid == 56 || m.ppid == 57
+        let message = message_of(m)
+        is_user(m.ppid) == slices.contains(users, m.ppid) && is_text(m.ppid) == slices.contains(texts, m.ppid) && message.text == slices.contains(texts, m.ppid) && slices.equal(message.data, if empty { [] } else { m.data })
+    })
 }

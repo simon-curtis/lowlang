@@ -1,0 +1,297 @@
+import std/crypto/aead
+import std/crypto/cipher
+import std/crypto/hash
+import std/rand
+import std/rtp
+import std/slices
+import std/testing
+
+struct Shape {
+    key: i64
+    salt: i64
+    tag: i64
+    gcm: bool
+}
+
+fn shape_of(profile: i64) -> Shape {
+    match profile {
+        1 => Shape { key: 16, salt: 14, tag: 10, gcm: false }
+        2 => Shape { key: 16, salt: 14, tag: 4, gcm: false }
+        7 => Shape { key: 16, salt: 12, tag: 16, gcm: true }
+        _ => Shape { key: 32, salt: 12, tag: 16, gcm: true }
+    }
+}
+
+fn noise(mut r: rand.Rng, n: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..n {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn big_endian(v: i64, n: i64) -> u8[] {
+    var out: u8[] = []
+    for i in 0..n {
+        out.push(u8((v >> (8 * (n - 1 - i))) & 0xFF))
+    }
+    out
+}
+
+fn xor_into(base: u8[], at: i64, part: u8[]) -> u8[] {
+    let out = slices.clone(base)
+    for i, b in part {
+        out[at + i] = out[at + i] ^ b
+    }
+    out
+}
+
+fn keystream(key: u8[], iv: u8[], n: i64) -> u8[] {
+    let block = cipher.aes(key) or panic("aes key")
+    cipher.ctr(block, iv, slices.repeat([u8(0)], n)) or panic("ctr")
+}
+
+fn xored(a: u8[], b: u8[]) -> u8[] {
+    var out: u8[] = []
+    for i in 0..a.len {
+        out.push(a[i] ^ b[i])
+    }
+    out
+}
+
+fn ref_derive(master_key: u8[], master_salt: u8[], label: i64, n: i64) -> u8[] {
+    let padded = slices.concat(master_salt, slices.repeat([u8(0)], 16 - master_salt.len))
+    keystream(master_key, xor_into(padded, 7, [u8(label)]), n)
+}
+
+struct RefKeys {
+    shape: Shape
+    key: u8[]
+    salt: u8[]
+    auth: u8[]
+}
+
+fn ref_keys(profile: i64, master_key: u8[], master_salt: u8[], rtcp: bool) -> RefKeys {
+    let shape = shape_of(profile)
+    let base = if rtcp { 3 } else { 0 }
+    RefKeys { shape, key: ref_derive(master_key, master_salt, base, shape.key), salt: ref_derive(master_key, master_salt, base + 2, if shape.gcm { 12 } else { 14 }), auth: ref_derive(master_key, master_salt, base + 1, 20) }
+}
+
+fn counter_block(salt: u8[], ssrc: i64, index: i64) -> u8[] {
+    let padded = slices.concat(salt, [u8(0), u8(0)])
+    xor_into(xor_into(padded, 4, big_endian(ssrc, 4)), 8, big_endian(index, 6))
+}
+
+fn gcm_nonce(salt: u8[], ssrc: i64, roc: i64, low: i64) -> u8[] {
+    xored(slices.concat(slices.concat([u8(0), u8(0)], big_endian(ssrc, 4)), slices.concat(big_endian(roc, 4), big_endian(low, 2))), salt)
+}
+
+fn ref_protect(k: RefKeys, plain: u8[], index: i64) -> u8[] {
+    let header = rtp.header_length(plain) or panic("header")
+    let head = plain[..header]
+    let ssrc = rtp.ssrc_of(plain) or panic("ssrc")
+    if k.shape.gcm {
+        let sealer = aead.aes_gcm(k.key) or panic("gcm")
+        return slices.concat(head, sealer.seal(gcm_nonce(k.salt, ssrc, index >> 16, index & 0xFFFF), plain[header..], head))
+    }
+    let body = xored(plain[header..], keystream(k.key, counter_block(k.salt, ssrc, index), plain.len - header))
+    let portion = slices.concat(head, body)
+    let tag = hash.hmac(hash.sha1(), k.auth, slices.concat(portion, big_endian(index >> 16, 4)))
+    slices.concat(portion, tag[..k.shape.tag])
+}
+
+fn ref_protect_rtcp(k: RefKeys, plain: u8[], index: i64, encrypt: bool) -> u8[] {
+    let head = plain[..8]
+    let ssrc = (i64(plain[4]) << 24) | (i64(plain[5]) << 16) | (i64(plain[6]) << 8) | i64(plain[7])
+    let word = big_endian(if encrypt { index + 0x80000000 } else { index }, 4)
+    if k.shape.gcm {
+        let sealer = aead.aes_gcm(k.key) or panic("gcm")
+        let nonce = gcm_nonce(k.salt, ssrc, index >> 16, index & 0xFFFF)
+        if encrypt {
+            return slices.concat(slices.concat(head, sealer.seal(nonce, plain[8..], slices.concat(head, word))), word)
+        }
+        return slices.concat(slices.concat(plain, sealer.seal(nonce, [], slices.concat(plain, word))), word)
+    }
+    let body = if encrypt { xored(plain[8..], keystream(k.key, counter_block(k.salt, ssrc, index), plain.len - 8)) } else { plain[8..] }
+    let portion = slices.concat(slices.concat(head, body), word)
+    slices.concat(portion, hash.hmac(hash.sha1(), k.auth, portion)[..10])
+}
+
+struct Session {
+    profile: i64
+    master_key: u8[]
+    master_salt: u8[]
+    packets: u8[][]
+    indices: i64[]
+}
+
+fn random_profile(mut r: rand.Rng) -> i64 {
+    rand.pick(mut r, [1, 2, 7, 8]) ?? 1
+}
+
+fn media_packet(mut r: rand.Rng, ssrc: i64, index: i64) -> u8[] {
+    var p = rtp.Packet { payload_type: rand.between(mut r, 0, 127), sequence: index & 0xFFFF, timestamp: rand.between(mut r, 0, 0xFFFFFFFF), ssrc, payload: noise(mut r, rand.pick(mut r, [0, 1, 15, 16, 17, 40]) ?? 0) }
+    if rand.chance(mut r, 0.3) {
+        p.csrc = [rand.between(mut r, 0, 0xFFFFFFFF)]
+    }
+    if rand.chance(mut r, 0.3) {
+        p.extensions = [rtp.Extension { id: 1, data: noise(mut r, 3) }]
+    }
+    rtp.marshal(p) or panic("marshal")
+}
+
+fn random_session(mut r: rand.Rng) -> Session {
+    let profile = random_profile(mut r)
+    let shape = shape_of(profile)
+    let ssrc = rand.between(mut r, 0, 0xFFFFFFFF)
+    var index = if rand.chance(mut r, 0.5) { rand.between(mut r, 0, 40) } else { rand.between(mut r, 0x0FFF0, 0xFFFFFFF0) }
+    var packets: u8[][] = []
+    var indices: i64[] = []
+    for _ in 0..rand.between(mut r, 1, 8) {
+        packets.push(media_packet(mut r, ssrc, index))
+        indices.push(index)
+        index += if rand.chance(mut r, 0.7) { rand.between(mut r, 1, 4) } else { rand.between(mut r, 1, 0x7FFF) }
+    }
+    Session { profile, master_key: noise(mut r, shape.key), master_salt: noise(mut r, shape.salt), packets, indices }
+}
+
+fn test_protect_matches_a_reference_built_from_aes_and_hmac_and_unprotect_reverses_it(t: *testing.T) {
+    let _ = t.check_property(150, 1001, random_session, fn(s: Session) -> bool {
+        let sender = context(s.profile, s.master_key, s.master_salt) or return false
+        let receiver = context(s.profile, s.master_key, s.master_salt) or return false
+        let k = ref_keys(s.profile, s.master_key, s.master_salt, false)
+        var ok = true
+        for i, plain in s.packets {
+            if s.indices[i] > 0xFFFF && i == 0 {
+                sender.rtp_streams[rtp.ssrc_of(plain) or 0] = new(Stream { started: true, top: s.indices[i] - 1, window: 1 })
+                receiver.rtp_streams[rtp.ssrc_of(plain) or 0] = new(Stream { started: true, top: s.indices[i] - 1, window: 1 })
+            }
+            let want = ref_protect(k, plain, s.indices[i])
+            let sealed = protect(sender, plain) or return false
+            let opened = unprotect(receiver, want) or return false
+            ok = ok && slices.equal(sealed, want) && slices.equal(opened, plain)
+        }
+        ok
+    })
+}
+
+struct Reports {
+    profile: i64
+    master_key: u8[]
+    master_salt: u8[]
+    packets: u8[][]
+    encrypt: bool[]
+}
+
+fn random_reports(mut r: rand.Rng) -> Reports {
+    let profile = random_profile(mut r)
+    let shape = shape_of(profile)
+    let sources = [rand.between(mut r, 0, 0xFFFFFFFF), rand.between(mut r, 0, 0xFFFFFFFF)]
+    var packets: u8[][] = []
+    var encrypt: bool[] = []
+    for _ in 0..rand.between(mut r, 1, 6) {
+        let ssrc = rand.pick(mut r, sources) ?? 0
+        let report = rtp.Rtcp.Receiver(rtp.ReceiverReport { ssrc, reports: if rand.chance(mut r, 0.5) { [] } else { [rtp.ReportBlock { ssrc: 7, lost: rand.between(mut r, 0, 99) }] } })
+        var parts: rtp.Rtcp[] = [report]
+        if rand.chance(mut r, 0.3) {
+            parts.push(rtp.Rtcp.Bye(rtp.Goodbye { sources: [ssrc], reason: "x" }))
+        }
+        packets.push(rtp.marshal_rtcp(parts) or panic("marshal"))
+        encrypt.push(rand.chance(mut r, 0.8))
+    }
+    Reports { profile, master_key: noise(mut r, shape.key), master_salt: noise(mut r, shape.salt), packets, encrypt }
+}
+
+fn source_of(packet: u8[]) -> i64 {
+    (i64(packet[4]) << 24) | (i64(packet[5]) << 16) | (i64(packet[6]) << 8) | i64(packet[7])
+}
+
+fn test_protect_rtcp_matches_the_reference_and_unprotect_rtcp_opens_either_form(t: *testing.T) {
+    let _ = t.check_property(150, 1002, random_reports, fn(s: Reports) -> bool {
+        let sender = context(s.profile, s.master_key, s.master_salt) or return false
+        let receiver = context(s.profile, s.master_key, s.master_salt) or return false
+        let k = ref_keys(s.profile, s.master_key, s.master_salt, true)
+        let counts: [i64: i64] = [:]
+        var ok = true
+        for i, plain in s.packets {
+            let ssrc = source_of(plain)
+            let index = counts[ssrc] ?? 0
+            counts[ssrc] = index + 1
+            let sealed = protect_rtcp(sender, plain) or return false
+            let want = ref_protect_rtcp(k, plain, index, s.encrypt[i])
+            let opened = unprotect_rtcp(receiver, want) or return false
+            ok = ok && slices.equal(sealed, ref_protect_rtcp(k, plain, index, true)) && slices.equal(opened, plain)
+        }
+        ok
+    })
+}
+
+fn refused_as(result: str) -> bool {
+    result == "AuthFailed" || result == "Malformed" || result == "Replay"
+}
+
+fn opened_or_error(c: *Context, packet: u8[]) -> str {
+    let plain = unprotect(c, packet) catch {
+        e => return testing.format(e)
+    }
+    testing.format(plain)
+}
+
+fn rtcp_opened_or_error(c: *Context, packet: u8[]) -> str {
+    let plain = unprotect_rtcp(c, packet) catch {
+        e => return testing.format(e)
+    }
+    testing.format(plain)
+}
+
+struct Flip {
+    session: Session
+    at: i64
+    bit: i64
+}
+
+fn test_a_flipped_bit_is_refused_and_leaves_the_receiver_unchanged(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Flip { Flip { session: random_session(mut r), at: rand.between(mut r, 0, 1000), bit: rand.below(mut r, 8) } }
+    let _ = t.check_property(200, 1003, gen, fn(f: Flip) -> bool {
+        let s = f.session
+        let receiver = context(s.profile, s.master_key, s.master_salt) or return false
+        let k = ref_keys(s.profile, s.master_key, s.master_salt, false)
+        let sealed = ref_protect(k, s.packets[0], s.indices[0] & 0xFFFF)
+        let forged = slices.clone(sealed)
+        let at = f.at % forged.len
+        forged[at] = forged[at] ^ u8(1 << f.bit)
+        let rk = ref_keys(s.profile, s.master_key, s.master_salt, true)
+        let report = rtp.marshal_rtcp([rtp.Rtcp.Pli(rtp.PictureLoss { sender: 1, media: 2 })]) or panic("marshal")
+        let control = ref_protect_rtcp(rk, report, 3, true)
+        let bent = slices.clone(control)
+        let spot = f.at % bent.len
+        bent[spot] = bent[spot] ^ u8(1 << f.bit)
+        refused_as(opened_or_error(receiver, forged)) && opened_or_error(receiver, sealed) == testing.format(s.packets[0]) && refused_as(rtcp_opened_or_error(receiver, bent)) && rtcp_opened_or_error(receiver, control) == testing.format(report)
+    })
+}
+
+fn test_the_keying_material_splits_into_client_and_server_keys_and_salts(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Session {
+        var s = random_session(mut r)
+        let shape = shape_of(s.profile)
+        s.master_key = noise(mut r, 2 * (shape.key + shape.salt))
+        s.indices = [s.indices[0] & 0xFFFF]
+        s
+    }
+    let _ = t.check_property(100, 1004, gen, fn(s: Session) -> bool {
+        let shape = shape_of(s.profile)
+        let m = s.master_key
+        let client_side = from_dtls(s.profile, m, true) or return false
+        let server_side = from_dtls(s.profile, m, false) or return false
+        let client_keys = ref_keys(s.profile, m[..shape.key], m[2 * shape.key..2 * shape.key + shape.salt], false)
+        let server_keys = ref_keys(s.profile, m[shape.key..2 * shape.key], m[2 * shape.key + shape.salt..], false)
+        let plain = s.packets[0]
+        let index = s.indices[0]
+        let up = protect(client_side.send, plain) or return false
+        let down = protect(server_side.send, plain) or return false
+        let up_opened = unprotect(server_side.receive, up) or return false
+        let down_opened = unprotect(client_side.receive, down) or return false
+        let size = keying_material_size(s.profile) or return false
+        slices.equal(up, ref_protect(client_keys, plain, index)) && slices.equal(down, ref_protect(server_keys, plain, index)) && slices.equal(up_opened, plain) && slices.equal(down_opened, plain) && size == m.len
+    })
+}

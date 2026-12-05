@@ -1,0 +1,183 @@
+import std/rand
+import std/slices
+import std/testing
+
+fn some_bytes(mut r: rand.Rng, low: i64, high: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, low, high) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn be16(value: i64) -> u8[] {
+    [u8(value / 256), u8(value % 256)]
+}
+
+fn model_channel_data(number: i64, data: u8[]) -> u8[] {
+    let out = slices.concat(slices.concat(be16(number), be16(data.len)), data)
+    let padding = (4 - data.len % 4) % 4
+    slices.concat(out, slices.repeat([u8(0)], padding))
+}
+
+struct Framed {
+    number: i64
+    data: u8[]
+}
+
+fn random_framed(mut r: rand.Rng) -> Framed {
+    let number = if rand.chance(mut r, 0.3) { rand.pick(mut r, [0x4000, 0x4FFF]) ?? 0x4000 } else { rand.between(mut r, 0x4000, 0x4FFF) }
+    Framed { number, data: some_bytes(mut r, 0, 40) }
+}
+
+fn test_encode_channel_data_pads_the_rfc_8656_layout_to_four_bytes(t: *testing.T) {
+    let _ = t.check_property(3000, 701, random_framed, fn(f: Framed) -> bool { slices.equal(encode_channel_data(f.number, f.data), model_channel_data(f.number, f.data)) })
+}
+
+fn parsed_channel(d: u8[]) -> str {
+    let c = parse_channel_data(d) catch {
+        e => return "fail {testing.format(e)}"
+    }
+    testing.format(c)
+}
+
+fn test_parse_channel_data_reverses_encode_channel_data(t: *testing.T) {
+    let _ = t.check_property(3000, 702, random_framed, fn(f: Framed) -> bool {
+        parsed_channel(encode_channel_data(f.number, f.data)) == testing.format(ChannelData { number: f.number, data: f.data })
+    })
+}
+
+fn read16(d: u8[], at: i64) -> i64 {
+    i64(d[at]) * 256 + i64(d[at + 1])
+}
+
+fn model_parse_channel(d: u8[]) -> str {
+    if d.len < 4 || d[0] < 64 || d[0] >= 80 {
+        return "fail Malformed"
+    }
+    let length = read16(d, 2)
+    if read16(d, 0) >= 0x5000 || d.len - 4 < length {
+        return "fail Malformed"
+    }
+    testing.format(ChannelData { number: read16(d, 0), data: d[4..4 + length] })
+}
+
+fn channel_seeds() -> u8[][] {
+    var r = rand.seeded(703)
+    var out: u8[][] = []
+    for _ in 0..20 {
+        let f = random_framed(mut r)
+        out.push(model_channel_data(f.number, f.data))
+    }
+    out
+}
+
+fn test_parse_channel_data_agrees_with_a_reader_model_on_mutated_messages(t: *testing.T) {
+    let _ = t.check_bytes(6000, 704, 64, channel_seeds(), fn(d: u8[]) -> bool {
+        parsed_channel(d) == model_parse_channel(d) && is_channel_data(d) == (d.len >= 4 && d[0] >= 64 && d[0] < 80)
+    })
+}
+
+fn stun_like(mut r: rand.Rng) -> u8[] {
+    let words = rand.between(mut r, 0, 6)
+    var out: u8[] = [u8(rand.between(mut r, 0, 63)), u8(rand.below(mut r, 256))]
+    out = slices.concat(out, be16(4 * words))
+    slices.concat(out, some_bytes(mut r, 16 + 4 * words, 16 + 4 * words))
+}
+
+struct Stream {
+    messages: u8[][]
+    cuts: i64[]
+}
+
+fn random_stream(mut r: rand.Rng) -> Stream {
+    var messages: u8[][] = []
+    for _ in 0..rand.between(mut r, 0, 6) {
+        if rand.chance(mut r, 0.5) {
+            messages.push(stun_like(mut r))
+        } else {
+            let f = random_framed(mut r)
+            messages.push(slices.concat(slices.concat(be16(f.number), be16(f.data.len)), f.data))
+        }
+    }
+    var total = 0
+    for m in messages {
+        total += (m.len + 3) / 4 * 4
+    }
+    var cuts: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 5) {
+        cuts.push(rand.between(mut r, 0, total))
+    }
+    slices.sort(mut cuts)
+    Stream { messages, cuts }
+}
+
+fn wire_of(messages: u8[][]) -> u8[] {
+    var out: u8[] = []
+    for m in messages {
+        out = slices.concat(out, m)
+        if m[0] >= 64 {
+            out = slices.concat(out, slices.repeat([u8(0)], (4 - m.len % 4) % 4))
+        }
+    }
+    out
+}
+
+fn test_framer_returns_the_messages_of_any_split_of_the_stream(t: *testing.T) {
+    let _ = t.check_property(3000, 705, random_stream, fn(s: Stream) -> bool {
+        let wire = wire_of(s.messages)
+        let f = framer()
+        var got: u8[][] = []
+        var held: i64[] = []
+        var from = 0
+        for cut in slices.concat(s.cuts, [wire.len]) {
+            for m in feed(f, wire[from..cut]) or return false {
+                got.push(m)
+            }
+            held.push(partial(f))
+            from = cut
+        }
+        testing.format(got) == testing.format(s.messages) && held[held.len - 1] == 0
+    })
+}
+
+fn model_frames(wire: u8[]) -> str {
+    var out: u8[][] = []
+    var at = 0
+    for wire.len - at >= 4 {
+        let first = wire[at]
+        let length = read16(wire, at + 2)
+        var size = 0
+        var keep = 0
+        if first >= 64 && first < 80 {
+            keep = 4 + length
+            size = keep + (4 - length % 4) % 4
+        } else if first < 64 && length % 4 == 0 {
+            keep = 20 + length
+            size = keep
+        } else {
+            return "fail Malformed"
+        }
+        if at + size > wire.len {
+            return "{testing.format(out)} {wire.len - at}"
+        }
+        out.push(wire[at..at + keep])
+        at += size
+    }
+    "{testing.format(out)} {wire.len - at}"
+}
+
+fn test_framer_agrees_with_a_model_on_mutated_streams(t: *testing.T) {
+    var r = rand.seeded(706)
+    var seeds: u8[][] = []
+    for _ in 0..20 {
+        seeds.push(wire_of(random_stream(mut r).messages))
+    }
+    let _ = t.check_bytes(5000, 707, 200, seeds, fn(wire: u8[]) -> bool {
+        let f = framer()
+        let got = feed(f, wire) catch {
+            e => return model_frames(wire) == "fail {testing.format(e)}"
+        }
+        "{testing.format(got)} {partial(f)}" == model_frames(wire)
+    })
+}

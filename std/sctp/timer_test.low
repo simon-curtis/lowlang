@@ -1,0 +1,444 @@
+import std/rand
+import std/slices
+import std/testing
+
+fn chunk_kinds(p: u8[]) -> i64[] {
+    var out: i64[] = []
+    var at = 12
+    for at + 4 <= p.len {
+        out.push(i64(p[at]))
+        at += (number_at(p, at + 2, 2) + 3) / 4 * 4
+    }
+    out
+}
+
+fn data_tsns(p: u8[]) -> i64[] {
+    var out: i64[] = []
+    var at = 12
+    for at + 4 <= p.len {
+        if p[at] == 0 {
+            out.push(number_at(p, at + 4, 4))
+        }
+        at += (number_at(p, at + 2, 2) + 3) / 4 * 4
+    }
+    out
+}
+
+fn has_kind(p: u8[], kind: i64) -> bool {
+    chunk_kinds(p).any(fn(k) { k == kind })
+}
+
+fn doubled(rto: i64, ceiling: i64) -> i64 {
+    if rto * 2 > ceiling { ceiling } else { rto * 2 }
+}
+
+fn failures_of(x: *Assoc) -> str[] {
+    var out: str[] = []
+    for {
+        let e = poll_event(x) ?? break
+        match e {
+            Failed(reason) => out.push(reason)
+            _ => {}
+        }
+    }
+    out
+}
+
+fn joined(ca: Config, cb: Config, first: i64) -> *Net {
+    let n = new(Net { a: side_of(ca, first), b: side_of(cb, (first + 99) % 4294967296), to_a: [], to_b: [], now: 0, mtu: ca.mtu, window: cb.window, next_id: 0, mix: 0, why: "" })
+    connect(n.a.x, 0)
+    settle_step(n)
+    heal(n, false)
+    n
+}
+
+struct Handshake {
+    initial: i64
+    ceiling: i64
+    start: i64
+    answered: bool
+}
+
+fn random_handshake(mut r: rand.Rng) -> Handshake {
+    let initial = rand.between(mut r, 50, 5000)
+    let ceiling = if rand.chance(mut r, 0.3) { initial } else { initial + rand.between(mut r, 0, 8 * initial) }
+    Handshake { initial, ceiling, start: rand.between(mut r, 0, 1000000), answered: rand.chance(mut r, 0.5) }
+}
+
+struct Sending {
+    time: i64
+    packet: u8[]
+}
+
+fn handshake_sends(h: Handshake) -> Sending[] {
+    let c = assoc(Config { client: true, rto_initial: h.initial, rto_min: 1, rto_max: h.ceiling })
+    connect(c, h.start)
+    var sends: Sending[] = []
+    let first = poll_transmit(c) ?? return []
+    if h.answered {
+        let s = assoc(Config { client: false })
+        receive(s, first, h.start)
+        receive(c, poll_transmit(s) ?? [], h.start)
+    } else {
+        sends.push(Sending { time: h.start, packet: first })
+    }
+    for {
+        let p = poll_transmit(c) ?? break
+        sends.push(Sending { time: h.start, packet: p })
+    }
+    for _ in 0..40 {
+        let due = next_timeout(c)
+        if due < 0 {
+            break
+        }
+        tick(c, due)
+        for {
+            let p = poll_transmit(c) ?? break
+            sends.push(Sending { time: due, packet: p })
+        }
+    }
+    sends.push(Sending { time: -1, packet: bytes(testing.format(failures_of(c))) })
+    sends
+}
+
+fn handshake_follows_its_backoff(h: Handshake, sends: Sending[], least: i64) -> bool {
+    let kind = if h.answered { 10 } else { 1 }
+    let count = sends.len - 1
+    if count < least || count > 9 || str(sends[count].packet) != testing.format(["the handshake timed out"]) {
+        return false
+    }
+    var due = h.start
+    var rto = h.initial
+    for i in 0..count {
+        let p = sends[i].packet
+        let tag = number_at(p, 4, 4)
+        if sends[i].time != due || chunk_kinds(p).len != 1 || chunk_kinds(p)[0] != kind || (kind == 1) != (tag == 0) {
+            return false
+        }
+        due += rto
+        rto = doubled(rto, h.ceiling)
+    }
+    true
+}
+
+fn test_an_unanswered_handshake_backs_off_and_fails(t: *testing.T) {
+    let _ = t.check_property(400, 1401, random_handshake, fn(h: Handshake) -> bool { handshake_follows_its_backoff(h, handshake_sends(h), 8) })
+}
+
+struct Beat {
+    interval: i64
+    initial: i64
+    limit: i64
+    answered: bool
+}
+
+fn random_beat(mut r: rand.Rng) -> Beat {
+    Beat { interval: rand.between(mut r, 100, 40000), initial: rand.between(mut r, 50, 4000), limit: rand.between(mut r, 0, 6), answered: rand.chance(mut r, 0.4) }
+}
+
+fn test_heartbeats_probe_an_idle_peer_and_give_up_after_the_retransmission_limit(t: *testing.T) {
+    let _ = t.check_property(300, 1402, random_beat, fn(b: Beat) -> bool {
+        let n = joined(Config { client: true, rto_initial: b.initial, rto_min: 1, heartbeat_interval: b.interval, max_retransmissions: b.limit }, Config { client: false, heartbeat_interval: 1000000000 }, 77)
+        let a = n.a.x
+        let horizon = if b.answered { 8 * b.interval } else { b.interval + 8 * b.initial }
+        var beats: i64[] = []
+        for _ in 0..40 {
+            let due = next_timeout(a)
+            if due < 0 || due > horizon {
+                break
+            }
+            tick(a, due)
+            for {
+                let p = poll_transmit(a) ?? break
+                if has_kind(p, 4) {
+                    beats.push(due)
+                }
+                if b.answered {
+                    receive(n.b.x, p, due)
+                }
+            }
+            for {
+                let p = poll_transmit(n.b.x) ?? break
+                if b.answered {
+                    receive(a, p, due)
+                }
+            }
+        }
+        let failures = failures_of(a)
+        var want: i64[] = []
+        if b.answered {
+            var at = b.interval
+            for at <= horizon {
+                want.push(at)
+                at += b.interval
+            }
+            return testing.format(beats) == testing.format(want) && failures.len == 0 && state(a) == State.Established
+        }
+        for k in 0..b.limit + 1 {
+            want.push(b.interval + k * b.initial)
+        }
+        let fails_in_time = b.interval + (b.limit + 1) * b.initial <= horizon
+        testing.format(beats) == testing.format(want) && fails_in_time && testing.format(failures) == testing.format(["the peer stopped answering heartbeats"]) && state(a) == State.Failed && next_timeout(a) == -1
+    })
+}
+
+struct Burst {
+    mtu: i64
+    sizes: i64[]
+    initial: i64
+    ceiling: i64
+    limit: i64
+    first: i64
+}
+
+fn random_burst(mut r: rand.Rng) -> Burst {
+    var sizes: i64[] = []
+    for _ in 0..rand.between(mut r, 1, 6) {
+        sizes.push(if rand.chance(mut r, 0.5) { rand.between(mut r, 1, 120) } else { rand.between(mut r, 121, 4000) })
+    }
+    let initial = rand.between(mut r, 1000, 5000)
+    Burst { mtu: rand.pick(mut r, [200, 300, 576, 1200]) ?? 1200, sizes, initial, ceiling: initial + rand.between(mut r, 0, 6 * initial), limit: rand.between(mut r, 0, 5), first: rand.pick(mut r, [1, 0xFFFFFFFE, rand.between(mut r, 0, 0xFFFFFFFF)]) ?? 1 }
+}
+
+fn fragment_weights(mtu: i64, sizes: i64[]) -> i64[] {
+    let room = (mtu - 28) / 4 * 4
+    var out: i64[] = []
+    for size in sizes {
+        var left = size
+        for left > 0 {
+            let piece = if left > room { room } else { left }
+            out.push(piece + 16)
+            left -= piece
+        }
+    }
+    out
+}
+
+fn window_prefix(weights: i64[], from: i64, flight: i64, cwnd: i64) -> i64 {
+    var used = flight
+    var i = from
+    for i < weights.len {
+        if used > 0 && used + weights[i] > cwnd {
+            break
+        }
+        used += weights[i]
+        i += 1
+    }
+    i
+}
+
+fn sent_tsns(x: *Assoc) -> i64[] {
+    var out: i64[] = []
+    for {
+        let p = poll_transmit(x) ?? break
+        for tsn in data_tsns(p) {
+            out.push(tsn)
+        }
+    }
+    out
+}
+
+fn numbered(first: i64, from: i64, to: i64) -> i64[] {
+    var out: i64[] = []
+    for i in from..to {
+        out.push((first + i) % 4294967296)
+    }
+    out
+}
+
+fn test_a_silent_peer_gets_the_earliest_chunks_again_at_each_backed_off_timeout(t: *testing.T) {
+    let _ = t.check_property(300, 1403, random_burst, fn(b: Burst) -> bool {
+        let n = joined(Config { client: true, mtu: b.mtu, rto_initial: b.initial, rto_min: 1, rto_max: b.ceiling, max_retransmissions: b.limit, heartbeat_interval: 1000000000 }, Config { client: false, mtu: b.mtu }, b.first)
+        let a = n.a.x
+        for i, size in b.sizes {
+            send(a, 0, 0, i, note_bytes(i, size), Delivery {}) or return false
+        }
+        let weights = fragment_weights(b.mtu, b.sizes)
+        var sent = window_prefix(weights, 0, 0, 4 * b.mtu)
+        var ok = testing.format(sent_tsns(a)) == testing.format(numbered(b.first, 0, sent))
+        var due = 0
+        var rto = b.initial
+        for k in 1..b.limit + 2 {
+            due += rto
+            ok = ok && next_timeout(a) == due
+            tick(a, due)
+            if k > b.limit {
+                return ok && testing.format(failures_of(a)) == testing.format(["the peer stopped acknowledging data"]) && state(a) == State.Failed
+            }
+            rto = doubled(rto, b.ceiling)
+            let again = window_prefix(weights[..sent], 0, 0, b.mtu)
+            var flight = 0
+            for w in weights[..again] {
+                flight += w
+            }
+            let more = window_prefix(weights, sent, flight, b.mtu)
+            let want = slices.concat(numbered(b.first, 0, again), numbered(b.first, sent, more))
+            sent = more
+            ok = ok && testing.format(sent_tsns(a)) == testing.format(want) && a.cwnd == b.mtu && a.ssthresh == 4 * b.mtu && a.partial_acked == 0 && a.rto == rto && failures_of(a).len == 0
+        }
+        false
+    })
+}
+
+struct Samples {
+    floor: i64
+    ceiling: i64
+    rtts: i64[]
+}
+
+fn random_samples(mut r: rand.Rng) -> Samples {
+    let floor = rand.between(mut r, 1, 1500)
+    var rtts: i64[] = []
+    for _ in 0..rand.between(mut r, 1, 8) {
+        rtts.push(if rand.chance(mut r, 0.5) { rand.between(mut r, 1, 400) } else { rand.between(mut r, 401, 30000) })
+    }
+    Samples { floor, ceiling: floor + rand.between(mut r, 0, 100000), rtts }
+}
+
+fn clamped(v: f64, floor: i64, ceiling: i64) -> f64 {
+    if v < f64(floor) { f64(floor) } else if v > f64(ceiling) { f64(ceiling) } else { v }
+}
+
+fn test_the_retransmission_timeout_follows_rfc_6298_smoothing(t: *testing.T) {
+    let _ = t.check_property(3000, 1404, random_samples, fn(s: Samples) -> bool {
+        let a = assoc(Config { client: true, rto_min: s.floor, rto_max: s.ceiling })
+        var srtt = 0.0
+        var rttvar = 0.0
+        var ok = true
+        for i, sample in s.rtts {
+            let r = f64(sample)
+            if i == 0 {
+                srtt = r
+                rttvar = r / 2.0
+            } else {
+                let gap = if srtt > r { srtt - r } else { r - srtt }
+                rttvar = 0.75 * rttvar + 0.25 * gap
+                srtt = 0.875 * srtt + 0.125 * r
+            }
+            update_rtt(a, sample)
+            let want = clamped(srtt + 4.0 * rttvar, s.floor, s.ceiling)
+            let off = f64(a.rto) - want
+            ok = ok && off < 60.0 && off > -60.0 && a.rto >= s.floor && a.rto <= s.ceiling
+        }
+        ok
+    })
+}
+
+struct Acking {
+    mtu: i64
+    sizes: i64[]
+    again: bool[]
+    through: i64
+    blocks: i64[]
+    elapsed: i64
+    window: i64
+    first: i64
+}
+
+fn random_acking(mut r: rand.Rng) -> Acking {
+    var sizes: i64[] = []
+    for _ in 0..rand.between(mut r, 1, 6) {
+        sizes.push(if rand.chance(mut r, 0.3) { rand.between(mut r, 1, 200) } else { rand.between(mut r, 201, 3000) })
+    }
+    var again: bool[] = []
+    for _ in 0..30 {
+        again.push(rand.chance(mut r, 0.3))
+    }
+    var blocks: i64[] = []
+    var at = rand.between(mut r, 2, 4)
+    for _ in 0..rand.between(mut r, 0, 3) {
+        let end = at + rand.between(mut r, 0, 2)
+        blocks.push(at)
+        blocks.push(end)
+        at = end + rand.between(mut r, 2, 3)
+    }
+    Acking { mtu: rand.pick(mut r, [300, 576, 1200]) ?? 1200, sizes, again, through: rand.between(mut r, 0, 12), blocks, elapsed: 2 * rand.between(mut r, 1, 3000), window: rand.pick(mut r, [0, 3000, 1048576, rand.between(mut r, 0, 20000)]) ?? 0, first: rand.pick(mut r, [5, 0xFFFFFFFD, rand.between(mut r, 0, 0xFFFFFFFF)]) ?? 5 }
+}
+
+fn acknowledgement_agrees(k: Acking) -> bool {
+    let n = joined(Config { client: true, mtu: k.mtu, rto_min: 1, heartbeat_interval: 1000000000 }, Config { client: false, mtu: k.mtu }, k.first)
+    let a = n.a.x
+    let initial = a.rto
+    for i, size in k.sizes {
+        send(a, 0, 1, i, note_bytes(i, size), Delivery {}) or return false
+    }
+    let weights = fragment_weights(k.mtu, k.sizes)
+    let sent = window_prefix(weights, 0, 0, 4 * k.mtu)
+    let _ = sent_tsns(a)
+    for i, s in a.outstanding {
+        s.retransmits = if k.again[i] { 1 } else { 0 }
+    }
+    let through = if k.through > sent { sent } else { k.through }
+    var blocks: i64[] = []
+    var i = 0
+    for i + 1 < k.blocks.len && through + k.blocks[i + 1] <= sent {
+        blocks.push(k.blocks[i])
+        blocks.push(k.blocks[i + 1])
+        i += 2
+    }
+    var acked: bool[] = []
+    for j in 0..sent {
+        var hit = j < through
+        var b = 0
+        for b + 1 < blocks.len {
+            hit = hit || (j + 1 >= through + blocks[b] && j + 1 <= through + blocks[b + 1])
+            b += 2
+        }
+        acked.push(hit)
+    }
+    var fresh = false
+    var flight_before = 0
+    var flight_after = 0
+    var cumulative_bytes = 0
+    var unacked_payload = 0
+    for j in 0..weights.len {
+        if j < sent {
+            flight_before += weights[j]
+            if acked[j] {
+                fresh = fresh || !k.again[j]
+            } else {
+                flight_after += weights[j]
+            }
+            if j < through {
+                cumulative_bytes += weights[j]
+            }
+        }
+        if j >= sent || !acked[j] {
+            unacked_payload += weights[j] - 16
+        }
+    }
+    let cwnd = 4 * k.mtu
+    var want_cwnd = cwnd
+    if through > 0 && flight_before + k.mtu > cwnd {
+        want_cwnd += if cumulative_bytes < k.mtu { cumulative_bytes } else { k.mtu }
+    }
+    let want_rto = if fresh { if 3 * k.elapsed < 1 { 1 } else if 3 * k.elapsed > 60000 { 60000 } else { 3 * k.elapsed } } else { initial }
+    let all_acked = acked.all(fn(x) { x })
+    let want_timer = if all_acked { -1 } else if through > 0 { k.elapsed + want_rto } else { initial }
+    acknowledge(a, Sack { cumulative: (k.first + through - 1 + 4294967296) % 4294967296, window: k.window, gaps: blocks, duplicates: [] }, k.elapsed)
+    let want_rwnd = if k.window > flight_after { k.window - flight_after } else { 0 }
+    var ok = a.rto == want_rto && a.flight == flight_after && a.cwnd == want_cwnd && a.rtx_at == want_timer && a.rwnd == want_rwnd && buffered_amount(a) == unacked_payload
+    flush_output(a, k.elapsed)
+    var room = want_rwnd
+    var used = flight_after
+    var next = sent
+    for next < weights.len {
+        if used > 0 && (used + weights[next] > want_cwnd || weights[next] > room) {
+            break
+        }
+        used += weights[next]
+        room = if room > weights[next] { room - weights[next] } else { 0 }
+        next += 1
+    }
+    ok = ok && testing.format(sent_tsns(a)) == testing.format(numbered(k.first, sent, next))
+    acknowledge(a, Sack { cumulative: (k.first + next - 1) % 4294967296, window: 1048576, gaps: [], duplicates: [] }, k.elapsed + 2)
+    ok && a.flight == 0 && a.outstanding.len == 0 && a.rtx_at == -1 && a.cwnd >= want_cwnd
+}
+
+fn test_a_sack_releases_flight_and_samples_rtt_only_from_chunks_sent_once(t: *testing.T) {
+    let _ = t.check_property(2000, 1405, random_acking, acknowledgement_agrees)
+}
+
+fn test_a_client_sends_its_init_once_and_max_init_retransmits_more_times(t: *testing.T) {
+    let _ = t.check_property(50, 1406, random_handshake, fn(h: Handshake) -> bool { handshake_follows_its_backoff(h, handshake_sends(h), 9) })
+}

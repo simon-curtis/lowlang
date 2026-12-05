@@ -1,0 +1,591 @@
+import std/io
+import std/rand
+import std/slices
+import std/testing
+import std/tls
+
+fn first_kinds(d: u8[]) -> i64[] {
+    var out: i64[] = []
+    for r in model_records(d) {
+        if r.kind == 22 && r.epoch == 0 && r.body.len > 0 {
+            out.push(i64(r.body[0]))
+        }
+    }
+    out
+}
+
+fn is_retry(d: u8[]) -> bool {
+    for r in model_records(d) {
+        if r.kind == 22 && r.epoch == 0 && r.body.len >= 46 && r.body[0] == 2 {
+            return slices.equal(r.body[14..46], tls.retry_random())
+        }
+    }
+    false
+}
+
+fn drained(c: *Conn) -> u8[][] {
+    var out: u8[][] = []
+    for {
+        let d = poll_transmit(c) ?? break
+        out.push(d)
+    }
+    out
+}
+
+fn handed(from: *Conn, to: *Conn, now: i64) -> i64 {
+    let all = drained(from)
+    for d in all {
+        receive(to, d, now)
+    }
+    all.len
+}
+
+struct Backoff {
+    defaults: bool
+    initial: i64
+    longest: i64
+    limit: i64
+    begin: i64
+}
+
+fn random_backoff(mut r: rand.Rng) -> Backoff {
+    let initial = rand.between(mut r, 50, 3000)
+    let longest = initial * (rand.pick(mut r, [1, 2, 4, 16]) ?? 1)
+    Backoff { defaults: rand.chance(mut r, 0.25), initial, longest: if longest < 400 { 400 } else { longest }, limit: rand.between(mut r, 1, 20000), begin: rand.between(mut r, 0, 100000) }
+}
+
+fn test_a_client_hello_is_resent_with_a_doubling_capped_timeout_until_the_handshake_times_out(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(300, 2001, random_backoff, fn(b: Backoff) -> bool {
+        let config = if b.defaults { Config { client: true, identity: cast.alpha } } else { Config { client: true, identity: cast.alpha, retransmit_initial: b.initial, retransmit_max: b.longest, handshake_timeout: b.limit } }
+        let initial = if b.defaults { 1000 } else { b.initial }
+        let longest = if b.defaults { 60000 } else { b.longest }
+        let limit = if b.defaults { 30000 } else { b.limit }
+        let c = conn(config)
+        start(c, b.begin)
+        let first = drained(c)
+        if first.len != 1 || testing.format(first_kinds(first[0])) != "[1]" {
+            return false
+        }
+        var wait = initial
+        var due = b.begin + initial
+        for _ in 0..200 {
+            if next_timeout(c) != due {
+                return false
+            }
+            tick(c, due - 1)
+            if drained(c).len != 0 {
+                return false
+            }
+            tick(c, due)
+            if due - b.begin >= limit {
+                return state(c) == State.Failed && next_timeout(c) == -1 && drained(c).len == 0 && testing.format(events_of(c)) == testing.format([Event.Failed("handshake timed out")])
+            }
+            let again = drained(c)
+            if again.len != 1 || testing.format(first_kinds(again[0])) != "[1]" || state(c) != State.Handshaking {
+                return false
+            }
+            wait = if wait * 2 > longest { longest } else { wait * 2 }
+            due += wait
+        }
+        false
+    })
+}
+
+fn pair13(cast: Cast, client: Config) -> *Net {
+    net_of(client, Config { client: false, identity: cast.beta, unverified: true, cookies: false, max_version: dtls13 })
+}
+
+fn test_an_unacknowledged_last_flight_is_resent_until_the_handshake_timeout_and_then_given_up(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(25, 2002, random_backoff, fn(b: Backoff) -> bool {
+        let n = pair13(cast, Config { client: true, identity: cast.alpha, unverified: true, retransmit_initial: b.initial, retransmit_max: b.longest, handshake_timeout: b.limit })
+        start(n.a, 0)
+        for _ in 0..10 {
+            if state(n.a) == State.Connected {
+                break
+            }
+            let _ = handed(n.a, n.b, 0) + handed(n.b, n.a, 0)
+        }
+        if state(n.a) != State.Connected || drained(n.a).len == 0 || state(n.b) != State.Handshaking {
+            return false
+        }
+        var wait = b.initial
+        var due = b.initial
+        for _ in 0..200 {
+            if next_timeout(n.a) != due {
+                return false
+            }
+            tick(n.a, due)
+            let again = drained(n.a)
+            if due >= b.limit {
+                write(n.a, [1, 2, 3]) or return false
+                return again.len == 0 && next_timeout(n.a) == -1 && state(n.a) == State.Connected
+            }
+            if again.len == 0 || state(n.a) != State.Connected {
+                return false
+            }
+            wait = if wait * 2 > b.longest { b.longest } else { wait * 2 }
+            due += wait
+        }
+        false
+    })
+}
+
+struct Versions {
+    client13: bool
+    server13: bool
+}
+
+fn random_versions(mut r: rand.Rng) -> Versions {
+    Versions { client13: rand.chance(mut r, 0.5), server13: rand.chance(mut r, 0.5) }
+}
+
+fn keeps_nothing(c: *Conn) -> bool {
+    state(c) == State.Idle && c.version == 0 && c.transcript.len == 0 && c.assemblies.len == 0 && next_timeout(c) == -1
+}
+
+fn test_a_server_answers_a_hello_without_its_own_cookie_statelessly_and_a_hello_with_it_with_a_server_hello(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(40, 2003, random_versions, fn(v: Versions) -> bool {
+        let client = conn(Config { client: true, identity: cast.alpha, unverified: true, max_version: if v.client13 { dtls13 } else { dtls12 } })
+        let server_config = Config { client: false, identity: cast.beta, unverified: true, max_version: if v.server13 { dtls13 } else { dtls12 } }
+        let first = conn(server_config)
+        let second = conn(server_config)
+        let modern = v.client13 && v.server13
+        start(client, 0)
+        let hello = drained(client)
+        if hello.len != 1 {
+            return false
+        }
+        receive(first, hello[0], 0)
+        let reply = drained(first)
+        if reply.len != 1 || !keeps_nothing(first) || testing.format(first_kinds(reply[0])) != (if modern { "[2]" } else { "[3]" }) || is_retry(reply[0]) != modern {
+            return false
+        }
+        receive(client, reply[0], 0)
+        let again = drained(client)
+        if again.len != 1 || testing.format(first_kinds(again[0])) != "[1]" {
+            return false
+        }
+        receive(second, again[0], 0)
+        let refused = drained(second)
+        let second_ok = keeps_nothing(second) && if modern { refused.len == 0 } else { refused.len == 1 && testing.format(first_kinds(refused[0])) == "[3]" }
+        receive(first, again[0], 0)
+        let accepted = drained(first)
+        second_ok && accepted.len > 0 && first_kinds(accepted[0]).len > 0 && first_kinds(accepted[0])[0] == 2 && !is_retry(accepted[0]) && state(first) == State.Handshaking
+    })
+}
+
+struct Hello {
+    head: u8[]
+    random: u8[]
+    session: u8[]
+    suite: i64
+    compression: i64
+    exts: Ext[]
+    seq: i64
+    message_seq: i64
+}
+
+struct Ext {
+    kind: i64
+    data: u8[]
+}
+
+fn parse_hello(d: u8[]) -> Hello? {
+    let records = model_records(d)
+    if records.len == 0 || records[0].kind != 22 || records[0].body.len < 12 + 38 || records[0].body[0] != 2 {
+        return none
+    }
+    let body = records[0].body[12..]
+    let sid = i64(body[34])
+    var at = 35 + sid
+    let suite = number_in(body, at, 2)
+    let compression = i64(body[at + 2])
+    let stop = at + 5 + number_in(body, at + 3, 2)
+    at += 5
+    var exts: Ext[] = []
+    for at < stop {
+        let size = number_in(body, at + 2, 2)
+        exts.push(Ext { kind: number_in(body, at, 2), data: body[at + 4..at + 4 + size] })
+        at += 4 + size
+    }
+    Hello { head: body[..2], random: body[2..34], session: body[35..35 + sid], suite, compression, exts, seq: records[0].seq, message_seq: number_in(records[0].body, 4, 2) }
+}
+
+fn hello_record(h: Hello, kind: i64) -> u8[] {
+    var body = slices.concat(h.head, h.random)
+    body.push(u8(h.session.len))
+    body = slices.concat(body, h.session)
+    put_number(mut body, h.suite, 2)
+    body.push(u8(h.compression))
+    var exts: u8[] = []
+    for e in h.exts {
+        put_number(mut exts, e.kind, 2)
+        put_number(mut exts, e.data.len, 2)
+        exts = slices.concat(exts, e.data)
+    }
+    put_number(mut body, exts.len, 2)
+    body = slices.concat(body, exts)
+    var message: u8[] = [u8(kind)]
+    put_number(mut message, body.len, 3)
+    put_number(mut message, h.message_seq, 2)
+    put_number(mut message, 0, 3)
+    put_number(mut message, body.len, 3)
+    message = slices.concat(message, body)
+    var out: u8[] = [22, 0xFE, 0xFD, 0, 0]
+    put_number(mut out, h.seq, 6)
+    put_number(mut out, message.len, 2)
+    slices.concat(out, message)
+}
+
+struct Forgery {
+    mode: i64
+    suites: i64[]
+    value: i64
+    size: i64
+}
+
+fn random_forgery(mut r: rand.Rng) -> Forgery {
+    var suites: i64[] = [0x1301]
+    for code in [0x1302, 0x1303, 0xC02B, 0xCCA9] {
+        if rand.chance(mut r, 0.5) {
+            suites.push(code)
+        }
+    }
+    Forgery { mode: rand.below(mut r, 10), suites, value: rand.pick(mut r, [0x1302, 0x1303, 0xC02B, 0x1304, 0xFEFD, 0xFEFB, 0x0304, 23, 24, rand.between(mut r, 0, 65535)]) ?? 0, size: rand.between(mut r, 1, 32) }
+}
+
+fn with_exts(h: Hello, exts: Ext[]) -> Hello {
+    Hello { head: h.head, random: h.random, session: h.session, suite: h.suite, compression: h.compression, exts, seq: h.seq, message_seq: h.message_seq }
+}
+
+fn replaced(exts: Ext[], kind: i64, data: u8[]) -> Ext[] {
+    var out: Ext[] = []
+    for e in exts {
+        out.push(if e.kind == kind { Ext { kind, data } } else { e })
+    }
+    out
+}
+
+fn share_with(group: i64, key: u8[]) -> u8[] {
+    var out: u8[] = []
+    put_number(mut out, group, 2)
+    put_number(mut out, key.len, 2)
+    slices.concat(out, key)
+}
+
+fn test_a_client_refuses_at_once_a_dtls13_server_hello_with_any_field_it_did_not_offer(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(200, 2004, random_forgery, fn(f: Forgery) -> bool {
+        let client_config = Config { client: true, identity: cast.alpha, unverified: true, cipher_suites: f.suites, groups: [tls.group_x25519] }
+        let n = pair13(cast, client_config)
+        n.b.config.cipher_suites = [0x1301]
+        n.b.config.groups = [tls.group_x25519]
+        start(n.a, 0)
+        let _ = handed(n.a, n.b, 0)
+        let flight = drained(n.b)
+        if flight.len == 0 {
+            return false
+        }
+        let h = parse_hello(flight[0]) ?? return false
+        var reason = ""
+        var refused = true
+        var target = n.a
+        let forged = match f.mode {
+            0 => {
+                let code = if f.value == 0x1301 { 0x1304 } else { f.value }
+                refused = !(is13(code) && slices.contains(f.suites, code))
+                Hello { head: h.head, random: h.random, session: h.session, suite: code, compression: h.compression, exts: h.exts, seq: h.seq, message_seq: h.message_seq }
+            }
+            1 => Hello { head: h.head, random: h.random, session: h.session, suite: h.suite, compression: f.size, exts: h.exts, seq: h.seq, message_seq: h.message_seq }
+            2 => Hello { head: h.head, random: h.random, session: payload(f.value, f.size)[..f.size], suite: h.suite, compression: h.compression, exts: h.exts, seq: h.seq, message_seq: h.message_seq }
+            3 => {
+                var version: u8[] = []
+                put_number(mut version, if f.value == dtls13 { 0xFEFD } else { f.value }, if f.size > 30 { 3 } else { 2 })
+                with_exts(h, replaced(h.exts, 43, version))
+            }
+            4 => {
+                reason = "unoffered key share"
+                var r = rand.seeded(u64(f.size))
+                with_exts(h, replaced(h.exts, 51, share_with(if f.value == tls.group_x25519 { 23 } else { f.value }, random_bytes(mut r, 32))))
+            }
+            5 => {
+                reason = "unoffered key share"
+                with_exts(h, replaced(h.exts, 51, share_with(tls.group_x25519, [])))
+            }
+            6 => {
+                reason = "invalid server key share"
+                var r = rand.seeded(u64(f.value))
+                with_exts(h, replaced(h.exts, 51, share_with(tls.group_x25519, random_bytes(mut r, 1 + f.size % 31))))
+            }
+            7 => {
+                target = conn(Config { client: true, identity: cast.alpha, unverified: true, max_version: dtls12 })
+                start(target, 0)
+                let _ = drained(target)
+                h
+            }
+            8 => with_exts(h, slices.concat(h.exts, [Ext { kind: 0xFF02, data: [] }]))
+            _ => {
+                refused = false
+                h
+            }
+        }
+        receive(target, hello_record(forged, 2), 0)
+        let events = events_of(target)
+        if !refused {
+            return state(target) == State.Handshaking && events.len == 0
+        }
+        let why = failed_with(events)
+        state(target) == State.Failed && why.len == 1 && (reason == "" || why[0] == reason)
+    })
+}
+
+struct Piece {
+    length: i64
+    seq: i64
+    offset: i64
+    size: i64
+    cut: i64
+}
+
+fn random_piece(mut r: rand.Rng) -> Piece {
+    let length = rand.pick(mut r, [65535, 65536, 65537, rand.between(mut r, 0, 70000), rand.between(mut r, 0, 300)]) ?? 0
+    let size = rand.between(mut r, 0, if length < 300 { length } else { 300 })
+    let offset = rand.pick(mut r, [0, length - size, length - size + 1, rand.between(mut r, 0, length)]) ?? 0
+    Piece { length, seq: rand.between(mut r, 0, 9), offset: if offset < 0 { 0 } else { offset }, size, cut: rand.pick(mut r, [0, 0, 0, -1, 1, 11]) ?? 0 }
+}
+
+fn test_a_handshake_fragment_is_held_for_reassembly_only_when_it_fits_its_record_and_a_64_kib_message(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(1500, 2005, random_piece, fn(p: Piece) -> bool {
+        let c = conn(Config { client: true, identity: cast.alpha, unverified: true, max_version: dtls12 })
+        start(c, 0)
+        let _ = drained(c)
+        var plain: u8[] = [11]
+        put_number(mut plain, p.length, 3)
+        put_number(mut plain, p.seq, 2)
+        put_number(mut plain, p.offset, 3)
+        put_number(mut plain, p.size, 3)
+        let present = if p.size + p.cut < 0 { 0 } else { p.size + p.cut }
+        plain = slices.concat(plain, payload(p.seq, present)[..present])
+        var record: u8[] = [22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0]
+        put_number(mut record, plain.len, 2)
+        receive(c, slices.concat(record, plain), 0)
+        let fits = 12 + p.size <= plain.len && p.offset + p.size <= p.length && p.length <= 65536 && p.seq < 8
+        let whole = p.offset == 0 && p.size == p.length
+        let held = fits && !(whole && p.seq == 0)
+        c.assemblies.len == (if held { 1 } else { 0 }) && (state(c) == State.Failed) == (fits && whole && p.seq == 0)
+    })
+}
+
+struct Rekey {
+    client_updates: bool
+    request_peer: bool
+    losses: i64
+    initial: i64
+}
+
+fn random_rekey(mut r: rand.Rng) -> Rekey {
+    Rekey { client_updates: rand.chance(mut r, 0.5), request_peer: rand.chance(mut r, 0.5), losses: rand.between(mut r, 0, 2), initial: rand.between(mut r, 50, 500) }
+}
+
+fn update_failure(c: *Conn, request_peer: bool, now: i64) -> str {
+    update_keys(c, request_peer, now) catch {
+        e => return testing.format(e)
+    }
+    ""
+}
+
+fn test_a_key_update_moves_its_sender_and_on_request_its_peer_to_the_next_epoch_after_any_loss(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(30, 2006, random_rekey, fn(k: Rekey) -> bool {
+        let n = net_of(Config { client: true, identity: cast.alpha, unverified: true, retransmit_initial: k.initial }, Config { client: false, identity: cast.beta, unverified: true, cookies: false, retransmit_initial: k.initial })
+        start(n.a, 0)
+        heal(n, 20000)
+        if state(n.a) != State.Connected || state(n.b) != State.Connected || n.a.version != dtls13 {
+            return false
+        }
+        let x = if k.client_updates { n.a } else { n.b }
+        let y = if k.client_updates { n.b } else { n.a }
+        let begin = n.now + 1000
+        n.now = begin
+        if update_failure(x, k.request_peer, begin) != "" || update_failure(x, false, begin) != testing.format(io.Error.WouldBlock) {
+            return false
+        }
+        let update = drained(x)
+        write(x, bytes("old keys")) or return false
+        let old = drained(x)
+        var wait = k.initial
+        var due = begin + k.initial
+        var latest = update
+        for _ in 0..k.losses {
+            if next_timeout(x) != due {
+                return false
+            }
+            n.now = due
+            tick(x, due)
+            latest = drained(x)
+            if latest.len == 0 {
+                return false
+            }
+            wait *= 2
+            due += wait
+        }
+        for d in latest {
+            n.queue.push(Flying { to_server: k.client_updates, data: d })
+        }
+        heal(n, n.now + 20000)
+        let x_epoch = x.write_epoch
+        let y_epoch = y.write_epoch
+        write(x, bytes("new keys")) or return false
+        let fresh_record = drained(x)
+        if fresh_record.len != 1 || i64(fresh_record[0][0]) & 3 != 0 {
+            return false
+        }
+        receive(y, fresh_record[0], n.now)
+        receive(y, old[0], n.now)
+        write(y, bytes("reply")) or return false
+        receive(x, drained(y)[0], n.now)
+        let got = take_read(y)
+        let back = take_read(x)
+        x_epoch == 4 && y_epoch == (if k.request_peer { 4 } else { 3 }) && next_timeout(x) == -1 && testing.format(got) == testing.format([bytes("new keys"), bytes("old keys")]) && testing.format(back) == testing.format([bytes("reply")])
+    })
+}
+
+fn test_update_keys_is_refused_before_the_handshake_ends_and_on_dtls12(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(20, 2007, random_versions, fn(v: Versions) -> bool {
+        let version = if v.client13 { dtls13 } else { dtls12 }
+        let n = net_of(Config { client: true, identity: cast.alpha, unverified: true, max_version: version }, Config { client: false, identity: cast.beta, unverified: true, cookies: v.server13 })
+        if update_failure(n.a, false, 0) != testing.format(io.Error.NotConnected) || update_failure(n.b, true, 0) != testing.format(io.Error.NotConnected) {
+            return false
+        }
+        start(n.a, 0)
+        heal(n, 20000)
+        let expected = if version == dtls13 { "" } else { testing.format(io.Error.Unsupported) }
+        state(n.a) == State.Connected && update_failure(n.a, v.server13, n.now) == expected
+    })
+}
+
+fn fragment_bytes(datagrams: u8[][]) -> i64 {
+    var k = 0
+    for d in datagrams {
+        for r in model_records(d) {
+            if r.kind == -1 {
+                k += r.body.len - 12 - 1 - 16
+            }
+        }
+    }
+    k
+}
+
+fn test_an_ack_of_part_of_a_flight_spares_the_acknowledged_records_from_the_resend(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_ints(20, 2008, 1, 1 << 20, fn(mask: i64) -> bool {
+        let n = net_of(Config { client: true, identity: cast.alpha, unverified: true, mtu: 200, retransmit_initial: 100, groups: [tls.group_x25519] }, Config { client: false, identity: cast.beta, unverified: true, mtu: 200, cookies: false, retransmit_initial: 100, groups: [tls.group_x25519] })
+        start(n.a, 0)
+        let _ = handed(n.a, n.b, 0)
+        let flight = drained(n.b)
+        if flight.len < 4 {
+            return false
+        }
+        let always = 1 + mask % (flight.len - 1)
+        var lost: u8[][] = []
+        for i, d in flight {
+            if i == always || i > 1 && (mask >> i) & 1 == 1 {
+                lost.push(d)
+            } else {
+                receive(n.a, d, 0)
+            }
+        }
+        let acknowledged = handed(n.a, n.b, 0) > 0
+        if state(n.a) != State.Handshaking {
+            return false
+        }
+        tick(n.b, 100)
+        let again = drained(n.b)
+        let resent = fragment_bytes(again)
+        for d in again {
+            n.queue.push(Flying { to_server: false, data: d })
+        }
+        for d in lost {
+            n.queue.push(Flying { to_server: false, data: d })
+        }
+        n.now = 100
+        heal(n, 20000)
+        resent >= fragment_bytes(lost) && (resent < fragment_bytes(flight)) == acknowledged && state(n.a) == State.Connected && state(n.b) == State.Connected
+    })
+}
+
+struct Echo {
+    modern: bool
+    client_side: bool
+}
+
+fn random_echo(mut r: rand.Rng) -> Echo {
+    Echo { modern: rand.chance(mut r, 0.5), client_side: rand.chance(mut r, 0.5) }
+}
+
+fn connects(a: *Conn, b: *Conn, now: i64) -> bool {
+    for _ in 0..20 {
+        let _ = handed(a, b, now) + handed(b, a, now)
+    }
+    state(a) == State.Connected && state(b) == State.Connected
+}
+
+fn test_a_repeated_earlier_flight_makes_its_receiver_resend_its_own_lost_flight_at_once(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(16, 2009, random_echo, fn(e: Echo) -> bool {
+        let version = if e.modern { dtls13 } else { dtls12 }
+        let a = conn(Config { client: true, identity: cast.alpha, unverified: true, max_version: version, retransmit_initial: 100, groups: [tls.group_x25519] })
+        let b = conn(Config { client: false, identity: cast.beta, unverified: true, cookies: false, retransmit_initial: 5000, groups: [tls.group_x25519] })
+        start(a, 0)
+        let _ = handed(a, b, 0)
+        if e.client_side && e.modern {
+            let flight = drained(b)
+            for d in flight {
+                receive(a, d, 0)
+            }
+            if state(a) != State.Connected || drained(a).len == 0 {
+                return false
+            }
+            receive(a, flight[0], 1)
+            let replayed = drained(a)
+            for d in replayed {
+                receive(b, d, 2)
+            }
+            return replayed.len > 0 && connects(b, a, 2)
+        }
+        let _ = drained(b)
+        tick(a, 100)
+        let _ = handed(a, b, 100)
+        let again = drained(b)
+        if again.len == 0 || first_kinds(again[0]).len == 0 || first_kinds(again[0])[0] != 2 {
+            return false
+        }
+        for d in again {
+            receive(a, d, 101)
+        }
+        connects(a, b, 102)
+    })
+}
+
+fn test_a_stateless_server_still_answers_a_retried_hello_after_a_late_copy_of_a_fragment_of_the_first(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_property(10, 2107, random_versions, fn(v: Versions) -> bool {
+        let n = net_of(Config { client: true, identity: cast.alpha, unverified: true, mtu: 90, max_version: if v.client13 { dtls13 } else { dtls12 }, retransmit_initial: 100 }, Config { client: false, identity: cast.beta, unverified: true, mtu: 90 })
+        start(n.a, 0)
+        let pieces = drained(n.a)
+        if pieces.len < 2 {
+            return false
+        }
+        for d in pieces {
+            receive(n.b, d, 0)
+        }
+        receive(n.b, pieces[pieces.len - 1], 0)
+        heal(n, 20000)
+        state(n.a) == State.Connected && state(n.b) == State.Connected
+    })
+}

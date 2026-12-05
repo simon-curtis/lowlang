@@ -1,0 +1,816 @@
+import std/ice
+import std/io
+import std/net
+import std/rand
+import std/slices
+import std/testing
+import std/tls
+import std/turn
+
+fn local_at(k: i64) -> net.Addr {
+    net.Addr { ip: [127, 0, 0, 1], port: 41000 + k }
+}
+
+fn server_at(k: i64) -> net.Addr {
+    net.Addr { ip: [127, 0, 0, u8(1 + k)], port: 9 }
+}
+
+fn fixed_config(hosts: i64, stun: bool) -> ice.Config {
+    var addrs: net.Addr[] = []
+    for k in 0..hosts {
+        addrs.push(local_at(k))
+    }
+    ice.Config { controlling: true, ufrag: "lowu", pwd: "lowpasswordlowpassword12", tie_breaker: 7, hosts: addrs, stun_servers: if stun { [net.Addr { ip: [127, 0, 0, 1], port: 3478 }] } else { [] } }
+}
+
+fn core_of(config: ice.Config) -> *Core {
+    new(Core { agent: ice.agent(config), sockets: [], options: Options { config }, links: [], serial: 0, commands: chan[Command](64), inbound: chan[Inbound](256), incoming: chan[Datagram](256), events: chan[ice.Event](256), gone: chan[bool]() })
+}
+
+fn some_ip(mut r: rand.Rng) -> u8[] {
+    match rand.below(mut r, 4) {
+        0 => [127, 0, 0, 1]
+        1 => [127, 0, 0, 2]
+        2 => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        _ => [127, 0, 0, u8(rand.below(mut r, 3))]
+    }
+}
+
+fn equal_addr(a: net.Addr, b: net.Addr) -> bool {
+    a.port == b.port && slices.equal(a.ip, b.ip)
+}
+
+struct Two {
+    a: net.Addr
+    b: net.Addr
+}
+
+fn test_same_addr_holds_for_equal_ports_and_equal_ip_bytes(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Two {
+        Two { a: net.Addr { ip: some_ip(mut r), port: rand.between(mut r, 0, 2) }, b: net.Addr { ip: some_ip(mut r), port: rand.between(mut r, 0, 2) } }
+    }
+    let _ = t.check_property(3000, 1701, gen, fn(p: Two) -> bool { same_addr(p.a, p.b) == equal_addr(p.a, p.b) })
+}
+
+enum LinkAct {
+    Open(local: i64, server: i64, secure: bool)
+    Arrive(pick: i64, stale: bool, ended: bool, mismatch: i64)
+    Write(pick: i64)
+}
+
+fn random_link_act(mut r: rand.Rng) -> LinkAct {
+    match rand.below(mut r, 10) {
+        < 4 => LinkAct.Open(rand.below(mut r, 2), rand.below(mut r, 2), rand.chance(mut r, 0.5))
+        < 8 => LinkAct.Arrive(rand.below(mut r, 100), rand.chance(mut r, 0.25), rand.chance(mut r, 0.5), if rand.chance(mut r, 0.7) { 0 } else { rand.between(mut r, 1, 3) })
+        _ => LinkAct.Write(rand.below(mut r, 100))
+    }
+}
+
+struct Known {
+    local: i64
+    server: i64
+    secure: bool
+    serial: i64
+    outgoing: chan[u8[]]
+    written: i64
+}
+
+fn transport_of(secure: bool) -> turn.Transport {
+    if secure { turn.Transport.Tls } else { turn.Transport.Tcp }
+}
+
+fn closed_now(c: chan[u8[]]) -> bool {
+    select {
+        m = <-c => m == none
+        else => false
+    }
+}
+
+fn pending_count(c: chan[u8[]]) -> i64 {
+    var n = 0
+    for {
+        let got: u8[]? = select {
+            m = <-c => m
+            else => none
+        }
+        if got == none {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+fn links_agree(c: *Core, model: Known[]) -> bool {
+    if c.links.len != model.len {
+        return false
+    }
+    for i, k in model {
+        let l = c.links[i]
+        if l.serial != k.serial || link_for(c, local_at(k.local), server_at(k.server), transport_of(k.secure)) != i {
+            return false
+        }
+    }
+    true
+}
+
+fn test_stream_links_open_route_and_end_as_a_list_model_says(t: *testing.T) {
+    let _ = t.check_commands(1500, 1702, 30, random_link_act, fn(acts: LinkAct[]) -> bool {
+        let c = core_of(fixed_config(2, false))
+        var model: Known[] = []
+        var gone_links: Known[] = []
+        for act in acts {
+            match act {
+                Open(local, server, secure) => {
+                    let found = model.any(fn(k) { k.local == local && k.server == server && k.secure == secure })
+                    if !found {
+                        c.serial += 1
+                        let out = chan[u8[]](64)
+                        c.links.push(Link { local: local_at(local), server: server_at(server), transport: transport_of(secure), serial: c.serial, outgoing: out })
+                        model.push(Known { local, server, secure, serial: c.serial, outgoing: out, written: 0 })
+                    }
+                }
+                Arrive(pick, stale, ended, mismatch) => {
+                    if model.len > 0 {
+                        let i = pick % model.len
+                        let k = model[i]
+                        let server = if mismatch == 1 { server_at(k.server + 2) } else { server_at(k.server) }
+                        let transport = match mismatch {
+                            2 => turn.Transport.Udp
+                            3 => transport_of(!k.secure)
+                            _ => transport_of(k.secure)
+                        }
+                        let serial = if stale { k.serial + 1 } else { k.serial }
+                        let p = Inbound { local: local_at(k.local), from: server, data: if ended { [] } else { [u8(0x40), 0, 0, 0] }, transport, serial, ended }
+                        dispatch(c, p, 0)
+                        var hit = -1
+                        for j, o in model {
+                            if mismatch != 2 && local_at(o.local).port == p.local.port && equal_addr(server_at(o.server), p.from) && transport_of(o.secure) == p.transport {
+                                hit = j
+                            }
+                        }
+                        if ended && hit >= 0 && model[hit].serial == serial {
+                            gone_links.push(model[hit])
+                            var kept: Known[] = []
+                            for j, o in model {
+                                if j != hit {
+                                    kept.push(o)
+                                }
+                            }
+                            model = kept
+                        }
+                    }
+                }
+                Write(pick) => {
+                    if model.len > 0 {
+                        let i = pick % model.len
+                        let k = model[i]
+                        send_stream(c, ice.Transmit { local: local_at(k.local), to: server_at(k.server), data: [u8(i)], transport: transport_of(k.secure) })
+                        model[i].written += 1
+                    }
+                }
+            }
+            if !links_agree(c, model) {
+                return false
+            }
+        }
+        for k in model {
+            if pending_count(k.outgoing) != k.written || closed_now(k.outgoing) {
+                return false
+            }
+        }
+        gone_links.all(fn(g) { pending_count(g.outgoing) == g.written && closed_now(g.outgoing) }) && link_for(c, local_at(5), server_at(0), turn.Transport.Tcp) == -1
+    })
+}
+
+struct Datum {
+    first: i64
+    size: i64
+    known: bool
+}
+
+fn test_dispatch_passes_up_only_non_stun_datagrams_from_known_remotes(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Datum {
+        Datum { first: if rand.chance(mut r, 0.5) { rand.between(mut r, 0, 8) } else { rand.between(mut r, 0, 255) }, size: rand.between(mut r, 0, 20), known: rand.chance(mut r, 0.6) }
+    }
+    let _ = t.check_property(2000, 1703, gen, fn(d: Datum) -> bool {
+        let c = core_of(fixed_config(1, false))
+        ice.set_remote_credentials(c.agent, "peer", "peerpasswordpeerpassword", 0)
+        let remote = net.Addr { ip: [127, 0, 0, 1], port: 7000 }
+        ice.add_remote_candidate(c.agent, ice.Candidate { foundation: "r", priority: 100, addr: remote, kind: ice.Kind.Host }, 0)
+        let from = if d.known { remote } else { net.Addr { ip: [127, 0, 0, 1], port: 7001 } }
+        var data: u8[] = []
+        for i in 0..d.size {
+            data.push(if i == 0 { u8(d.first) } else { u8(i * 37) })
+        }
+        dispatch(c, Inbound { local: local_at(0), from, data }, 0)
+        let got: Datagram? = select {
+            x = <-c.incoming => x
+            else => none
+        }
+        let want = d.size > 0 && d.first >= 4 && d.known
+        match got {
+            some(x) => want && slices.equal(x.data, data) && equal_addr(x.from, from)
+            none => !want
+        }
+    })
+}
+
+fn event_texts(c: chan[ice.Event]) -> str[] {
+    var out: str[] = []
+    for {
+        let got: ice.Event? = select {
+            e = <-c => e
+            else => none
+        }
+        let e = got ?? break
+        out.push(testing.format(e))
+    }
+    out
+}
+
+fn agent_events(a: *ice.Agent) -> str[] {
+    var out: str[] = []
+    for {
+        let e = ice.poll_event(a) ?? break
+        out.push(testing.format(e))
+    }
+    out
+}
+
+struct Gathering {
+    hosts: i64
+    stun: bool
+}
+
+fn test_flush_hands_on_the_agent_events_and_drops_datagrams_without_a_socket(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Gathering {
+        Gathering { hosts: rand.between(mut r, 0, 3), stun: rand.chance(mut r, 0.6) }
+    }
+    let _ = t.check_property(300, 1704, gen, fn(g: Gathering) -> bool {
+        let c = core_of(fixed_config(g.hosts, g.stun))
+        let twin = ice.agent(fixed_config(g.hosts, g.stun))
+        ice.gather(c.agent, 0)
+        ice.gather(twin, 0)
+        flush(c)
+        testing.format(event_texts(c.events)) == testing.format(agent_events(twin)) && c.links.len == 0 && ice.poll_transmit(c.agent) == none
+    })
+}
+
+struct Clock {
+    start: i64
+    offset: i64
+    stun: bool
+}
+
+fn test_wait_for_is_the_time_left_to_the_agent_timeout_at_least_one_or_a_minute_without_one(t: *testing.T) {
+    let probe = ice.agent(fixed_config(1, true))
+    ice.gather(probe, 0)
+    let lead = ice.next_timeout(probe)
+    let gen = fn(mut r: rand.Rng) -> Clock {
+        Clock { start: if rand.chance(mut r, 0.4) { -lead } else { rand.between(mut r, -3000, 3000) }, offset: rand.between(mut r, -50, 50), stun: rand.chance(mut r, 0.8) }
+    }
+    let _ = t.check_property(2000, 1705, gen, fn(k: Clock) -> bool {
+        let c = core_of(fixed_config(1, k.stun))
+        let idle = wait_for(c, k.start)
+        ice.gather(c.agent, k.start)
+        let due = ice.next_timeout(c.agent)
+        let now = (if due < 0 { k.start } else { due }) + k.offset
+        let want = if due < 0 { 60000 } else if due - now < 1 { 1 } else { due - now }
+        idle == 60000 && wait_for(c, now) == want
+    })
+}
+
+enum Order {
+    Creds
+    StateOf
+    SelectedOf
+    CandidatesOf
+    SendData
+    RestartNow
+    GatherNow
+    RemoteNow
+    AddNow
+    EndNow
+    LiteNow(lite: bool)
+    CloseNow
+}
+
+fn random_order(mut r: rand.Rng) -> Order {
+    match rand.below(mut r, 24) {
+        0 => Order.Creds
+        1 => Order.StateOf
+        2 => Order.SelectedOf
+        3 => Order.CandidatesOf
+        4 => Order.SendData
+        5 => Order.RestartNow
+        6 => Order.GatherNow
+        7 => Order.RemoteNow
+        8 => Order.AddNow
+        9 => Order.EndNow
+        10 => Order.LiteNow(rand.chance(mut r, 0.5))
+        11 => Order.CloseNow
+        < 15 => Order.Creds
+        < 18 => Order.CandidatesOf
+        < 21 => Order.StateOf
+        _ => Order.SendData
+    }
+}
+
+struct Replies {
+    creds: chan[Credentials]
+    state: chan[ice.State]
+    selection: chan[ice.Selection?]
+    found: chan[ice.Candidate[]]
+    sent: chan[io.Error?]
+}
+
+fn replies() -> Replies {
+    Replies { creds: chan[Credentials](1), state: chan[ice.State](1), selection: chan[ice.Selection?](1), found: chan[ice.Candidate[]](1), sent: chan[io.Error?](1) }
+}
+
+fn command_of(o: Order, r: Replies) -> Command {
+    match o {
+        Creds => Command.GetCredentials(r.creds)
+        StateOf => Command.GetState(r.state)
+        SelectedOf => Command.GetSelected(r.selection)
+        CandidatesOf => Command.GetCandidates(r.found)
+        SendData => Command.Send([u8(0x17), 1, 2], r.sent)
+        RestartNow => Command.Restart(r.creds)
+        GatherNow => Command.Gather
+        RemoteNow => Command.SetRemote("peer", "peerpasswordpeerpassword")
+        AddNow => Command.AddRemote(ice.Candidate { foundation: "r", priority: 100, addr: net.Addr { ip: [127, 0, 0, 1], port: 7000 }, kind: ice.Kind.Host })
+        EndNow => Command.EndRemote
+        LiteNow(lite) => Command.RemoteLite(lite)
+        CloseNow => Command.Close
+    }
+}
+
+fn taken[V](c: chan[V]) -> str {
+    let got: V? = select {
+        x = <-c => x
+        else => none
+    }
+    match got {
+        some(x) => testing.format(x)
+        none => "nothing"
+    }
+}
+
+struct Seen {
+    creds: Credentials
+    remote: bool
+    gathered: bool
+    restarted: bool
+    closed: bool
+}
+
+fn reply_agrees(o: Order, r: Replies, s: *Seen) -> bool {
+    if s.closed {
+        return taken(r.creds) == "nothing" && taken(r.state) == "nothing" && taken(r.selection) == "nothing" && taken(r.found) == "nothing" && taken(r.sent) == "nothing"
+    }
+    match o {
+        Creds => taken(r.creds) == testing.format(s.creds)
+        StateOf => {
+            let state = taken(r.state)
+            s.remote || state == testing.format(ice.State.New)
+        }
+        SelectedOf => {
+            let nothing: ice.Selection? = none
+            taken(r.selection) == testing.format(nothing)
+        }
+        CandidatesOf => {
+            let found = taken(r.found)
+            if s.restarted {
+                return found != "nothing"
+            }
+            if s.gathered { found == testing.format(host_candidates()) } else { found == "[]" }
+        }
+        SendData => {
+            let refused: io.Error? = io.Error.NotConnected
+            taken(r.sent) == testing.format(refused)
+        }
+        RestartNow => {
+            let fresh = r.creds
+            let got: Credentials? = select {
+                x = <-fresh => x
+                else => none
+            }
+            let next = got ?? return false
+            let changed = next.ufrag != s.creds.ufrag && next.pwd != s.creds.pwd
+            s.creds = next
+            s.restarted = true
+            changed
+        }
+        GatherNow => {
+            s.gathered = true
+            true
+        }
+        RemoteNow => {
+            s.remote = true
+            true
+        }
+        CloseNow => {
+            s.closed = true
+            true
+        }
+        _ => true
+    }
+}
+
+fn host_candidates() -> ice.Candidate[] {
+    let a = ice.agent(fixed_config(2, false))
+    ice.gather(a, 0)
+    ice.local_candidates(a)
+}
+
+fn ended_now[V](c: chan[V]) -> bool {
+    select {
+        x = <-c => x == none
+        else => false
+    }
+}
+
+fn test_the_command_loop_answers_each_command_until_close_and_then_ends_its_channels(t: *testing.T) {
+    let _ = t.check_commands(300, 1706, 40, random_order, fn(orders: Order[]) -> bool {
+        let c = core_of(fixed_config(2, false))
+        var all: Replies[] = []
+        for o in orders {
+            let r = replies()
+            all.push(r)
+            c.commands <- command_of(o, r)
+        }
+        close(c.commands)
+        run(c)
+        let s = new(Seen { creds: Credentials { ufrag: "lowu", pwd: "lowpasswordlowpassword12" }, remote: false, gathered: false, restarted: false, closed: false })
+        for i, o in orders {
+            if !reply_agrees(o, all[i], s) {
+                return false
+            }
+        }
+        let _ = event_texts(c.events)
+        ended_now(c.events) && ended_now(c.incoming) && ended_now(c.gone) && c.agent.state == ice.State.Closed
+    })
+}
+
+fn test_deliver_hands_over_a_packet_unless_the_session_is_gone(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Inbound {
+        Inbound { local: local_at(rand.below(mut r, 3)), from: server_at(rand.below(mut r, 3)), data: [u8(rand.below(mut r, 256))], serial: rand.between(mut r, 0, 9), ended: rand.chance(mut r, 0.5) }
+    }
+    let _ = t.check_property(500, 1707, gen, fn(p: Inbound) -> bool {
+        let open_gone = chan[bool]()
+        let roomy = chan[Inbound](1)
+        let first = deliver(roomy, open_gone, p)
+        let held = taken(roomy)
+        let shut_gone = chan[bool]()
+        close(shut_gone)
+        let full = chan[Inbound](1)
+        full <- Inbound { local: local_at(9), from: server_at(9), data: [] }
+        let second = deliver(full, shut_gone, p)
+        let unbuffered = chan[Inbound]()
+        let third = deliver(unbuffered, shut_gone, p)
+        first && held == testing.format(p) && !second && taken(full) == testing.format(Inbound { local: local_at(9), from: server_at(9), data: [] }) && !third
+    })
+}
+
+fn outcome_of[V](f: fn() -> V ! io.Error) -> str {
+    let v = f() catch {
+        e => return testing.format(e)
+    }
+    testing.format(v)
+}
+
+fn done_or_error(f: fn() ! io.Error) -> str {
+    f() catch {
+        e => return testing.format(e)
+    }
+    "done"
+}
+
+fn test_every_call_on_a_session_that_has_ended_fails_with_not_connected(t: *testing.T) {
+    let c = core_of(fixed_config(1, false))
+    c.commands = chan[Command]()
+    close(c.gone)
+    let h = Handle { incoming: c.incoming, events: c.events, core: c }
+    let candidate = ice.Candidate { foundation: "r", priority: 1, addr: local_at(3), kind: ice.Kind.Host }
+    let outcomes = [
+        outcome_of(fn() -> Credentials ! io.Error { credentials(h)? })
+        outcome_of(fn() -> ice.Candidate[] ! io.Error { candidates(h)? })
+        outcome_of(fn() -> Credentials ! io.Error { restart(h)? })
+        outcome_of(fn() -> ice.Selection? ! io.Error { selected(h)? })
+        outcome_of(fn() -> ice.State ! io.Error { state(h)? })
+        done_or_error(fn() ! io.Error { gather(h)? })
+        done_or_error(fn() ! io.Error { set_remote_credentials(h, "u", "p")? })
+        done_or_error(fn() ! io.Error { add_remote_candidate(h, candidate)? })
+        done_or_error(fn() ! io.Error { end_of_remote_candidates(h)? })
+        done_or_error(fn() ! io.Error { set_remote_lite(h, true)? })
+        done_or_error(fn() ! io.Error { send(h, [1])? })
+    ]
+    close_session(h)
+    testing.error_if(t, !outcomes.all(fn(o) { o == "NotConnected" }), "outcomes {outcomes}")
+}
+
+fn test_a_running_session_answers_its_calls_and_refuses_them_once_closed(t: *testing.T) {
+    let _ = t.check_commands(60, 1708, 20, random_order, fn(orders: Order[]) -> bool {
+        let c = core_of(fixed_config(2, false))
+        let h = Handle { incoming: c.incoming, events: c.events, core: c }
+        spawn run(c)
+        var creds = Credentials { ufrag: "lowu", pwd: "lowpasswordlowpassword12" }
+        var gathered = false
+        var restarted = false
+        var ok = true
+        for o in orders {
+            match o {
+                Creds => {
+                    ok = ok && outcome_of(fn() -> Credentials ! io.Error { credentials(h)? }) == testing.format(creds)
+                }
+                CandidatesOf => {
+                    let found = outcome_of(fn() -> ice.Candidate[] ! io.Error { candidates(h)? })
+                    ok = ok && (restarted || found == (if gathered { testing.format(host_candidates()) } else { "[]" }))
+                }
+                SelectedOf => {
+                    ok = ok && outcome_of(fn() -> ice.Selection? ! io.Error { selected(h)? }) == "none"
+                }
+                SendData => {
+                    ok = ok && done_or_error(fn() ! io.Error { send(h, [0x17])? }) == "NotConnected"
+                }
+                RestartNow => {
+                    let fresh = restart(h) or return false
+                    ok = ok && fresh.ufrag != creds.ufrag
+                    creds = fresh
+                    restarted = true
+                }
+                GatherNow => {
+                    gather(h) or return false
+                    gathered = true
+                }
+                RemoteNow => {
+                    set_remote_credentials(h, "peer", "peerpasswordpeerpassword") or return false
+                }
+                AddNow => {
+                    add_remote_candidate(h, ice.Candidate { foundation: "r", priority: 100, addr: net.Addr { ip: [127, 0, 0, 1], port: 7000 }, kind: ice.Kind.Host }) or return false
+                }
+                EndNow => {
+                    end_of_remote_candidates(h) or return false
+                }
+                LiteNow(lite) => {
+                    set_remote_lite(h, lite) or return false
+                }
+                StateOf => {
+                    let _ = outcome_of(fn() -> ice.State ! io.Error { state(h)? })
+                }
+                CloseNow => {}
+            }
+        }
+        close_session(h)
+        ok && outcome_of(fn() -> Credentials ! io.Error { credentials(h)? }) == "NotConnected" && outcome_of(fn() -> ice.State ! io.Error { state(h)? }) == "NotConnected"
+    })
+}
+
+struct Framing {
+    messages: u8[][]
+    cuts: i64[]
+    writes: u8[][]
+}
+
+fn random_framing(mut r: rand.Rng) -> Framing {
+    var messages: u8[][] = []
+    for _ in 0..rand.between(mut r, 0, 5) {
+        let size = rand.between(mut r, 0, 40)
+        var m: u8[] = [u8(0x40 + rand.below(mut r, 16)), u8(rand.below(mut r, 256)), u8(size / 256), u8(size % 256)]
+        for i in 0..size {
+            m.push(u8(i * 13 + size))
+        }
+        for m.len % 4 != 0 {
+            m.push(0)
+        }
+        messages.push(m)
+    }
+    var total = 0
+    for m in messages {
+        total += m.len
+    }
+    var cuts: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        cuts.push(rand.between(mut r, 0, total))
+    }
+    slices.sort(mut cuts)
+    var writes: u8[][] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        var w: u8[] = []
+        for i in 0..rand.between(mut r, 1, 30) {
+            w.push(u8(i + 1))
+        }
+        writes.push(w)
+    }
+    Framing { messages, cuts, writes }
+}
+
+fn unpadded(m: u8[]) -> u8[] {
+    m[..4 + i64(m[2]) * 256 + i64(m[3])]
+}
+
+fn read_exactly(s: io.Stream, n: i64) -> u8[] {
+    var out: u8[] = []
+    let buf = io.buffer(256)
+    for out.len < n {
+        let got = s.read(buf) or 0
+        if got == 0 {
+            break
+        }
+        out = slices.concat(out, buf[..got])
+    }
+    out
+}
+
+fn test_a_stream_link_frames_what_the_server_sends_and_writes_what_the_session_queues(t: *testing.T) {
+    let _ = t.check_property(30, 1709, random_framing, fn(f: Framing) -> bool {
+        using var listener = net.listen("127.0.0.1", 0) or return false
+        let lh = net.detach_listener(mut listener)
+        defer net.close_listener_on(lh)
+        let link = Link { local: local_at(0), server: lh.addr, transport: turn.Transport.Tcp, serial: 5, outgoing: chan[u8[]](16) }
+        let inbound = chan[Inbound](64)
+        let gone = chan[bool]()
+        spawn connect_link(link, tls.Config {}, 10000, inbound, gone)
+        let conn = net.accept_handle(lh) or return false
+        let stream = net.stream_on(conn)
+        var wire: u8[] = []
+        for m in f.messages {
+            wire = slices.concat(wire, m)
+        }
+        var from = 0
+        for cut in slices.concat(f.cuts, [wire.len]) {
+            io.write_all(stream, wire[from..cut]) or return false
+            from = cut
+        }
+        var ok = true
+        for m in f.messages {
+            let p = (<-inbound) ?? return false
+            ok = ok && !p.ended && p.serial == 5 && p.transport == turn.Transport.Tcp && equal_addr(p.from, lh.addr) && equal_addr(p.local, local_at(0)) && slices.equal(p.data, unpadded(m))
+        }
+        var expected: u8[] = []
+        for w in f.writes {
+            link.outgoing <- w
+            expected = slices.concat(expected, w)
+        }
+        ok = ok && slices.equal(read_exactly(stream, expected.len), expected)
+        stream.close()
+        let last = (<-inbound) ?? return false
+        close(link.outgoing)
+        ok && last.ended && last.serial == 5 && last.data.len == 0
+    })
+}
+
+fn test_a_stream_link_to_a_closed_port_ends_at_once(t: *testing.T) {
+    let closed_addr = {
+        using listener = net.listen("127.0.0.1", 0) or {
+            testing.fatal(t, "listen")
+            return
+        }
+        listener.handle.addr
+    }
+    let link = Link { local: local_at(1), server: closed_addr, transport: turn.Transport.Tcp, serial: 8, outgoing: chan[u8[]](4) }
+    let inbound = chan[Inbound](4)
+    connect_link(link, tls.Config {}, 10000, inbound, chan[bool]())
+    let p = (<-inbound) ?? {
+        testing.fatal(t, "no end arrived")
+        return
+    }
+    testing.error_if(t, !p.ended || p.serial != 8 || !equal_addr(p.from, closed_addr), "got {p}")
+}
+
+fn test_open_binds_the_addresses_it_can_and_fails_when_it_can_bind_none(t: *testing.T) {
+    let none_bound = outcome_of(fn() -> i64 ! io.Error {
+        using s = open(Options { config: ice.Config { controlling: true }, bind: ["192.0.2.1"] })?
+        close_session(s.handle)
+        1
+    })
+    let _ = testing.error_if(t, none_bound == "1", "open bound an invalid address")
+    using s = open(Options { config: ice.Config { controlling: true, ufrag: "lowu", pwd: "lowpasswordlowpassword12" }, bind: ["192.0.2.1", "127.0.0.1"] }) or {
+        testing.fatal(t, "open failed")
+        return
+    }
+    gather(s.handle) or {}
+    let found = candidates(s.handle) or []
+    let _ = testing.error_if(t, found.len != 1 || found[0].addr.port == 0 || net.format_ip(found[0].addr.ip) != "127.0.0.1", "candidates {found}")
+    let creds = credentials(s.handle) or Credentials { ufrag: "", pwd: "" }
+    testing.error_if(t, creds.ufrag != "lowu", "credentials {creds}")
+}
+
+fn test_open_without_bind_uses_the_interface_addresses(t: *testing.T) {
+    let addresses = ice.local_addresses(true) or {
+        testing.skip(t, "the interfaces cannot be listed")
+        return
+    }
+    var bindable = 0
+    for ip in addresses {
+        using probe = net.bind_udp(net.format_ip(ip), 0) or continue
+        bindable += if probe.handle.addr.port > 0 { 1 } else { 0 }
+    }
+    using s = open(Options { config: ice.Config { controlling: true }, loopback: true }) or {
+        let _ = testing.error_if(t, bindable > 0, "open failed with {bindable} bindable addresses")
+        return
+    }
+    gather(s.handle) or {}
+    let found = candidates(s.handle) or []
+    testing.error_if(t, found.len != bindable, "{found.len} candidates for {bindable} bindable addresses")
+}
+
+struct Named {
+    servers: turn.Config[]
+    asked: i64
+    secure: bool
+}
+
+fn random_named(mut r: rand.Rng) -> Named {
+    var servers: turn.Config[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        servers.push(turn.Config { server: server_at(rand.below(mut r, 2)), transport: transport_of(rand.chance(mut r, 0.5)), server_name: rand.pick(mut r, ["", "a", "ab", "turn.test"]) ?? "", username: "u", password: "p" })
+    }
+    Named { servers, asked: rand.below(mut r, 3), secure: rand.chance(mut r, 0.5) }
+}
+
+fn test_server_name_is_the_first_configured_name_of_the_server_or_its_ip(t: *testing.T) {
+    let _ = t.check_property(3000, 1710, random_named, fn(n: Named) -> bool {
+        let c = core_of(ice.Config { controlling: true, turn_servers: n.servers })
+        let server = server_at(n.asked)
+        var want = net.format_ip(server.ip)
+        var i = n.servers.len - 1
+        for i >= 0 {
+            let s = n.servers[i]
+            if s.transport == transport_of(n.secure) && equal_addr(s.server, server) && s.server_name != "" {
+                want = s.server_name
+            }
+            i -= 1
+        }
+        server_name(c, server, transport_of(n.secure)) == want
+    })
+}
+
+fn waiting_count[V](c: chan[V]) -> i64 {
+    var n = 0
+    for {
+        let got: V? = select {
+            x = <-c => x
+            else => none
+        }
+        if got == none {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+fn test_a_session_keeps_at_most_256_unread_events_and_datagrams(t: *testing.T) {
+    var binds: str[] = []
+    for k in 1..131 {
+        binds.push("127.0.0.{k}")
+        binds.push("127.0.1.{k}")
+    }
+    using s = open(Options { config: ice.Config { controlling: true }, bind: binds }) or {
+        testing.fatal(t, "open failed")
+        return
+    }
+    let h = s.handle
+    let remote = net.Addr { ip: [127, 0, 0, 1], port: 7000 }
+    set_remote_credentials(h, "peer", "peerpasswordpeerpassword") or {}
+    add_remote_candidate(h, ice.Candidate { foundation: "r", priority: 100, addr: remote, kind: ice.Kind.Host }) or {}
+    gather(h) or {}
+    let found = candidates(h) or []
+    for i in 0..300 {
+        dispatch(h.core, Inbound { local: found[0].addr, from: remote, data: [u8(0x80), u8(i % 256)] }, 0)
+    }
+    let events = waiting_count(h.events)
+    let datagrams = waiting_count(h.incoming)
+    let _ = testing.error_if(t, found.len != 260 || events != 256 || datagrams != 256, "{found.len} candidates, {events} events and {datagrams} datagrams waiting")
+}
+
+fn test_a_stream_link_ends_when_the_session_closes_its_queue(t: *testing.T) {
+    using var listener = net.listen("127.0.0.1", 0) or {
+        testing.fatal(t, "listen")
+        return
+    }
+    let lh = net.detach_listener(mut listener)
+    defer net.close_listener_on(lh)
+    let link = Link { local: local_at(2), server: lh.addr, transport: turn.Transport.Tcp, serial: 11, outgoing: chan[u8[]](4) }
+    let inbound = chan[Inbound](8)
+    spawn connect_link(link, tls.Config {}, 10000, inbound, chan[bool]())
+    let conn = net.accept_handle(lh) or {
+        testing.fatal(t, "accept")
+        return
+    }
+    let stream = net.stream_on(conn)
+    io.write_all(stream, [u8(0x40), 1, 0, 1, 9, 0, 0, 0]) or {}
+    let first = (<-inbound) ?? {
+        testing.fatal(t, "no message")
+        return
+    }
+    close(link.outgoing)
+    let last = (<-inbound) ?? {
+        testing.fatal(t, "no end")
+        return
+    }
+    stream.close()
+    let _ = testing.error_if(t, first.ended || first.data.len != 5 || !last.ended || last.serial != 11, "got {first} then {last}")
+}

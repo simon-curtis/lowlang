@@ -1,0 +1,301 @@
+import std/io
+import std/rand
+import std/slices
+import std/testing
+
+enum Act {
+    Write(near: bool, size: i64)
+    Deliver(pick: i64)
+    Corrupt(pick: i64, spot: i64, bit: i64)
+    Alert(level: i64, description: i64)
+    Plain(level: i64, description: i64, to_client: bool)
+    Close(client: bool)
+    Replay(pick: i64)
+    Renegotiate(kind: i64, seq: i64)
+    Burst(count: i64)
+}
+
+struct Turn {
+    setup: u64
+    act: Act
+}
+
+fn random_turn(mut r: rand.Rng) -> Turn {
+    let act = match rand.below(mut r, 42) {
+        < 12 => Act.Write(rand.chance(mut r, 0.3), rand.between(mut r, -3, 40))
+        < 26 => Act.Deliver(rand.below(mut r, 1000))
+        < 29 => Act.Corrupt(rand.below(mut r, 1000), rand.below(mut r, 1000), rand.below(mut r, 8))
+        < 31 => Act.Alert(rand.pick(mut r, [0, 1, 2, 3]) ?? 1, rand.pick(mut r, [0, 10, 40, 42, 100]) ?? 0)
+        < 33 => Act.Plain(rand.pick(mut r, [1, 2]) ?? 2, rand.pick(mut r, [0, 40]) ?? 40, rand.chance(mut r, 0.5))
+        < 34 => Act.Close(rand.chance(mut r, 0.5))
+        < 37 => Act.Replay(rand.below(mut r, 1000))
+        < 40 => Act.Renegotiate(rand.pick(mut r, [0, 1, 2, 11, 20]) ?? 1, rand.between(mut r, 40, 300))
+        _ => Act.Burst(rand.between(mut r, 30, 80))
+    }
+    Turn { setup: u64(rand.below(mut r, 1 << 40) + 1), act }
+}
+
+enum Carried {
+    Message(data: u8[])
+    Warning(level: i64, description: i64)
+    Request(kind: i64)
+}
+
+struct Outgoing {
+    data: u8[]
+    number: i64
+    carried: Carried
+}
+
+struct Ledger {
+    sent: Outgoing[]
+    numbers: i64
+    accepted: [i64: bool]
+    highest: i64
+    b_state: State
+    a_closed: bool
+    pending: u8[][]
+    alerts: i64
+}
+
+fn data_suite(setup: u64) -> i64 {
+    let suites: i64[] = [0xC02B, 0xC02C, 0xCCA9, 0x1301, 0x1302, 0x1303]
+    suites[i64(setup % 6)]
+}
+
+fn data_mtu(setup: u64) -> i64 {
+    if (setup / 6) % 3 == 0 { 300 } else { 1200 }
+}
+
+fn data_net(cast: Cast, setup: u64) -> *Net {
+    let suite = data_suite(setup)
+    let version = if is13(suite) { dtls13 } else { dtls12 }
+    let mtu = data_mtu(setup)
+    let client = Config { client: true, identity: cast.alpha, unverified: true, cipher_suites: [suite], max_version: version, mtu }
+    let server = Config { client: false, identity: cast.beta, unverified: true, cipher_suites: [suite], max_version: version, cookies: false, mtu }
+    let n = net_of(client, server)
+    start(n.a, 0)
+    heal(n, 20000)
+    n
+}
+
+fn write_limit(suite: i64, mtu: i64) -> i64 {
+    if is13(suite) {
+        return mtu - 5 - 1 - 16
+    }
+    if suite == 0xCCA9 {
+        return mtu - 13 - 16
+    }
+    mtu - 13 - 8 - 16
+}
+
+fn take_emitted(c: *Conn) -> u8[][] {
+    var out: u8[][] = []
+    for {
+        let d = poll_transmit(c) ?? break
+        out.push(d)
+    }
+    out
+}
+
+fn take_read(c: *Conn) -> u8[][] {
+    var out: u8[][] = []
+    for {
+        let d = read(c) ?? break
+        out.push(d)
+    }
+    out
+}
+
+fn push_sent(m: *Ledger, emitted: u8[][], carried: Carried) -> bool {
+    if emitted.len != 1 || model_records(emitted[0]).len != 1 {
+        return false
+    }
+    m.sent.push(Outgoing { data: emitted[0], number: m.numbers, carried })
+    m.numbers += 1
+    true
+}
+
+fn expect_arrival(m: *Ledger, s: Outgoing, version: i64) -> i64 {
+    if m.b_state != State.Connected || (m.accepted[s.number] ?? false) || s.number <= m.highest - 64 {
+        return 0
+    }
+    m.accepted[s.number] = true
+    if s.number > m.highest {
+        m.highest = s.number
+    }
+    match s.carried {
+        Message(data) => m.pending.push(data)
+        Warning(level, description) => {
+            if description == 0 {
+                m.b_state = State.Closed
+            } else if level == 2 {
+                m.b_state = State.Failed
+            }
+        }
+        Request(kind) => {
+            if version == dtls12 && (kind == 0 || kind == 1) {
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn warning_agrees(n: *Net, emitted: u8[][]) -> bool {
+    if emitted.len != 1 {
+        return false
+    }
+    let records = model_records(emitted[0])
+    if records.len != 1 || records[0].kind != 21 || records[0].epoch != 1 {
+        return false
+    }
+    let cipher = n.a.read_cipher ?? return false
+    let plain = open_record(cipher, 21, 1, records[0].seq, records[0].body) or return false
+    slices.equal(plain, [1, 100])
+}
+
+fn act_agrees(n: *Net, m: *Ledger, act: Act, version: i64, limit: i64, handshake_from_a: u8[][], handshake_from_b: u8[][]) -> bool {
+    let a = n.a
+    let b = n.b
+    var b_emits = 0
+    match act {
+        Write(near, size) => {
+            let length = if near { limit + size } else { size + 4 }
+            let data = payload(m.sent.len, length)
+            var failure: io.Error? = none
+            write(a, data) catch {
+                e => {
+                    failure = e
+                }
+            }
+            let expected: io.Error? = if m.a_closed { io.Error.NotConnected } else if length > limit { io.Error.TooLarge } else { none }
+            if testing.format(failure) != testing.format(expected) {
+                return false
+            }
+            if expected == none && !push_sent(m, take_emitted(a), Carried.Message(data)) {
+                return false
+            }
+        }
+        Deliver(pick) => {
+            if m.sent.len > 0 {
+                let s = m.sent[pick % m.sent.len]
+                receive(b, s.data, 0)
+                b_emits = expect_arrival(m, s, version)
+            }
+        }
+        Corrupt(pick, spot, bit) => {
+            if m.sent.len > 0 {
+                let s = m.sent[pick % m.sent.len]
+                match s.carried {
+                    Message(_) => {
+                        if version == dtls13 || spot % s.data.len != 2 {
+                            receive(b, flipped(s.data, spot, bit), 0)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Alert(level, description) => {
+            if !m.a_closed {
+                let body: u8[] = [u8(level), u8(description)]
+                let record = if version == dtls13 { seal_epoch(a, 21, a.write_epoch, body) ?? [] } else { seal_plain(a, 21, 1, body) }
+                if !push_sent(m, [record], Carried.Warning(level, description)) {
+                    return false
+                }
+            }
+        }
+        Plain(level, description, to_client) => {
+            let record = frame(21, 0, 999 + m.alerts, [u8(level), u8(description)])
+            m.alerts += 1
+            receive(if to_client { a } else { b }, record, 0)
+        }
+        Close(client) => {
+            if client {
+                let was_open = !m.a_closed
+                close(a)
+                m.a_closed = true
+                let emitted = take_emitted(a)
+                if was_open && !push_sent(m, emitted, Carried.Warning(1, 0)) || !was_open && emitted.len != 0 {
+                    return false
+                }
+            } else {
+                close(b)
+                if m.b_state == State.Connected {
+                    let _ = take_emitted(b)
+                    m.b_state = State.Closed
+                }
+            }
+        }
+        Replay(pick) => {
+            if version == dtls12 {
+                receive(a, handshake_from_b[pick % handshake_from_b.len], 0)
+            } else {
+                receive(b, handshake_from_a[pick % handshake_from_a.len], 0)
+                if m.b_state == State.Connected {
+                    for d in take_emitted(b) {
+                        for r in model_records(d) {
+                            if r.kind != -1 {
+                                return false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Burst(count) => {
+            for _ in 0..count {
+                if !m.a_closed {
+                    let data = payload(m.sent.len, 6)
+                    write(a, data) or return false
+                    if !push_sent(m, take_emitted(a), Carried.Message(data)) {
+                        return false
+                    }
+                }
+            }
+        }
+        Renegotiate(kind, seq) => {
+            if version == dtls12 && !m.a_closed {
+                let record = seal_plain(a, 22, 1, unfragmented(kind, seq, [3, 3, 0]))
+                if !push_sent(m, [record], Carried.Request(kind)) {
+                    return false
+                }
+            }
+        }
+    }
+    let emitted = take_emitted(b)
+    if b_emits == 1 && !warning_agrees(n, emitted) || b_emits == 0 && emitted.len != 0 {
+        return false
+    }
+    let expected_a = if m.a_closed { State.Closed } else { State.Connected }
+    let reads = take_read(b)
+    let wanted = m.pending
+    m.pending = []
+    state(a) == expected_a && state(b) == m.b_state && take_emitted(a).len == 0 && take_read(a).len == 0 && testing.format(reads) == testing.format(wanted)
+}
+
+fn test_application_data_over_a_lossy_link_arrives_as_a_model_of_the_replay_window_admits(t: *testing.T) {
+    let cast = cast_of(t)
+    let _ = t.check_commands(150, 1901, 60, random_turn, fn(turns: Turn[]) -> bool {
+        let setup = if turns.len > 0 { turns[0].setup } else { 3 }
+        let n = data_net(cast, setup)
+        if state(n.a) != State.Connected || state(n.b) != State.Connected {
+            return false
+        }
+        let version = n.a.version
+        let limit = write_limit(data_suite(setup), data_mtu(setup))
+        let handshake_from_a = n.from_a
+        let handshake_from_b = n.from_b
+        let _ = events_of(n.a)
+        let _ = events_of(n.b)
+        let m = new(Ledger { sent: [], numbers: 0, accepted: [:], highest: -1, b_state: State.Connected, a_closed: false, pending: [], alerts: 0 })
+        for turn in turns {
+            if !act_agrees(n, m, turn.act, version, limit, handshake_from_a, handshake_from_b) {
+                return false
+            }
+        }
+        let closed_events = if m.a_closed { testing.format([Event.Closed]) } else { "[]" }
+        testing.format(events_of(n.a)) == closed_events
+    })
+}

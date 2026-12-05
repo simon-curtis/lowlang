@@ -1,0 +1,597 @@
+import std/crypto/hash
+import std/crypto/x509
+import std/io
+import std/rand
+import std/slices
+import std/testing
+import std/tls
+
+struct Cast {
+    alpha: Identity
+    beta: Identity
+    gamma: Identity
+}
+
+fn made(t: *testing.T, name: str) -> Identity {
+    generate_identity(name, 1700000000, 4102444800) catch {
+        e => testing.must(t, e, Identity { certificate: [], key: x509.PrivateKey.Ed25519([]) })
+    }
+}
+
+fn cast_of(t: *testing.T) -> Cast {
+    Cast { alpha: made(t, "alpha"), beta: made(t, "beta"), gamma: made(t, "gamma") }
+}
+
+struct Flying {
+    to_server: bool
+    data: u8[]
+}
+
+struct Net {
+    a: *Conn
+    b: *Conn
+    queue: Flying[]
+    now: i64
+    dropped: bool
+    from_a: u8[][]
+    from_b: u8[][]
+    read_by_a: u8[][]
+    read_by_b: u8[][]
+}
+
+fn net_of(client: Config, server: Config) -> *Net {
+    new(Net { a: conn(client), b: conn(server), queue: [], now: 0, dropped: false, from_a: [], from_b: [], read_by_a: [], read_by_b: [] })
+}
+
+fn gather(n: *Net) {
+    for {
+        let d = poll_transmit(n.a) ?? break
+        n.from_a.push(d)
+        n.queue.push(Flying { to_server: true, data: d })
+    }
+    for {
+        let d = poll_transmit(n.b) ?? break
+        n.from_b.push(d)
+        n.queue.push(Flying { to_server: false, data: d })
+    }
+    for {
+        let m = read(n.a) ?? break
+        n.read_by_a.push(m)
+    }
+    for {
+        let m = read(n.b) ?? break
+        n.read_by_b.push(m)
+    }
+}
+
+fn take_at(n: *Net, pick: i64) -> Flying? {
+    if n.queue.len == 0 {
+        return none
+    }
+    let i = pick % n.queue.len
+    let f = n.queue[i]
+    n.queue = slices.concat(n.queue[..i], n.queue[i + 1..])
+    f
+}
+
+fn hand_over(n: *Net, f: Flying) {
+    if f.to_server {
+        receive(n.b, f.data, n.now)
+    } else {
+        receive(n.a, f.data, n.now)
+    }
+}
+
+fn sooner(x: i64, y: i64) -> i64 {
+    if x < 0 {
+        return y
+    }
+    if y < 0 || x < y {
+        return x
+    }
+    y
+}
+
+fn heal(n: *Net, limit: i64) {
+    for n.now <= limit {
+        gather(n)
+        if n.queue.len > 0 {
+            let f = n.queue[0]
+            n.queue = n.queue[1..]
+            hand_over(n, f)
+        } else {
+            let next = sooner(next_timeout(n.a), next_timeout(n.b))
+            if next < 0 {
+                return
+            }
+            if next > n.now {
+                n.now = next
+            }
+            tick(n.a, n.now)
+            tick(n.b, n.now)
+        }
+    }
+    gather(n)
+}
+
+fn events_of(c: *Conn) -> Event[] {
+    var out: Event[] = []
+    for {
+        let e = poll_event(c) ?? break
+        out.push(e)
+    }
+    out
+}
+
+fn is13(code: i64) -> bool {
+    code == 0x1301 || code == 0x1302 || code == 0x1303
+}
+
+fn first_shared(mine: i64[], theirs: i64[], version: i64) -> i64 {
+    for x in mine {
+        if (version == 0 || is13(x) == (version == dtls13)) && slices.contains(theirs, x) {
+            return x
+        }
+    }
+    -1
+}
+
+enum Check {
+    Open
+    Pinned(algorithm: str)
+    Stranger(flip: bool)
+    Blind
+}
+
+struct Plan {
+    client: Config
+    server: Config
+    client_check: Check
+    server_check: Check
+    impostor: bool
+    client_impostor: bool
+}
+
+fn shuffled(mut r: rand.Rng, all: i64[], least: i64) -> i64[] {
+    var xs = slices.clone(all)
+    rand.shuffle(mut r, mut xs)
+    if rand.chance(mut r, 0.5) {
+        return xs
+    }
+    xs[..rand.between(mut r, least, xs.len)]
+}
+
+fn random_check(mut r: rand.Rng) -> Check {
+    match rand.below(mut r, 10) {
+        < 3 => Check.Open
+        < 8 => Check.Pinned(rand.pick(mut r, ["sha-1", "sha-256", "sha-384", "sha-512"]) ?? "sha-256")
+        < 9 => Check.Stranger(rand.chance(mut r, 0.5))
+        _ => Check.Blind
+    }
+}
+
+fn pins(check: Check, peer: Identity, stranger: Identity) -> Fingerprint[] {
+    match check {
+        Pinned(algorithm) => {
+            let f = fingerprint(algorithm, peer.certificate) or return []
+            [f]
+        }
+        Stranger(flip) => {
+            if !flip {
+                let f = fingerprint("sha-256", stranger.certificate) or return []
+                return [f]
+            }
+            let f = fingerprint("sha-256", peer.certificate) or return []
+            let digest = slices.clone(f.digest)
+            digest[31] = digest[31] ^ 1
+            [Fingerprint { algorithm: "sha-256", digest }]
+        }
+        _ => []
+    }
+}
+
+fn is_open(check: Check) -> bool {
+    match check {
+        Open => true
+        _ => false
+    }
+}
+
+fn trusted(check: Check) -> bool {
+    match check {
+        Open => true
+        Pinned(_) => true
+        _ => false
+    }
+}
+
+fn plan_of(cast: Cast, setup: u64) -> Plan {
+    var r = rand.seeded(setup)
+    let ranges = [[dtls12, dtls12], [dtls12, dtls13], [dtls13, dtls13], [dtls12, dtls13], [dtls12, dtls13]]
+    let cr = rand.pick(mut r, ranges) ?? [dtls12, dtls13]
+    let sr = rand.pick(mut r, ranges) ?? [dtls12, dtls13]
+    let suites: i64[] = [0x1301, 0x1302, 0x1303, 0xC02B, 0xC02C, 0xCCA9]
+    let groups = [tls.group_x25519, tls.group_p256]
+    let profiles: i64[] = [1, 2, 7, 8]
+    let client_check = random_check(mut r)
+    let server_check = random_check(mut r)
+    let impostor = rand.chance(mut r, 0.08)
+    let client_impostor = rand.chance(mut r, 0.08)
+    let mtu = rand.pick(mut r, [1200, 1200, 400, 180]) ?? 1200
+    let client_groups = shuffled(mut r, groups, 1)
+    let server_groups = if mtu == 180 { client_groups } else { shuffled(mut r, groups, 1) }
+    let cookies = mtu != 180 && rand.chance(mut r, 0.5)
+    let server_identity = if impostor { Identity { certificate: cast.beta.certificate, key: cast.gamma.key } } else { cast.beta }
+    let client = Config {
+        client: true
+        identity: if client_impostor { Identity { certificate: cast.alpha.certificate, key: cast.gamma.key } } else { cast.alpha }
+        fingerprints: pins(client_check, cast.beta, cast.gamma)
+        unverified: is_open(client_check)
+        cipher_suites: shuffled(mut r, suites, 1)
+        min_version: cr[0]
+        max_version: cr[1]
+        groups: client_groups
+        srtp_profiles: shuffled(mut r, profiles, 0)
+        mtu
+        retransmit_initial: 50
+        retransmit_max: 400
+        handshake_timeout: 200000
+    }
+    let server = Config {
+        client: false
+        identity: server_identity
+        fingerprints: pins(server_check, cast.alpha, cast.gamma)
+        unverified: is_open(server_check)
+        cipher_suites: shuffled(mut r, suites, 1)
+        min_version: sr[0]
+        max_version: sr[1]
+        groups: server_groups
+        srtp_profiles: shuffled(mut r, profiles, 0)
+        cookies
+        require_certificate: rand.chance(mut r, 0.7)
+        mtu
+        retransmit_initial: 50
+        retransmit_max: 400
+        handshake_timeout: 200000
+    }
+    Plan { client, server, client_check, server_check, impostor, client_impostor }
+}
+
+enum Result {
+    Connects(version: i64, suite: i64, group: i64, srtp: i64)
+    Silent
+    Refused(client_cert_version: i64)
+}
+
+fn has13(suites: i64[]) -> bool {
+    first_shared(suites, [0x1301, 0x1302, 0x1303], 0) >= 0
+}
+
+fn has12(suites: i64[]) -> bool {
+    first_shared(suites, [0xC02B, 0xC02C, 0xCCA9], 0) >= 0
+}
+
+fn expected_result(p: Plan) -> Result {
+    let c = p.client
+    let s = p.server
+    let c13 = c.max_version == dtls13 && has13(c.cipher_suites)
+    let c12 = c.min_version == dtls12 && has12(c.cipher_suites)
+    if !c13 && !c12 {
+        return Result.Silent
+    }
+    let s13 = s.max_version == dtls13 && has13(s.cipher_suites)
+    let version = if c13 && s13 { dtls13 } else { dtls12 }
+    if version == dtls12 && (s.min_version == dtls13 || c.min_version == dtls13 || c13 && s.max_version == dtls13) {
+        return Result.Refused(0)
+    }
+    let suite = first_shared(s.cipher_suites, c.cipher_suites, version)
+    let group = first_shared(s.groups, c.groups, 0)
+    if suite < 0 || group < 0 || p.impostor || !trusted(p.client_check) {
+        return Result.Refused(0)
+    }
+    if s.require_certificate && (p.client_impostor || !trusted(p.server_check)) {
+        return Result.Refused(version)
+    }
+    let srtp = first_shared(s.srtp_profiles, c.srtp_profiles, 0)
+    Result.Connects(version, suite, group, if srtp < 0 { 0 } else { srtp })
+}
+
+enum Move {
+    Deliver(pick: i64)
+    Drop(pick: i64)
+    Duplicate(pick: i64)
+    Delay(pick: i64)
+    Wait(ms: i64)
+    Junk(to_server: bool, seq: i64)
+    Early(from_client: bool, size: i64)
+}
+
+struct Step {
+    setup: u64
+    move: Move
+}
+
+fn random_step(mut r: rand.Rng) -> Step {
+    let move = match rand.below(mut r, 20) {
+        < 8 => Move.Deliver(rand.below(mut r, 100))
+        < 10 => Move.Drop(rand.below(mut r, 100))
+        < 11 => Move.Duplicate(rand.below(mut r, 100))
+        < 13 => Move.Delay(rand.below(mut r, 100))
+        < 17 => Move.Wait(rand.between(mut r, 1, 300))
+        < 18 => Move.Junk(rand.chance(mut r, 0.5), rand.pick(mut r, [0, 1, 0xFFFFFFFFFFFF]) ?? 0)
+        _ => Move.Early(rand.chance(mut r, 0.5), rand.between(mut r, 1, 100))
+    }
+    Step { setup: u64(rand.below(mut r, 1 << 40) + 1), move }
+}
+
+struct Notes {
+    written_by_a: u8[][]
+    written_by_b: u8[][]
+    refused: bool
+}
+
+fn payload(index: i64, size: i64) -> u8[] {
+    var out: u8[] = []
+    put_number(mut out, index, 4)
+    for out.len < size {
+        out.push(u8(index % 251))
+    }
+    out
+}
+
+fn early(n: *Net, notes: *Notes, from_client: bool, size: i64) {
+    let c = if from_client { n.a } else { n.b }
+    let data = payload(notes.written_by_a.len + notes.written_by_b.len + 4, size + 4)
+    let connected = state(c) == State.Connected
+    var failure: io.Error? = none
+    write(c, data) catch {
+        e => {
+            failure = e
+        }
+    }
+    let exported = export_keying_material(c, "EXTRACTOR-dtls_srtp", 16) or []
+    match failure {
+        some(e) => {
+            notes.refused = notes.refused || connected || e != io.Error.NotConnected || exported.len != 0
+        }
+        none => {
+            notes.refused = notes.refused || !connected || exported.len != 16
+            if from_client {
+                notes.written_by_a.push(data)
+            } else {
+                notes.written_by_b.push(data)
+            }
+        }
+    }
+}
+
+fn apply_move(n: *Net, notes: *Notes, m: Move) {
+    match m {
+        Deliver(pick) => {
+            let f = take_at(n, pick) ?? return
+            hand_over(n, f)
+        }
+        Drop(pick) => {
+            let _ = take_at(n, pick) ?? return
+            n.dropped = true
+        }
+        Duplicate(pick) => {
+            if n.queue.len > 0 {
+                n.queue.push(n.queue[pick % n.queue.len])
+            }
+        }
+        Delay(pick) => {
+            let f = take_at(n, pick) ?? return
+            n.queue.push(f)
+        }
+        Wait(ms) => {
+            n.now += ms
+            tick(n.a, n.now)
+            tick(n.b, n.now)
+        }
+        Junk(to_server, seq) => {
+            hand_over(n, Flying { to_server, data: frame(22, 0, seq, [9, 9, 9]) })
+        }
+        Early(from_client, size) => early(n, notes, from_client, size)
+    }
+    gather(n)
+}
+
+fn digest12(suite: i64) -> hash.Algorithm {
+    if suite == 0xC02C || suite == 0x1302 {
+        return hash.sha384()
+    }
+    hash.sha256()
+}
+
+fn p_hash(h: hash.Algorithm, secret: u8[], seed: u8[], length: i64) -> u8[] {
+    var out: u8[] = []
+    var a = seed
+    for out.len < length {
+        a = hash.hmac(h, secret, a)
+        out = slices.concat(out, hash.hmac(h, secret, slices.concat(a, seed)))
+    }
+    out[..length]
+}
+
+fn model_export(c: *Conn, label: str, context: u8[]?, length: i64) -> u8[] {
+    let h = digest12(c.suite_code)
+    if c.version == dtls13 {
+        let derived = expand13(h, c.exporter, label, hash.sum(h, []), h.size)
+        return expand13(h, derived, "exporter", hash.sum(h, context ?? []), length)
+    }
+    var seed = slices.concat(bytes(label), slices.concat(c.client_random, c.server_random))
+    match context {
+        some(x) => {
+            put_number(mut seed, x.len, 2)
+            seed = slices.concat(seed, x)
+        }
+        none => {}
+    }
+    p_hash(h, c.master, seed, length)
+}
+
+struct Taste {
+    label: str
+    context: u8[]?
+    length: i64
+}
+
+fn taste_of(setup: u64) -> Taste {
+    var r = rand.seeded(setup ^ 0x5DEECE66D)
+    let label = rand.pick(mut r, ["EXTRACTOR-dtls_srtp", "EXPORTER-test", "x"]) ?? "x"
+    let context: u8[]? = if rand.chance(mut r, 0.5) { none } else { random_bytes(mut r, rand.between(mut r, 0, 5)) }
+    Taste { label, context, length: rand.between(mut r, 1, 80) }
+}
+
+fn exported(c: *Conn, taste: Taste) -> u8[] {
+    match taste.context {
+        some(x) => export_keying_material_context(c, taste.label, x, taste.length) or []
+        none => export_keying_material(c, taste.label, taste.length) or []
+    }
+}
+
+fn record_numbers_distinct(sent: u8[][]) -> bool {
+    let seen: [i64: bool] = [:]
+    for d in sent {
+        for r in model_records(d) {
+            if r.kind >= 0 {
+                let key = r.epoch * 281474976710656 + r.seq
+                if seen[key] ?? false {
+                    return false
+                }
+                seen[key] = true
+            }
+        }
+    }
+    true
+}
+
+fn fits(sent: u8[][], mtu: i64) -> bool {
+    for d in sent {
+        if d.len > mtu {
+            return false
+        }
+    }
+    true
+}
+
+fn read_once_from(read_list: u8[][], written: u8[][]) -> bool {
+    let seen: [str: bool] = [:]
+    for m in read_list {
+        let key = testing.format(m)
+        if seen[key] ?? false {
+            return false
+        }
+        seen[key] = true
+        var known = false
+        for w in written {
+            known = known || slices.equal(w, m)
+        }
+        if !known {
+            return false
+        }
+    }
+    true
+}
+
+fn failed_with(events: Event[]) -> str[] {
+    var out: str[] = []
+    for e in events {
+        match e {
+            Failed(why) => out.push(why)
+            _ => {}
+        }
+    }
+    out
+}
+
+fn connected_count(events: Event[]) -> i64 {
+    var k = 0
+    for e in events {
+        match e {
+            Connected => {
+                k += 1
+            }
+            _ => {}
+        }
+    }
+    k
+}
+
+fn first_reply_agrees(p: Plan, version: i64, group: i64, from_b: u8[][]) -> bool {
+    for d in from_b {
+        for r in model_records(d) {
+            if r.kind == 22 && r.epoch == 0 && r.body.len >= 46 {
+                let kind = i64(r.body[0])
+                let retry = slices.equal(r.body[14..46], tls.retry_random())
+                if version == dtls12 {
+                    return kind == (if p.server.cookies { 3 } else { 2 })
+                }
+                return kind == 2 && retry == (p.server.cookies || group != p.client.groups[0])
+            }
+        }
+    }
+    false
+}
+
+fn ending_agrees(p: Plan, cast: Cast, n: *Net, notes: *Notes, seen: *Seen, setup: u64) -> bool {
+    let ea = events_of(n.a)
+    let eb = events_of(n.b)
+    let a = n.a
+    let b = n.b
+    if notes.refused || !fits(n.from_a, p.client.mtu) || !fits(n.from_b, p.server.mtu) || !record_numbers_distinct(n.from_a) || !record_numbers_distinct(n.from_b) {
+        return false
+    }
+    if !read_once_from(n.read_by_b, notes.written_by_a) || !read_once_from(n.read_by_a, notes.written_by_b) {
+        return false
+    }
+    match expected_result(p) {
+        Connects(version, suite, group, srtp) => {
+            let taste = taste_of(setup)
+            let mine = exported(a, taste)
+            let marker = testing.format(export_keying_material(a, "EXTRACTOR-dtls_srtp", 32) or [])
+            let fresh_key = !(seen.keys[marker] ?? false)
+            seen.keys[marker] = true
+            let theirs = if p.server.require_certificate { cast.alpha.certificate } else { [] }
+            let sentinel = version == dtls13 || slices.equal(a.server_random[24..], tls.downgrade_sentinel(1)) == (p.server.max_version == dtls13)
+            state(a) == State.Connected && state(b) == State.Connected && a.version == version && b.version == version && cipher_suite(a) == suite && cipher_suite(b) == suite && srtp_profile(a) == srtp && srtp_profile(b) == srtp && slices.equal(peer_certificate(a), cast.beta.certificate) && slices.equal(peer_certificate(b), theirs) && connected_count(ea) == 1 && connected_count(eb) == 1 && failed_with(ea).len == 0 && failed_with(eb).len == 0 && mine.len == taste.length && slices.equal(mine, exported(b, taste)) && slices.equal(mine, model_export(a, taste.label, taste.context, taste.length)) && fresh_key && sentinel && first_reply_agrees(p, version, group, n.from_b)
+        }
+        Silent => state(a) == State.Handshaking && state(b) == State.Idle && ea.len == 0 && eb.len == 0
+        Refused(client_cert_version) => {
+            let reasons = slices.concat(failed_with(ea), failed_with(eb))
+            if slices.contains(reasons, "handshake timed out") || state(b) == State.Connected {
+                return false
+            }
+            if client_cert_version == dtls12 {
+                return state(a) == State.Handshaking && state(b) == State.Failed
+            }
+            if client_cert_version == dtls13 {
+                return state(b) == State.Failed && (state(a) == State.Failed || n.dropped && state(a) == State.Connected)
+            }
+            state(a) != State.Connected && reasons.len > 0 && (n.dropped || state(a) == State.Failed && state(b) == State.Failed)
+        }
+    }
+}
+
+struct Seen {
+    keys: [str: bool]
+}
+
+fn test_a_handshake_over_a_lossy_link_ends_as_a_model_of_the_negotiation_predicts(t: *testing.T) {
+    let cast = cast_of(t)
+    let seen = new(Seen { keys: [:] })
+    let _ = t.check_commands(150, 1801, 40, random_step, fn(steps: Step[]) -> bool {
+        let setup = if steps.len > 0 { steps[0].setup } else { 7 }
+        let p = plan_of(cast, setup)
+        let n = net_of(p.client, p.server)
+        let notes = new(Notes { written_by_a: [], written_by_b: [], refused: false })
+        start(n.a, 0)
+        gather(n)
+        for s in steps {
+            apply_move(n, notes, s.move)
+        }
+        heal(n, n.now + 20000)
+        ending_agrees(p, cast, n, notes, seen, setup)
+    })
+}

@@ -1,0 +1,330 @@
+import std/rand
+import std/slices
+import std/testing
+
+enum Arrival {
+    Piece(pick: i64)
+    Next
+    Pause(ms: i64)
+}
+
+fn random_arrival(mut r: rand.Rng) -> Arrival {
+    match rand.below(mut r, 20) {
+        < 7 => Arrival.Piece(rand.below(mut r, 1000))
+        < 16 => Arrival.Next
+        _ => Arrival.Pause(rand.between(mut r, 1, 300))
+    }
+}
+
+struct Part {
+    message: i64
+    stream: i64
+    ssn: i64
+    flags: i64
+    payload: u8[]
+}
+
+struct Planned {
+    stream: i64
+    first: i64
+    count: i64
+    data: u8[]
+}
+
+struct Receiver {
+    parts: Part[]
+    messages: Planned[]
+    have: bool[]
+    assembled: bool[]
+    through: i64
+    held: i64
+    next_ssn: [i64: i64]
+    waiting: [i64: i64]
+    since: i64
+    timer: i64
+    dups: i64[]
+    window: i64
+    delay: i64
+    base: i64
+}
+
+fn plan_receiver(seed: u64, window: i64, delay: i64, base: i64) -> *Receiver {
+    var r = rand.seeded(seed)
+    var parts: Part[] = []
+    var messages: Planned[] = []
+    let next_ssn: [i64: i64] = [:]
+    for m in 0..rand.between(mut r, 1, 8) {
+        let stream = rand.between(mut r, 0, 3)
+        let ordered = rand.chance(mut r, 0.6)
+        let ssn = if ordered { next_ssn[stream] ?? 0 } else { 0 }
+        if ordered {
+            next_ssn[stream] = ssn + 1
+        }
+        let count = rand.between(mut r, 1, 3)
+        var data: u8[] = []
+        for f in 0..count {
+            var flags = if ordered { 0 } else { 4 }
+            if f == 0 {
+                flags = flags | 2
+            }
+            if f == count - 1 {
+                flags = flags | 1
+            }
+            let payload = note_bytes(m * 7 + f, rand.between(mut r, 1, 50))
+            data = slices.concat(data, payload)
+            parts.push(Part { message: m, stream, ssn, flags, payload })
+        }
+        messages.push(Planned { stream, first: parts.len - count, count, data })
+    }
+    var have: bool[] = []
+    for _ in parts {
+        have.push(false)
+    }
+    var assembled: bool[] = []
+    for _ in messages {
+        assembled.push(false)
+    }
+    new(Receiver { parts, messages, have, assembled, through: 0, held: 0, next_ssn: [:], waiting: [:], since: 0, timer: -1, dups: [], window, delay, base })
+}
+
+fn wire_tsn(m: *Receiver, j: i64) -> i64 {
+    (m.base + j) % 4294967296
+}
+
+fn sack_body(m: *Receiver) -> u8[] {
+    var body: u8[] = []
+    big_endian(mut body, wire_tsn(m, m.through - 1), 4)
+    big_endian(mut body, if m.window > m.held { m.window - m.held } else { 0 }, 4)
+    var gaps: i64[] = []
+    var j = m.through
+    for j < m.parts.len {
+        if m.have[j] {
+            let start = j
+            for j + 1 < m.parts.len && m.have[j + 1] {
+                j += 1
+            }
+            gaps.push(start - m.through + 1)
+            gaps.push(j - m.through + 1)
+        }
+        j += 1
+    }
+    big_endian(mut body, gaps.len / 2, 2)
+    big_endian(mut body, m.dups.len, 2)
+    for g in gaps {
+        big_endian(mut body, g, 2)
+    }
+    for d in m.dups {
+        big_endian(mut body, d, 4)
+    }
+    m.dups = []
+    m.since = 0
+    m.timer = -1
+    body
+}
+
+fn pass_up(m: *Receiver, k: i64, out: Message[]) -> Message[] {
+    m.held -= m.messages[k].data.len
+    slices.concat(out, [Message { stream: m.messages[k].stream, ppid: k, data: m.messages[k].data }])
+}
+
+fn assemble_model(m: *Receiver, k: i64) -> Message[] {
+    var out: Message[] = []
+    let plan = m.messages[k]
+    for j in plan.first..plan.first + plan.count {
+        if !m.have[j] {
+            return out
+        }
+    }
+    m.assembled[k] = true
+    if (m.parts[plan.first].flags & 4) != 0 {
+        return pass_up(m, k, out)
+    }
+    m.waiting[plan.stream * 1000 + m.parts[plan.first].ssn] = k
+    for {
+        let next = m.next_ssn[plan.stream] ?? 0
+        let ready = m.waiting[plan.stream * 1000 + next] ?? break
+        m.waiting.delete(plan.stream * 1000 + next)
+        m.next_ssn[plan.stream] = next + 1
+        out = pass_up(m, ready, out)
+    }
+    out
+}
+
+struct Expect {
+    sack: u8[]?
+    delivered: Message[]
+}
+
+fn model_piece(m: *Receiver, j: i64, now: i64) -> Expect {
+    let p = m.parts[j]
+    if m.have[j] {
+        if m.dups.len < 16 {
+            m.dups.push(wire_tsn(m, j))
+        }
+        return Expect { sack: sack_body(m), delivered: [] }
+    }
+    if p.stream >= 3 || m.held + p.payload.len > m.window {
+        return Expect { sack: none, delivered: [] }
+    }
+    m.have[j] = true
+    m.held += p.payload.len
+    for m.through < m.parts.len && m.have[m.through] {
+        m.through += 1
+    }
+    let delivered = assemble_model(m, p.message)
+    m.since += 1
+    var gapped = false
+    for k in m.through..m.parts.len {
+        gapped = gapped || m.have[k]
+    }
+    if gapped || m.since >= 2 {
+        return Expect { sack: sack_body(m), delivered }
+    }
+    if m.timer < 0 {
+        m.timer = now + m.delay
+    }
+    Expect { sack: none, delivered }
+}
+
+fn model_pause(m: *Receiver, now: i64) -> Expect {
+    if m.timer >= 0 && now >= m.timer {
+        return Expect { sack: sack_body(m), delivered: [] }
+    }
+    Expect { sack: none, delivered: [] }
+}
+
+fn data_packet(tag: i64, tsn: i64, p: Part, ppid: i64) -> u8[] {
+    var body: u8[] = []
+    big_endian(mut body, tsn, 4)
+    big_endian(mut body, p.stream, 2)
+    big_endian(mut body, p.ssn, 2)
+    big_endian(mut body, ppid, 4)
+    sealed_layout(Packet { source: 5000, destination: 5000, tag, chunks: [Chunk { kind: 0, flags: p.flags, body: slices.concat(body, p.payload) }] })
+}
+
+fn emitted(x: *Assoc) -> str {
+    var out: str[] = []
+    for {
+        let p = poll_transmit(x) ?? break
+        let kinds = chunk_kinds(p)
+        if kinds.len == 1 && kinds[0] == 3 {
+            out.push(testing.format(p[16..]))
+        } else {
+            out.push("kinds {kinds}")
+        }
+    }
+    testing.format(out)
+}
+
+fn expected_out(e: Expect) -> str {
+    let quiet_line: str[] = []
+    match e.sack {
+        some(body) => testing.format([testing.format(body)])
+        none => testing.format(quiet_line)
+    }
+}
+
+fn arrive(b: *Assoc, m: *Receiver, j: i64, now: i64) -> Expect {
+    receive(b, data_packet(b.tag, wire_tsn(m, j), m.parts[j], m.parts[j].message), now)
+    model_piece(m, j, now)
+}
+
+fn receiver_agrees(arrivals: Arrival[]) -> bool {
+    let k = arrivals.len
+    let window = [60, 150, 400, 100000][k % 4]
+    let delay = [200, 1, 50, 500][(k / 4) % 4]
+    let first = [0xFFFFFFFC, 1, 0x80000000, 0][k % 4]
+    let n = joined(Config { client: true, heartbeat_interval: 1000000000 }, Config { client: false, window, sack_delay: delay, streams: 3, heartbeat_interval: 1000000000 }, first)
+    let b = n.b.x
+    let m = plan_receiver(u64(k) * 7919 + 13, window, delay, b.cum + 1)
+    var now = 0
+    for a in arrivals {
+        let e = match a {
+            Piece(pick) => arrive(b, m, pick % m.parts.len, now)
+            Next => {
+                var j = 0
+                for j < m.parts.len - 1 && m.have[j] {
+                    j += 1
+                }
+                arrive(b, m, j, now)
+            }
+            Pause(ms) => {
+                now += ms
+                tick(b, now)
+                model_pause(m, now)
+            }
+        }
+        var got: Message[] = []
+        for {
+            let msg = read(b) ?? break
+            got.push(msg)
+        }
+        if emitted(b) != expected_out(e) || testing.format(got) != testing.format(e.delivered) || b.buffered != m.held {
+            return false
+        }
+    }
+    true
+}
+
+fn test_a_receiver_acknowledges_and_reassembles_like_a_model_of_rfc_4960(t: *testing.T) {
+    let _ = t.check_commands(1500, 1501, 40, random_arrival, receiver_agrees)
+}
+
+struct Seen {
+    cum: i64
+    offsets: i64[]
+    window: i64
+    held: i64
+    dups: i64[]
+}
+
+fn random_seen(mut r: rand.Rng) -> Seen {
+    var offsets: i64[] = []
+    var at = if rand.chance(mut r, 0.4) { rand.between(mut r, 65520, 65536) } else { rand.between(mut r, 2, 5) }
+    for _ in 0..rand.between(mut r, 0, 10) {
+        offsets.push(at)
+        at += if rand.chance(mut r, 0.6) { 1 } else { rand.between(mut r, 2, 4) }
+    }
+    var dups: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        dups.push(rand.between(mut r, 0, 0xFFFFFFFF))
+    }
+    let window = rand.between(mut r, 0, 5000)
+    Seen { cum: rand.pick(mut r, [0xFFFFFFFF, 4294967290, rand.between(mut r, 0, 1 << 34)]) ?? 0, offsets, window, held: rand.between(mut r, 0, 6000), dups }
+}
+
+fn test_a_sack_lists_runs_of_received_tsns_up_to_the_largest_offset_it_can_carry(t: *testing.T) {
+    let _ = t.check_property(3000, 1502, random_seen, fn(s: Seen) -> bool {
+        let x = assoc(Config { client: true, window: s.window })
+        x.cum = s.cum
+        x.buffered = s.held
+        x.duplicates = s.dups
+        for o in s.offsets {
+            x.seen[s.cum + o] = true
+        }
+        var gaps: i64[] = []
+        for o in s.offsets {
+            if o <= 65535 {
+                if gaps.len > 0 && gaps[gaps.len - 1] == o - 1 {
+                    gaps[gaps.len - 1] = o
+                } else {
+                    gaps.push(o)
+                    gaps.push(o)
+                }
+            }
+        }
+        var body: u8[] = []
+        big_endian(mut body, s.cum % 4294967296, 4)
+        big_endian(mut body, if s.window > s.held { s.window - s.held } else { 0 }, 4)
+        big_endian(mut body, gaps.len / 2, 2)
+        big_endian(mut body, s.dups.len, 2)
+        for g in gaps {
+            big_endian(mut body, g, 2)
+        }
+        for d in s.dups {
+            big_endian(mut body, d, 4)
+        }
+        let c = build_sack(x)
+        c.kind == 3 && slices.equal(c.body, body) && x.duplicates.len == 0
+    })
+}

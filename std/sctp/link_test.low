@@ -1,0 +1,477 @@
+import std/rand
+import std/slices
+import std/testing
+
+enum Act {
+    Send(from_b: bool, stream: i64, size: i64, mode: i64)
+    Deliver(to_b: bool, pick: i64)
+    Drop(to_b: bool, pick: i64)
+    Duplicate(to_b: bool, pick: i64)
+    Reorder(to_b: bool, pick: i64)
+    Wait(ms: i64)
+    Reset(from_b: bool, stream: i64)
+    Shut(from_b: bool)
+}
+
+fn random_act(mut r: rand.Rng) -> Act {
+    let side = rand.chance(mut r, 0.3)
+    let pick = rand.below(mut r, 1000)
+    match rand.below(mut r, 100) {
+        < 22 => {
+            let size = match rand.below(mut r, 10) {
+                0 => rand.pick(mut r, [0, 6000, 6001]) ?? 0
+                < 6 => rand.between(mut r, 1, 400)
+                _ => rand.between(mut r, 401, 6000)
+            }
+            Act.Send(side, rand.between(mut r, 0, 6), size, rand.below(mut r, 5))
+        }
+        < 52 => Act.Deliver(!side, pick)
+        < 61 => Act.Drop(!side, pick)
+        < 67 => Act.Duplicate(!side, pick)
+        < 73 => Act.Reorder(!side, pick)
+        < 94 => Act.Wait(rand.between(mut r, 1, 400))
+        < 99 => Act.Reset(side, rand.between(mut r, 0, 5))
+        _ => Act.Shut(side)
+    }
+}
+
+struct Note {
+    stream: i64
+    data: u8[]
+    ordered: bool
+    reliable: bool
+}
+
+struct Side {
+    x: *Assoc
+    sent: [i64: Note]
+    got: [i64: bool]
+    last_ordered: [i64: i64]
+    resets: [i64: i64]
+    stream_resets: [i64: i64]
+    connected: i64
+    closed: i64
+    failures: str[]
+    left: bool
+    shut: bool
+}
+
+struct Net {
+    a: *Side
+    b: *Side
+    to_a: u8[][]
+    to_b: u8[][]
+    now: i64
+    mtu: i64
+    window: i64
+    next_id: i64
+    mix: i64
+    why: str
+}
+
+fn side_of(c: Config, first: i64) -> *Side {
+    let x = assoc(c)
+    let shift = first - x.init_tsn
+    x.init_tsn += shift
+    x.next_tsn += shift
+    x.acked_cum += shift
+    x.advanced += shift
+    x.recovery += shift
+    x.reset_sequence += shift
+    new(Side { x, sent: [:], got: [:], last_ordered: [:], resets: [:], stream_resets: [:], connected: 0, closed: 0, failures: [], left: false, shut: false })
+}
+
+fn complain(n: *Net, why: str) {
+    if n.why == "" {
+        n.why = why
+    }
+}
+
+fn note_bytes(id: i64, size: i64) -> u8[] {
+    var out: u8[] = []
+    for i in 0..size {
+        out.push(u8((id * 131 + i * 7 + i / 256) & 0xFF))
+    }
+    out
+}
+
+fn collect_from(n: *Net, s: *Side, to_b: bool) {
+    for {
+        let p = poll_transmit(s.x) ?? break
+        if p.len > n.mtu {
+            complain(n, "a packet of {p.len} bytes exceeds the mtu {n.mtu}")
+        }
+        if to_b {
+            n.to_b.push(p)
+        } else {
+            n.to_a.push(p)
+        }
+    }
+}
+
+fn note_events(n: *Net, s: *Side) {
+    for {
+        let e = poll_event(s.x) ?? break
+        match e {
+            Connected => {
+                s.connected += 1
+            }
+            Closed => {
+                s.closed += 1
+            }
+            Failed(reason) => s.failures.push(reason)
+            StreamReset(stream) => {
+                s.stream_resets[stream] = (s.stream_resets[stream] ?? 0) + 1
+            }
+        }
+    }
+}
+
+fn take_messages(n: *Net, reader: *Side, writer: *Side) {
+    for {
+        let m = read(reader.x) ?? break
+        let id = m.ppid
+        let note = writer.sent[id] ?? {
+            complain(n, "message {id} was never sent")
+            continue
+        }
+        if reader.got[id] ?? false {
+            complain(n, "message {id} arrived twice")
+        }
+        reader.got[id] = true
+        if m.stream != note.stream || !slices.equal(m.data, note.data) {
+            complain(n, "message {id} arrived changed")
+        }
+        if note.ordered {
+            if id <= (reader.last_ordered[m.stream] ?? -1) {
+                complain(n, "message {id} on stream {m.stream} overtook a later one")
+            }
+            reader.last_ordered[m.stream] = id
+        }
+    }
+}
+
+fn holds_together(n: *Net, s: *Side) {
+    let x = s.x
+    var flight = 0
+    for f in x.outstanding {
+        if f.in_flight {
+            flight += f.payload.len + 16
+        }
+    }
+    var held = 0
+    for _, f in x.frags {
+        held += f.payload.len
+    }
+    for _, st in x.inbound {
+        for _, m in st.ready {
+            held += m.data.len
+        }
+    }
+    if flight != x.flight {
+        complain(n, "flight {x.flight} but the chunks in flight weigh {flight}")
+    }
+    if held != x.buffered || held > n.window {
+        complain(n, "buffered {x.buffered} but holding {held} in a window of {n.window}")
+    }
+    for i, f in x.outstanding {
+        if f.tsn != x.acked_cum + 1 + i {
+            complain(n, "outstanding chunk {i} has tsn {f.tsn} above cumulative {x.acked_cum}")
+        }
+    }
+    let established = state(x) == State.Established
+    if established && s.left {
+        complain(n, "an association came back to Established")
+    }
+    if !established && s.connected > 0 {
+        s.left = true
+    }
+}
+
+fn settle_step(n: *Net) {
+    collect_from(n, n.a, true)
+    collect_from(n, n.b, false)
+    note_events(n, n.a)
+    note_events(n, n.b)
+    take_messages(n, n.a, n.b)
+    take_messages(n, n.b, n.a)
+    holds_together(n, n.a)
+    holds_together(n, n.b)
+}
+
+fn queue_for(n: *Net, to_b: bool) -> u8[][] {
+    if to_b { n.to_b } else { n.to_a }
+}
+
+fn set_queue(n: *Net, to_b: bool, q: u8[][]) {
+    if to_b {
+        n.to_b = q
+    } else {
+        n.to_a = q
+    }
+}
+
+fn without(q: u8[][], i: i64) -> u8[][] {
+    var out: u8[][] = []
+    for k, p in q {
+        if k != i {
+            out.push(p)
+        }
+    }
+    out
+}
+
+fn deliver_one(n: *Net, to_b: bool, i: i64) {
+    let q = queue_for(n, to_b)
+    let p = q[i]
+    set_queue(n, to_b, without(q, i))
+    receive(if to_b { n.b.x } else { n.a.x }, p, n.now)
+}
+
+fn tick_both(n: *Net) {
+    tick(n.a.x, n.now)
+    tick(n.b.x, n.now)
+    for x in [n.a.x, n.b.x] {
+        let due = next_timeout(x)
+        if due >= 0 && due <= n.now {
+            complain(n, "after a tick at {n.now} the next timeout is {due}")
+        }
+    }
+}
+
+fn delivery_of(mode: i64, pick: i64) -> Delivery {
+    match mode {
+        0 => Delivery {}
+        1 => Delivery { ordered: false }
+        2 => Delivery { max_retransmits: 0 }
+        3 => Delivery { ordered: false, max_retransmits: 1 }
+        _ => Delivery { lifetime: 50 + pick }
+    }
+}
+
+fn send_outcome(x: *Assoc, now: i64, stream: i64, ppid: i64, data: u8[], d: Delivery) -> str {
+    send(x, now, stream, ppid, data, d) catch {
+        e => return testing.format(e)
+    }
+    "ok"
+}
+
+fn expected_send(x: *Assoc, stream: i64, size: i64) -> str {
+    if state(x) != State.Established {
+        return "NotConnected"
+    }
+    if size == 0 || stream >= 6 {
+        return "Invalid"
+    }
+    if size > 6000 { "TooLarge" } else { "ok" }
+}
+
+fn apply(n: *Net, act: Act) {
+    match act {
+        Send(from_b, stream, wanted, chosen) => {
+            let s = if from_b { n.b } else { n.a }
+            let mode = if n.mix == 0 { chosen % 2 } else { chosen }
+            let room = (n.mtu - 28) / 4 * 4
+            let size = if n.mix == 1 && mode < 2 && wanted > 0 && wanted <= 6000 { 1 + (wanted - 1) % room } else { wanted }
+            let id = n.next_id
+            n.next_id += 1
+            let data = note_bytes(id, size)
+            let d = delivery_of(mode, id % 400)
+            let want = expected_send(s.x, stream, size)
+            let got = send_outcome(s.x, n.now, stream, id, data, d)
+            if got != want {
+                complain(n, "send of {size} bytes on stream {stream} gave {got}, not {want}")
+            }
+            if got == "ok" {
+                s.sent[id] = Note { stream, data, ordered: d.ordered, reliable: mode < 2 }
+            }
+        }
+        Deliver(to_b, pick) => {
+            let q = queue_for(n, to_b)
+            if q.len > 0 {
+                deliver_one(n, to_b, pick % q.len)
+            }
+        }
+        Drop(to_b, pick) => {
+            let q = queue_for(n, to_b)
+            if q.len > 0 {
+                set_queue(n, to_b, without(q, pick % q.len))
+            }
+        }
+        Duplicate(to_b, pick) => {
+            let q = queue_for(n, to_b)
+            if q.len > 0 {
+                set_queue(n, to_b, slices.concat(q, [q[pick % q.len]]))
+            }
+        }
+        Reorder(to_b, pick) => {
+            let q = queue_for(n, to_b)
+            if q.len > 0 {
+                let i = pick % q.len
+                set_queue(n, to_b, slices.concat(without(q, i), [q[i]]))
+            }
+        }
+        Wait(ms) => {
+            n.now += ms
+            tick_both(n)
+        }
+        Reset(from_b, stream) => {
+            let s = if from_b { n.b } else { n.a }
+            if state(s.x) == State.Established {
+                s.resets[stream] = (s.resets[stream] ?? 0) + 1
+            }
+            reset_stream(s.x, n.now, stream)
+        }
+        Shut(from_b) => {
+            let s = if from_b { n.b } else { n.a }
+            s.shut = true
+            shutdown(s.x, n.now)
+        }
+    }
+    settle_step(n)
+}
+
+fn all_arrived(writer: *Side, reader: *Side) -> bool {
+    for id, note in writer.sent {
+        if note.reliable && !(reader.got[id] ?? false) {
+            return false
+        }
+    }
+    true
+}
+
+fn quiet(n: *Net) -> bool {
+    all_arrived(n.a, n.b) && all_arrived(n.b, n.a) && buffered_amount(n.a.x) == 0 && buffered_amount(n.b.x) == 0 && n.a.x.reset == none && n.b.x.reset == none && n.a.x.reset_queue.len == 0 && n.b.x.reset_queue.len == 0
+}
+
+fn finished(x: *Assoc) -> bool {
+    state(x) == State.Closed || state(x) == State.Failed
+}
+
+fn heal(n: *Net, until_finished: bool) {
+    for _ in 0..600 {
+        if n.to_a.len + n.to_b.len > 0 {
+            let for_b = n.to_b
+            let for_a = n.to_a
+            n.to_b = []
+            n.to_a = []
+            for p in for_b {
+                receive(n.b.x, p, n.now)
+            }
+            for p in for_a {
+                receive(n.a.x, p, n.now)
+            }
+            settle_step(n)
+            continue
+        }
+        let done = if until_finished { finished(n.a.x) && finished(n.b.x) } else { quiet(n) && n.a.connected + n.b.connected == 2 }
+        if done {
+            return
+        }
+        var due = next_timeout(n.a.x)
+        let other = next_timeout(n.b.x)
+        if due < 0 || (other >= 0 && other < due) {
+            due = other
+        }
+        if due < 0 {
+            return
+        }
+        if due > n.now {
+            n.now = due
+        }
+        tick_both(n)
+        settle_step(n)
+    }
+}
+
+fn count_of(m: [i64: i64], stream: i64) -> i64 {
+    m[stream] ?? 0
+}
+
+fn ending_agrees(n: *Net, ending: i64) -> bool {
+    let a = n.a
+    let b = n.b
+    let shut_early = a.shut || b.shut
+    if !shut_early {
+        if a.connected != 1 || b.connected != 1 {
+            complain(n, "Connected was reported {a.connected} and {b.connected} times")
+        }
+        for stream in 0..6 {
+            if count_of(a.resets, stream) != count_of(b.stream_resets, stream) || count_of(b.resets, stream) != count_of(a.stream_resets, stream) {
+                complain(n, "stream {stream} was reset {count_of(a.resets, stream)} and {count_of(b.resets, stream)} times but reported {count_of(b.stream_resets, stream)} and {count_of(a.stream_resets, stream)} times")
+            }
+        }
+    }
+    if !all_arrived(a, b) || !all_arrived(b, a) {
+        complain(n, "a reliable message never arrived")
+    }
+    if ending == 2 && !shut_early {
+        abort(a.x)
+    } else {
+        shutdown(a.x, n.now)
+        if ending == 1 {
+            shutdown(b.x, n.now)
+        }
+    }
+    settle_step(n)
+    heal(n, true)
+    if ending == 2 && !shut_early {
+        if state(a.x) != State.Failed || state(b.x) != State.Failed || testing.format(a.failures) != testing.format(["aborted locally"]) || testing.format(b.failures) != testing.format(["aborted by the peer"]) {
+            complain(n, "an abort left {state(a.x)} {a.failures} and {state(b.x)} {b.failures}")
+        }
+    } else if state(a.x) != State.Closed || state(b.x) != State.Closed || a.closed != 1 || b.closed != 1 || a.failures.len + b.failures.len > 0 {
+        complain(n, "a shutdown left {state(a.x)} with {a.closed} Closed and {state(b.x)} with {b.closed} Closed, failures {a.failures} {b.failures}")
+    }
+    n.why == ""
+}
+
+fn run_link(acts: Act[], mix: i64) -> str {
+    let k = acts.len
+    let mtu = [300, 576, 1200, 1500][k % 4]
+    let window = [16000, 40000, 1048576][k % 3]
+    let first = [0xFFFFFFF0, 0, 0x7FFFFFFE, 123456789, 0xFFFFFFFF][k % 5]
+    let rto_min = 40 + 37 * (k % 5)
+    let make = fn(client: bool, tsn: i64) -> *Side {
+        side_of(Config { client, mtu, window, max_message_size: 6000, rto_min, max_retransmissions: 60, sack_delay: [200, 60000, 1][(k / 3) % 3], streams: 6 }, tsn)
+    }
+    let n = new(Net { a: make(true, first), b: make(false, (first + 7) % 4294967296), to_a: [], to_b: [], now: 0, mtu, window, next_id: 0, mix, why: "" })
+    connect(n.a.x, 0)
+    settle_step(n)
+    if (k / 4) % 3 != 0 {
+        heal(n, false)
+    }
+    for act in acts {
+        apply(n, act)
+    }
+    heal(n, false)
+    let _ = ending_agrees(n, k % 3)
+    n.why
+}
+
+struct Reason {
+    text: str
+}
+
+fn link_agrees(t: *testing.T, runs: i64, seed: u64, mix: i64) {
+    let first_why = new(Reason { text: "" })
+    let _ = t.check_commands(runs, seed, 80, random_act, fn(acts: Act[]) -> bool {
+        let why = run_link(acts, mix)
+        if why != "" && first_why.text == "" {
+            first_why.text = why
+            testing.log(t, why)
+        }
+        why == ""
+    })
+}
+
+fn test_reliable_messages_over_a_lossy_link_arrive_as_a_reliable_link_model_delivers(t: *testing.T) {
+    link_agrees(t, 300, 1301, 0)
+}
+
+fn test_partially_reliable_messages_never_hold_back_single_packet_reliable_ones(t: *testing.T) {
+    link_agrees(t, 300, 1302, 1)
+}
+
+fn test_a_forward_tsn_past_an_abandoned_message_keeps_a_later_reliable_message(t: *testing.T) {
+    link_agrees(t, 300, 1303, 2)
+}
