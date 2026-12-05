@@ -1,0 +1,410 @@
+import std/atomic
+import std/rand
+import std/testing
+
+enum Step {
+    TryLock
+    Unlock
+    TryAcquire
+    Release
+    TryRead
+    TryWrite
+    ReadUnlock
+    WriteUnlock
+    Add(n: i64)
+    RunOnce
+    GetOnce
+}
+
+fn random_step(mut r: rand.Rng) -> Step {
+    match rand.below(mut r, 11) {
+        0 => Step.TryLock
+        1 => Step.Unlock
+        2 => Step.TryAcquire
+        3 => Step.Release
+        4 => Step.TryRead
+        5 => Step.TryWrite
+        6 => Step.ReadUnlock
+        7 => Step.WriteUnlock
+        8 => Step.Add(rand.between(mut r, -2, 3))
+        9 => Step.RunOnce
+        _ => Step.GetOnce
+    }
+}
+
+struct Expected {
+    locked: bool = false
+    permits: i64
+    readers: i64 = 0
+    writing: bool = false
+    count: i64 = 0
+    ran: i64 = 0
+}
+
+struct Counter {
+    n: i64 = 0
+}
+
+fn single_threaded_steps_agree(steps: Step[], permits: i64) -> bool {
+    let m = mutex()
+    let s = semaphore(permits)
+    let l = rw_lock()
+    let w = wait_group()
+    let o = once()
+    let runs = new(Counter {})
+    let computed = new(Counter {})
+    let v = once_value(fn() -> i64 {
+        computed.n += 1
+        permits * 7
+    })
+    var want = Expected { permits }
+    for step in steps {
+        match step {
+            TryLock => {
+                if try_lock(m) == want.locked {
+                    return false
+                }
+                want.locked = true
+            }
+            Unlock => {
+                if want.locked {
+                    unlock(m)
+                    want.locked = false
+                } else {
+                    lock(m)
+                    want.locked = true
+                }
+            }
+            TryAcquire => {
+                if try_acquire(s) != (want.permits > 0) {
+                    return false
+                }
+                if want.permits > 0 {
+                    want.permits -= 1
+                }
+            }
+            Release => {
+                if want.permits > 0 {
+                    acquire(s)
+                    want.permits -= 1
+                } else {
+                    release(s)
+                    want.permits += 1
+                }
+            }
+            TryRead => {
+                if try_read_lock(l) == want.writing {
+                    return false
+                }
+                if !want.writing {
+                    want.readers += 1
+                }
+            }
+            TryWrite => {
+                let free = !want.writing && want.readers == 0
+                if try_write_lock(l) != free {
+                    return false
+                }
+                if free {
+                    want.writing = true
+                }
+            }
+            ReadUnlock => {
+                if want.readers > 0 {
+                    read_unlock(l)
+                    want.readers -= 1
+                } else if !want.writing {
+                    read_lock(l)
+                    want.readers += 1
+                }
+            }
+            WriteUnlock => {
+                if want.writing {
+                    write_unlock(l)
+                    want.writing = false
+                } else if want.readers == 0 {
+                    write_lock(l)
+                    want.writing = true
+                }
+            }
+            Add(n) => {
+                if want.count + n >= 0 {
+                    add(w, n)
+                    want.count += n
+                }
+                if want.count == 0 {
+                    wait(w)
+                }
+            }
+            RunOnce => {
+                run(o, fn() { runs.n += 1 })
+                want.ran = 1
+            }
+            GetOnce => {
+                if get_once(v) != permits * 7 || computed.n != 1 {
+                    return false
+                }
+            }
+        }
+        if available(s) != want.permits || runs.n != want.ran {
+            return false
+        }
+    }
+    true
+}
+
+fn test_single_threaded_primitives_agree_with_a_counting_model(t: *testing.T) {
+    for permits in 0..4 {
+        let _ = t.check_commands(300, 41 + u64(permits), 60, random_step, fn(steps: Step[]) -> bool { single_threaded_steps_agree(steps, permits) })
+    }
+}
+
+fn test_reading_and_writing_return_the_value_and_release_the_lock(t: *testing.T) {
+    let _ = t.check_ints(200, 42, -1000, 1000, fn(n: i64) -> bool {
+        let l = rw_lock()
+        let m = mutex()
+        let got = reading(l, fn() -> i64 { if try_write_lock(l) { -1 } else { n } }) + writing(l, fn() -> i64 { if try_read_lock(l) { -1 } else { n } }) + locked(m, fn() -> i64 { if try_lock(m) { -1 } else { n } })
+        got == 3 * n && try_write_lock(l) && try_lock(m)
+    })
+}
+
+fn guarded_worker(gate: Semaphore, inside: atomic.Int, peak: atomic.Int, finished: chan[bool]) {
+    acquire(gate)
+    let now = atomic.add_int(inside, 1)
+    let _ = atomic.update_int(peak, fn(seen: i64) -> i64 { if now > seen { now } else { seen } })
+    let _ = atomic.add_int(inside, -1)
+    release(gate)
+    finished <- true
+}
+
+fn test_semaphore_never_admits_more_than_its_permits(t: *testing.T) {
+    let _ = t.check_ints(60, 43, 1, 400, fn(n: i64) -> bool {
+        let permits = 1 + n % 4
+        let workers = 1 + n / 4 % 12
+        let gate = semaphore(permits)
+        let inside = atomic.int(0)
+        let peak = atomic.int(0)
+        let finished = chan[bool](workers)
+        for _ in 0..workers {
+            spawn guarded_worker(gate, inside, peak, finished)
+        }
+        for _ in 0..workers {
+            let _ = <-finished
+        }
+        atomic.load_int(peak) <= permits && available(gate) == permits
+    })
+}
+
+fn locking_worker(l: RwLock, writer: bool, readers: atomic.Int, writers: atomic.Int, broken: atomic.Int, finished: chan[bool]) {
+    if writer {
+        write_lock(l)
+        let before = atomic.add_int(writers, 1)
+        if before != 1 || atomic.load_int(readers) != 0 {
+            let _ = atomic.add_int(broken, 1)
+        }
+        let _ = atomic.add_int(writers, -1)
+        write_unlock(l)
+    } else {
+        read_lock(l)
+        let _ = atomic.add_int(readers, 1)
+        if atomic.load_int(writers) != 0 {
+            let _ = atomic.add_int(broken, 1)
+        }
+        let _ = atomic.add_int(readers, -1)
+        read_unlock(l)
+    }
+    finished <- true
+}
+
+fn test_rw_lock_keeps_writers_alone_and_lets_every_waiter_through(t: *testing.T) {
+    let _ = t.check_ints(80, 44, 0, 1 << 20, fn(n: i64) -> bool {
+        let l = rw_lock()
+        let readers = atomic.int(0)
+        let writers = atomic.int(0)
+        let broken = atomic.int(0)
+        let workers = 2 + n % 10
+        let finished = chan[bool](workers)
+        let start_writing = n % 3 == 0
+        if start_writing {
+            write_lock(l)
+        } else {
+            read_lock(l)
+        }
+        for i in 0..workers {
+            spawn locking_worker(l, (n >> u64(i)) & 1 == 1, readers, writers, broken, finished)
+        }
+        if start_writing {
+            write_unlock(l)
+        } else {
+            read_unlock(l)
+        }
+        for _ in 0..workers {
+            let _ = <-finished
+        }
+        atomic.load_int(broken) == 0 && try_write_lock(l)
+    })
+}
+
+fn barrier_worker(b: Barrier, rounds: i64, leaders: atomic.Int, finished: chan[bool]) {
+    for _ in 0..rounds {
+        if wait_barrier(b) {
+            let _ = atomic.add_int(leaders, 1)
+        }
+    }
+    finished <- true
+}
+
+fn test_barrier_releases_exactly_one_leader_per_round(t: *testing.T) {
+    let _ = t.check_ints(60, 45, 1, 200, fn(n: i64) -> bool {
+        let parties = 1 + n % 6
+        let rounds = 1 + n / 6 % 5
+        let b = barrier(parties)
+        let leaders = atomic.int(0)
+        let finished = chan[bool](parties)
+        for _ in 0..parties {
+            spawn barrier_worker(b, rounds, leaders, finished)
+        }
+        for _ in 0..parties {
+            let _ = <-finished
+        }
+        atomic.load_int(leaders) == rounds
+    })
+}
+
+fn cond_waiter(m: Mutex, c: Cond, ready: *Counter, woken: atomic.Int, finished: chan[bool]) {
+    lock(m)
+    for ready.n == 0 {
+        wait_cond(c)
+    }
+    ready.n -= 1
+    let _ = atomic.add_int(woken, 1)
+    unlock(m)
+    finished <- true
+}
+
+fn test_cond_wakes_each_waiter_given_a_token(t: *testing.T) {
+    let _ = t.check_ints(60, 46, 1, 400, fn(n: i64) -> bool {
+        let waiters = 1 + n % 8
+        let m = mutex()
+        let c = cond(m)
+        let ready = new(Counter {})
+        let woken = atomic.int(0)
+        let finished = chan[bool](waiters)
+        for _ in 0..waiters {
+            spawn cond_waiter(m, c, ready, woken, finished)
+        }
+        let all_at_once = n / 8 % 2 == 0
+        for _ in 0..waiters {
+            lock(m)
+            ready.n += 1
+            if all_at_once {
+                broadcast(c)
+            } else {
+                signal(c)
+            }
+            unlock(m)
+        }
+        for _ in 0..waiters {
+            let _ = <-finished
+        }
+        atomic.load_int(woken) == waiters && ready.n == 0
+    })
+}
+
+fn test_wait_group_waits_for_every_task(t: *testing.T) {
+    let _ = t.check_ints(60, 47, 0, 20, fn(tasks: i64) -> bool {
+        let w = wait_group()
+        let finished = atomic.int(0)
+        add(w, tasks)
+        for _ in 0..tasks {
+            spawn fn() {
+                let _ = atomic.add_int(finished, 1)
+                done(w)
+            }()
+        }
+        wait(w)
+        atomic.load_int(finished) == tasks
+    })
+}
+
+fn test_error_group_reports_an_error_iff_a_task_fails(t: *testing.T) {
+    let _ = t.check_ints(100, 48, 0, 1 << 16, fn(n: i64) -> bool {
+        let tasks = n % 9
+        let failing = n >> 4
+        let g = group[i64](1 + n % 3)
+        let ran = atomic.int(0)
+        for i in 0..tasks {
+            go(g, fn() -> i64? {
+                let _ = atomic.add_int(ran, 1)
+                if (failing >> u64(i)) & 1 == 1 { some(i) } else { none }
+            })
+        }
+        let first = join(g)
+        var any = false
+        for i in 0..tasks {
+            any = any || (failing >> u64(i)) & 1 == 1
+        }
+        let named = match first {
+            some(i) => i >= 0 && i < tasks && (failing >> u64(i)) & 1 == 1
+            none => !any
+        }
+        named && atomic.load_int(ran) == tasks
+    })
+}
+
+fn test_once_runs_its_function_once_under_contention(t: *testing.T) {
+    let _ = t.check_ints(60, 49, 1, 12, fn(callers: i64) -> bool {
+        let o = once()
+        let calls = atomic.int(0)
+        let v = once_value(fn() -> i64 { atomic.add_int(calls, 1) + 100 })
+        let finished = chan[i64](callers)
+        for _ in 0..callers {
+            spawn fn() {
+                run(o, fn() { let _ = atomic.add_int(calls, 1) })
+                finished <- get_once(v)
+            }()
+        }
+        var agreed = true
+        var first = -1
+        for i in 0..callers {
+            let got = <-finished ?? -1
+            if i == 0 {
+                first = got
+            }
+            agreed = agreed && got == first && got >= 100
+        }
+        agreed && atomic.load_int(calls) == 2
+    })
+}
+
+fn answer_doubled(commands: chan[i64], reply: chan[i64]) {
+    let command = <-commands ?? return
+    reply <- command * 2
+}
+
+fn drop_command(commands: chan[i64], gone: chan[bool]) {
+    let _ = <-commands
+    close(gone)
+}
+
+fn test_ask_returns_the_owner_answer_or_none_once_it_is_gone(t: *testing.T) {
+    let _ = t.check_ints(300, 50, -1000000, 1000000, fn(n: i64) -> bool {
+        let commands = chan[i64]()
+        let reply = chan[i64](1)
+        let gone = chan[bool]()
+        match n % 3 {
+            0 => {
+                spawn answer_doubled(commands, reply)
+                ask(commands, n, reply, gone) == some(n * 2)
+            }
+            1 => {
+                spawn drop_command(commands, gone)
+                ask(commands, n, reply, gone) == none
+            }
+            _ => {
+                close(gone)
+                ask(commands, n, reply, gone) == none && !send_unless(commands, n, gone)
+            }
+        }
+    })
+}
