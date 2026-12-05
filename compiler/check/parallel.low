@@ -1,0 +1,411 @@
+import ast
+import diag
+import lexer
+import prelude
+
+const fewest_iterations = 16
+
+struct Prescan {
+    adds: bool = false
+    refused: bool = false
+}
+
+struct Summing {
+    outer: [*ast.Local: bool]
+    target: *ast.Local? = none
+    reads: []*ast.Local = []
+    read: [*ast.Local: bool] = [:]
+    depth: i64 = 0
+}
+
+struct Expansion {
+    stmt: ast.Stmt
+    closure: *ast.Closure
+}
+
+fn looped(c: *Checker, s: *ast.ForIn) ! diag.Error {
+    let pristine = c.pristine_loop(s)
+    for_in(c, s)?
+    let p = pristine ?? return
+    c.parallelise(s, p)
+}
+
+fn pristine_loop(c: *Checker, s: *ast.ForIn) -> *ast.ForIn? {
+    if !c.may_parallelise(s) || few_iterations(s) || !summable(s) {
+        return none
+    }
+    match ast.clone_stmt(ast.Stmt.ForIn(s)) {
+        ForIn(copy) => copy
+        _ => none
+    }
+}
+
+fn may_parallelise(c: *Checker, s: *ast.ForIn) -> bool {
+    if s.end == none || s.label != "" || s.key != "" || s.position != "" || s.pattern != none {
+        return false
+    }
+    let f = c.ctx.func ?? return false
+    if f.top_level || f.kernel || f.derived || lexer.hidden(f.name) {
+        return false
+    }
+    c.expanding == 0 && !c.ctx.abstract && c.ctx.region_depth == 0 && !c.ctx.forking && !c.ctx.deferring && !c.ctx.dropping && c.diagnostics.errors == 0
+}
+
+fn few_iterations(s: *ast.ForIn) -> bool {
+    let end = s.end ?? return true
+    let lo = literal_bound(s.iter) ?? return false
+    let hi = literal_bound(end) ?? return false
+    hi - lo < fewest_iterations
+}
+
+fn literal_bound(e: ast.Expr) -> i64? {
+    match e {
+        IntLit(n) => n.value
+        _ => none
+    }
+}
+
+fn summable(s: *ast.ForIn) -> bool {
+    let end = s.end ?? return false
+    if !bound_plain(s.iter) || !bound_plain(end) {
+        return false
+    }
+    let scan = new(Prescan {})
+    ast.inspect(ast.Node.Expr(ast.Expr.Block(s.body)), fn(n: ast.Node) -> bool { scan.prescan(n) })
+    scan.adds && !scan.refused
+}
+
+fn bound_plain(e: ast.Expr) -> bool {
+    match e {
+        IntLit(_) => true
+        Ident(_) => true
+        Selector(n) => bound_plain(n.x)
+        Unary(n) => n.op != lexer.Kind.LArrow && bound_plain(n.x)
+        Binary(n) => bound_chain(n)
+        _ => false
+    }
+}
+
+fn bound_chain(n: *ast.Binary) -> bool {
+    let spine = ast.left_spine(n)
+    for link in spine {
+        if !bound_plain(link.y) {
+            return false
+        }
+    }
+    bound_plain(spine[spine.len - 1].x)
+}
+
+fn prescan(p: *Prescan, n: ast.Node) -> bool {
+    if p.refused {
+        return false
+    }
+    let allowed = match n {
+        Stmt(st) => p.prescan_stmt(st)
+        Expr(e) => prescan_expr(e)
+        _ => true
+    }
+    p.refused = !allowed
+    allowed
+}
+
+fn prescan_stmt(p: *Prescan, st: ast.Stmt) -> bool {
+    match st {
+        Assign(a) => {
+            match a.target {
+                Ident(_) => { p.adds = p.adds || a.op == lexer.Kind.PlusAssign }
+                _ => {}
+            }
+            true
+        }
+        Return(_) => false
+        Fail(_) => false
+        Defer(_) => false
+        Spawn(_) => false
+        Fork(_) => false
+        Send(_) => false
+        _ => true
+    }
+}
+
+fn prescan_expr(e: ast.Expr) -> bool {
+    match e {
+        Closure(_) => false
+        Ref(_) => false
+        Try(_) => false
+        Catch(_) => false
+        Or(_) => false
+        Select(_) => false
+        Region(_) => false
+        Unary(n) => n.op != lexer.Kind.LArrow
+        _ => true
+    }
+}
+
+fn parallelise(c: *Checker, s: *ast.ForIn, p: *ast.ForIn) {
+    let counter = s.value_local ?? return
+    if counter.type != c.universe.i64 {
+        return
+    }
+    let sum = new(Summing { outer: visible(c) })
+    if !sum.sum_block(s.body) {
+        return
+    }
+    let target = sum.target ?? return
+    if !c.summed(sum, target) {
+        return
+    }
+    c.expand(s, expansion(c, p, target, sum.reads))
+}
+
+fn visible(c: *Checker) -> [*ast.Local: bool] {
+    let found: [*ast.Local: bool] = [:]
+    for l in c.ctx.locals {
+        found[l] = true
+    }
+    found
+}
+
+fn summed(c: *Checker, sum: *Summing, target: *ast.Local) -> bool {
+    if target.type != c.universe.i64 || !target.mutable || target.ref || sum.read[target] != none {
+        return false
+    }
+    for l in sum.reads {
+        let t = l.type ?? return false
+        if droppable(c, t) {
+            return false
+        }
+    }
+    true
+}
+
+fn expansion(c: *Checker, p: *ast.ForIn, target: *ast.Local, reads: []*ast.Local) -> Expansion {
+    let pos = p.pos
+    let frame = fresh(c, "__par")
+    let lo = "{frame}_lo"
+    let hi = "{frame}_hi"
+    let end = p.end ?? panic("range loop without an end")
+    let call = new(ast.Call { callee: ast.name_ref(prelude.par_sum, pos), args: [p.iter, end], pos })
+    p.iter = ast.name_ref(lo, pos)
+    p.end = ast.name_ref(hi, pos)
+    let zero = ast.Expr.IntLit(new(ast.IntLit { value: 0, pos }))
+    let body = new(ast.Block { pos })
+    body.stmts.push(ast.Stmt.Let(new(ast.Let { name: target.name, mutable: true, value: zero, pos })))
+    body.stmts.push(ast.Stmt.ForIn(p))
+    body.tail = ast.name_ref(target.name, pos)
+    let closure = new(ast.Closure { params: [word_param(lo, pos), word_param(hi, pos)], result: word_type(pos), body, pos })
+    call.args.push(ast.Expr.Closure(closure))
+    let outer = new(ast.Block { pos })
+    for l in reads {
+        outer.stmts.push(ast.Stmt.Let(new(ast.Let { name: l.name, value: ast.name_ref(l.name, pos), pos })))
+    }
+    outer.stmts.push(ast.Stmt.Assign(new(ast.Assign { target: ast.name_ref(target.name, pos), op: lexer.Kind.PlusAssign, value: ast.Expr.Call(call), pos })))
+    Expansion { stmt: ast.Stmt.ExprStmt(new(ast.ExprStmt { x: ast.Expr.Block(outer) })), closure }
+}
+
+fn word_param(name: str, pos: diag.Pos) -> *ast.Param {
+    new(ast.Param { name, type_name: word_type(pos), pos })
+}
+
+fn word_type(pos: diag.Pos) -> *ast.TypeName {
+    new(ast.TypeName { name: "i64", pos })
+}
+
+fn expand(c: *Checker, s: *ast.ForIn, made: Expansion) {
+    let saved = mark(c)
+    let moving = c.moving.len
+    let marking = c.marking.len
+    let flows = c.flows.len
+    let bindings = c.bindings.len
+    c.expanding += 1
+    c.expansion_failed = false
+    let checked = c.expansion_checks(made.stmt)
+    c.expanding -= 1
+    c.bindings.truncate(bindings)
+    if checked {
+        let f = made.closure.func ?? panic("a checked expansion has no closure function")
+        f.derived = true
+        s.parallel = made.stmt
+        current(c).parallel.push(s)
+        c.universe.parallel_loops += 1
+        return
+    }
+    c.ctx = saved.ctx
+    c.subjects.truncate(saved.subjects)
+    c.moving.truncate(moving)
+    c.marking.truncate(marking)
+    c.flows.truncate(flows)
+    c.forget_closure(made.closure)
+}
+
+fn expansion_checks(c: *Checker, st: ast.Stmt) -> bool {
+    let _ = stmt(c, st) catch {
+        e => return false
+    }
+    !c.expansion_failed
+}
+
+fn forget_closure(c: *Checker, e: *ast.Closure) {
+    let f = e.func ?? return
+    let file = c.ctx.file
+    var kept: []*ast.Func = []
+    for g in file.funcs {
+        if g != f {
+            kept.push(g)
+        }
+    }
+    file.funcs = kept
+}
+
+fn sum_block(m: *Summing, b: *ast.Block) -> bool {
+    for s in b.stmts {
+        if !m.sum_stmt(s) {
+            return false
+        }
+    }
+    m.sum_optional(b.tail)
+}
+
+fn sum_optional(m: *Summing, e: ast.Expr?) -> bool {
+    match e {
+        some(x) => m.sum_expr(x)
+        none => true
+    }
+}
+
+fn sum_stmt(m: *Summing, s: ast.Stmt) -> bool {
+    match s {
+        Let(n) => !n.is_using && n.release == none && m.sum_expr(n.value)
+        Assign(n) => m.sum_assign(n)
+        ExprStmt(n) => m.sum_expr(n.x)
+        For(n) => m.sum_optional(n.cond) && m.nested(n.body)
+        ForIn(n) => m.sum_expr(n.iter) && m.sum_optional(n.end) && m.nested(n.body)
+        Break(n) => n.depth < m.depth
+        Continue(n) => n.depth <= m.depth
+        _ => false
+    }
+}
+
+fn nested(m: *Summing, body: *ast.Block) -> bool {
+    m.depth += 1
+    let ok = m.sum_block(body)
+    m.depth -= 1
+    ok
+}
+
+fn sum_assign(m: *Summing, n: *ast.Assign) -> bool {
+    if n.entry != none || n.release != none || n.flag != none || n.splat {
+        return false
+    }
+    let id = match n.target {
+        Ident(x) => x
+        _ => return false
+    }
+    let l = id.ident_local() ?? return false
+    if m.outer[l] == none {
+        return m.sum_expr(n.value)
+    }
+    if n.op != lexer.Kind.PlusAssign {
+        return false
+    }
+    match m.target {
+        some(t) => {
+            if t != l {
+                return false
+            }
+        }
+        none => { m.target = l }
+    }
+    m.sum_expr(n.value)
+}
+
+fn sum_expr(m: *Summing, e: ast.Expr) -> bool {
+    match e {
+        Block(n) => m.sum_block(n)
+        IntLit(_) => true
+        FloatLit(_) => true
+        StrLit(_) => true
+        BoolLit(_) => true
+        Subject(_) => true
+        Ident(n) => m.sum_ident(n)
+        Selector(n) => m.sum_expr(n.x)
+        StructLit(n) => m.sum_fields(n)
+        Index(n) => m.sum_expr(n.x) && m.sum_expr(n.index)
+        Slicing(n) => m.sum_expr(n.x) && m.sum_optional(n.lo) && m.sum_optional(n.hi)
+        SliceLit(n) => m.sum_all(n.elems)
+        Interp(n) => m.sum_parts(n)
+        Unary(n) => n.op != lexer.Kind.LArrow && m.sum_expr(n.x)
+        Binary(n) => m.sum_binary(n)
+        Call(n) => n.call_launch() == none && m.sum_expr(n.callee) && m.sum_all(n.args)
+        If(n) => m.sum_if(n)
+        Match(n) => m.sum_expr(n.x) && m.sum_arms(n.arms)
+        Receiver(n) => m.sum_expr(n.x)
+        When(n) => m.sum_expr(n.x) && m.sum_expr(n.cond)
+        _ => false
+    }
+}
+
+fn sum_ident(m: *Summing, n: *ast.Ident) -> bool {
+    let l = n.ident_local() ?? return true
+    if m.outer[l] != none && m.read[l] == none {
+        m.read[l] = true
+        m.reads.push(l)
+    }
+    true
+}
+
+fn sum_fields(m: *Summing, n: *ast.StructLit) -> bool {
+    for f in n.fields {
+        if !m.sum_expr(f.value) {
+            return false
+        }
+    }
+    true
+}
+
+fn sum_all(m: *Summing, list: []ast.Expr) -> bool {
+    for x in list {
+        if !m.sum_expr(x) {
+            return false
+        }
+    }
+    true
+}
+
+fn sum_parts(m: *Summing, n: *ast.Interp) -> bool {
+    for part in n.parts {
+        if !m.sum_expr(part.x) {
+            return false
+        }
+    }
+    true
+}
+
+fn sum_binary(m: *Summing, n: *ast.Binary) -> bool {
+    let spine = ast.left_spine(n)
+    for link in spine {
+        if !m.sum_expr(link.y) {
+            return false
+        }
+    }
+    m.sum_expr(spine[spine.len - 1].x)
+}
+
+fn sum_if(m: *Summing, n: *ast.If) -> bool {
+    let chain = ast.else_chain(n)
+    for link in chain {
+        if !m.sum_expr(link.cond) || !m.sum_block(link.then) {
+            return false
+        }
+    }
+    m.sum_optional(chain[chain.len - 1].otherwise)
+}
+
+fn sum_arms(m: *Summing, arms: []*ast.Arm) -> bool {
+    for arm in arms {
+        if !m.sum_optional(arm.pattern.test) || !m.sum_expr(arm.body) {
+            return false
+        }
+    }
+    true
+}
