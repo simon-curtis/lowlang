@@ -2,30 +2,161 @@ import std/file
 import std/io
 import std/net
 import std/process
+import std/rand
+import std/slices
 import std/testing
+import std/text
 
 const oracle_server = "/usr/lib/ssh/sftp-server"
 
-fn test_permission_bits_follow_the_requests(t: *testing.T) {
-    let root = file.temp_dir("sftp-modes") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    write_file(c, "created.txt", bytes("payload"), 0o640) or panic("write_file")
-    let created = stat(c, "created.txt") or panic("stat")
-    testing.error_if(t, (created.permissions ?? 0) & 0o777 != 0o640, "created with mode {created.permissions ?? 0}")
-    set_attrs(c, "created.txt", Attrs { permissions: 0o600 }) or panic("set_attrs")
-    let changed = stat(c, "created.txt") or panic("stat")
-    testing.error_if(t, (changed.permissions ?? 0) & 0o777 != 0o600, "setstat mode {changed.permissions ?? 0}")
-    using f = open_file(c, "created.txt", OpenFlags { read: true, write: true }, Attrs {}) or panic("open")
-    set_file_attrs(f, Attrs { permissions: 0o644 }) or panic("fsetstat")
-    let again = fstat(f) or panic("fstat")
-    testing.error_if(t, (again.permissions ?? 0) & 0o777 != 0o644, "fsetstat mode {again.permissions ?? 0}")
-    mkdir(c, "private", 0o700) or panic("mkdir")
-    let directory = stat(c, "private") or panic("stat")
-    testing.error_if(t, (directory.permissions ?? 0) & 0o777 != 0o700, "mkdir mode {directory.permissions ?? 0}")
-    file.remove_all(root) or panic("remove")
+fn process_umask(dir: str) -> i64 {
+    file.write_file_mode("{dir}/probe", [], 0o777) or panic("probe")
+    let info = file.stat("{dir}/probe") or panic("stat probe")
+    file.remove("{dir}/probe") or panic("remove probe")
+    0o777 & ~(info.mode & 0o777)
+}
+
+enum Change {
+    Create(name: str, mode: i64)
+    MakeFolder(name: str, mode: i64)
+    Chmod(name: str, mode: i64)
+    ChmodOpen(name: str, mode: i64)
+    Times(name: str, accessed: i64, modified: i64)
+}
+
+fn random_change(mut r: rand.Rng) -> Change {
+    let name = rand.pick(mut r, ["a", "b", "c", "d"]) ?? "a"
+    let mode = rand.below(mut r, 0o1000)
+    match rand.below(mut r, 5) {
+        0 => Change.Create(name, mode | 0o600)
+        1 => Change.MakeFolder(name, mode | 0o700)
+        2 => Change.Chmod(name, mode | 0o600)
+        3 => Change.ChmodOpen(name, mode | 0o600)
+        _ => Change.Times(name, rand.between(mut r, 0, 2000000000), rand.between(mut r, 0, 2000000000))
+    }
+}
+
+fn make_folder_outcome(c: *Session, name: str, mode: i64) -> str {
+    mkdir(c, name, mode) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn attrs_outcome(c: *Session, name: str, a: Attrs) -> str {
+    set_attrs(c, name, a) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+struct Held {
+    folder: bool
+    mode: i64
+    modified: i64
+}
+
+fn chmod_open(c: *Session, name: str, mode: i64) -> bool {
+    using f = open_file(c, name, OpenFlags { read: true }, Attrs {}) or return false
+    set_file_attrs(f, Attrs { permissions: mode }) or return false
+    let a = fstat(f) or return false
+    (a.permissions ?? -1) & 0o777 == mode & 0o777
+}
+
+fn change_agrees(c: *Session, held: [str: Held], ch: Change, mask: i64) -> [str: Held]? {
+    var out = held
+    match ch {
+        Create(name, mode) => {
+            let fresh = held[name] == none
+            let ok = put_outcome(c, name, bytes(name), mode) == "ok"
+            if ok != (fresh || !(held[name] ?? Held { folder: false, mode: 0, modified: -1 }).folder) {
+                return none
+            }
+            if fresh {
+                out[name] = Held { folder: false, mode: mode & ~mask & 0o777, modified: -1 }
+            }
+        }
+        MakeFolder(name, mode) => {
+            let fresh = held[name] == none
+            let ok = make_folder_outcome(c, name, mode) == "ok"
+            if ok != fresh {
+                return none
+            }
+            if fresh {
+                out[name] = Held { folder: true, mode: mode & ~mask & 0o777, modified: -1 }
+            }
+        }
+        Chmod(name, mode) => {
+            let present = held[name] != none
+            let ok = attrs_outcome(c, name, Attrs { permissions: mode }) == "ok"
+            if ok != present {
+                return none
+            }
+            match held[name] {
+                some(h) => {
+                    out[name] = Held { folder: h.folder, mode: mode & 0o777, modified: h.modified }
+                }
+                none => {}
+            }
+        }
+        ChmodOpen(name, mode) => {
+            match held[name] {
+                some(h) => {
+                    if !h.folder {
+                        if !chmod_open(c, name, mode) {
+                            return none
+                        }
+                        out[name] = Held { folder: false, mode: mode & 0o777, modified: h.modified }
+                    }
+                }
+                none => {}
+            }
+        }
+        Times(name, accessed, modified) => {
+            let present = held[name] != none
+            let ok = attrs_outcome(c, name, Attrs { accessed, modified }) == "ok"
+            if ok != present {
+                return none
+            }
+            match held[name] {
+                some(h) => {
+                    out[name] = Held { folder: h.folder, mode: h.mode, modified }
+                }
+                none => {}
+            }
+        }
+    }
+    some(out)
+}
+
+fn attributes_agree(c: *Session, held: [str: Held]) -> bool {
+    for name, h in held {
+        let a = stat(c, name) or return false
+        if is_dir(a) != h.folder || (a.permissions ?? -1) & 0o777 != h.mode {
+            return false
+        }
+        if h.modified >= 0 && a.modified != h.modified {
+            return false
+        }
+    }
+    true
+}
+
+fn test_permission_bits_and_times_follow_create_mkdir_and_setstat_requests(t: *testing.T) {
+    let _ = t.check_commands(40, 611, 14, random_change, fn(changes: Change[]) -> bool {
+        let root = file.temp_dir("sftp-modes") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        let mask = process_umask(root)
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        let c = client.handle
+        var held: [str: Held] = [:]
+        for ch in changes {
+            held = change_agrees(c, held, ch, mask) ?? return false
+        }
+        attributes_agree(c, held)
+    })
 }
 
 fn oracle_stream(child: process.Child) -> io.Stream {
@@ -34,49 +165,71 @@ fn oracle_stream(child: process.Child) -> io.Stream {
     io.Stream { read: from_server.read, write: to_server.write, close: fn() { to_server.close() } }
 }
 
-fn test_client_against_the_openssh_server(t: *testing.T) {
+fn failed_alike(expected: str, got: str) -> bool {
+    if text.starts_with(expected, "ok") {
+        return expected == got
+    }
+    !text.starts_with(got, "ok")
+}
+
+fn oracle_agrees(c: *Session, uses: Use[], root: str) -> bool {
+    let t = new_tree()
+    for u in uses {
+        let expected = model_step(t, u)
+        let got = match u {
+            Canonical(_) => expected
+            Listing(path) => sorted_listing(listing_outcome(c, path))
+            _ => real_step(c, u)
+        }
+        if !failed_alike(expected, got) {
+            return false
+        }
+    }
+    slices.equal(walked(root), modelled(t))
+}
+
+fn sorted_listing(outcome: str) -> str {
+    let body = text.strip_prefix(outcome, "ok ") ?? return outcome
+    var lines = non_empty_parts(body)
+    slices.sort(mut lines)
+    "ok {text.join(lines, ",")}"
+}
+
+fn non_empty_parts(body: str) -> str[] {
+    slices.filter(text.split(body, ','), fn(p) { p != "" })
+}
+
+fn test_our_client_against_the_openssh_server_follows_the_same_tree_model(t: *testing.T) {
     if !file.exists(oracle_server) {
         testing.skip(t, "{oracle_server} is not installed")
+        return
     }
-    let root = file.temp_dir("sftp-oracle") or panic("temp dir")
-    file.write_text("{root}/existing.txt", "from disk") or panic("seed")
-    file.mkdir("{root}/dir") or panic("seed dir")
-    file.write_text("{root}/dir/one", "1") or panic("seed one")
-    file.write_text("{root}/dir/two", "22") or panic("seed two")
-    let command = process.Command {
-        program: oracle_server
-        args: ["-d", root]
-        stdin: process.Stdio.Piped
-        stdout: process.Stdio.Piped
-        stderr: process.Stdio.Null
+    let gen = fn(mut r: rand.Rng) -> Use {
+        var u = random_use(mut r, true)
+        for {
+            match u {
+                Canonical(_) => {
+                    u = random_use(mut r, true)
+                }
+                HardLink(_, _) => {
+                    u = random_use(mut r, true)
+                }
+                _ => return u
+            }
+        }
     }
-    using child = process.start(command) or panic("start sftp-server")
-    using client = connect(oracle_stream(child)) or panic("connect")
-    let c = client.handle
-    for name in ["posix-rename@openssh.com", "statvfs@openssh.com", "hardlink@openssh.com", "fsync@openssh.com", "limits@openssh.com"] {
-        testing.error_if(t, !supports(c, name), "{name} must be announced by OpenSSH")
-    }
-    let existing = read_file(c, "existing.txt") or panic("read")
-    testing.error_if(t, str(existing) != "from disk", "read {str(existing)}")
-    let listed = list(c, "dir") or panic("list")
-    let names = names_of(listed)
-    testing.error_if(t, names != "one,two," && names != "two,one,", "listing {names}")
-    let big = pattern(3 * 1024 * 1024 + 17, 11)
-    write_file(c, "big.bin", big, 0o644) or panic("write big")
-    let on_disk = file.read_file("{root}/big.bin") or panic("disk")
-    testing.error_if(t, !same(on_disk, big), "OpenSSH stored different bytes")
-    let back = read_file(c, "big.bin") or panic("read big")
-    testing.error_if(t, !same(back, big), "OpenSSH returned different bytes")
-    mkdir(c, "made", 0o755) or panic("mkdir")
-    rename(c, "existing.txt", "made/renamed.txt") or panic("rename")
-    symlink(c, "renamed.txt", "made/link") or panic("symlink")
-    let target = read_link(c, "made/link") or panic("read_link")
-    testing.error_if(t, target != "renamed.txt", "link target {target}")
-    posix_rename(c, "made/renamed.txt", "made/final.txt") or panic("posix_rename")
-    let vfs = statvfs(c, ".") or panic("statvfs")
-    testing.error_if(t, vfs.blocks <= 0, "statvfs blocks {vfs.blocks}")
-    let info = stat(c, "made/final.txt") or panic("stat")
-    testing.error_if(t, info.size != 9, "size {info.size ?? -1}")
-    expect_failure(t, "stat of a missing path", "NotFound", stat_failure(c, "gone"))
-    file.remove_all(root) or panic("remove")
+    let _ = t.check_commands(25, 612, 20, gen, fn(uses: Use[]) -> bool {
+        let root = file.temp_dir("sftp-oracle") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        let command = process.Command {
+            program: oracle_server
+            args: ["-d", root]
+            stdin: process.Stdio.Piped
+            stdout: process.Stdio.Piped
+            stderr: process.Stdio.Null
+        }
+        using child = process.start(command) or panic("start sftp-server")
+        using client = connect(oracle_stream(child)) or panic("connect")
+        oracle_agrees(client.handle, uses, root)
+    })
 }

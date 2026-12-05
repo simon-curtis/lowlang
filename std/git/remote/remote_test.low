@@ -1,102 +1,794 @@
 import std/file
 import std/git
+import std/header
 import std/http
 import std/io
 import std/net
 import std/os
 import std/process
+import std/rand
+import std/slices
 import std/testing
 import std/text
 
-const fixtures = "testdata/git"
-
-fn scratch(t: *testing.T) -> str {
-    file.temp_dir("low-remote-") catch {
-        e => testing.must(t, e, "")
-    }
+enum Pkt {
+    Line(data: u8[])
+    FlushP
+    DelimP
+    EndP
 }
 
-fn fixture(t: *testing.T, name: str) -> u8[] {
-    file.read_file("{fixtures}/{name}") catch {
-        e => {
-            let empty: u8[] = []
-            testing.must(t, e, empty)
+fn hex4(n: i64) -> str {
+    let digits = "0123456789abcdef"
+    var out = ""
+    for shift in [12, 8, 4, 0] {
+        let d = (n >> shift) & 15
+        out = out + digits[d..d + 1]
+    }
+    out
+}
+
+fn encode_model(ps: Pkt[]) -> u8[] {
+    var out: u8[] = []
+    for p in ps {
+        match p {
+            Line(data) => {
+                io.append(mut out, bytes(hex4(data.len + 4)))
+                io.append(mut out, data)
+            }
+            FlushP => io.append(mut out, bytes("0000"))
+            DelimP => io.append(mut out, bytes("0001"))
+            EndP => io.append(mut out, bytes("0002"))
         }
     }
+    out
 }
 
-fn bare(t: *testing.T, location: str) -> *git.Repository {
-    git.init(location, true) catch {
-        e => {
-            t.fatal("init {location}: {git.message(e)}")
-            panic("unreachable")
+fn random_bytes(mut r: rand.Rng, longest: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, longest) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn random_pkts(mut r: rand.Rng) -> Pkt[] {
+    var out: Pkt[] = []
+    for _ in 0..rand.between(mut r, 0, 8) {
+        let p = match rand.below(mut r, 6) {
+            0 => Pkt.FlushP
+            1 => Pkt.DelimP
+            2 => Pkt.EndP
+            _ => Pkt.Line(random_bytes(mut r, if rand.chance(mut r, 0.1) { 5000 } else { 60 }))
         }
+        out.push(p)
+    }
+    out
+}
+
+fn written(ps: Pkt[]) -> u8[] {
+    var out: u8[] = []
+    for p in ps {
+        match p {
+            Line(data) => io.append(mut out, pkt_data(data))
+            FlushP => io.append(mut out, flush_pkt())
+            DelimP => io.append(mut out, delim_pkt())
+            EndP => io.append(mut out, bytes("0002"))
+        }
+    }
+    out
+}
+
+fn describe_packet(p: Packet) -> str {
+    match p {
+        Data(data) => "data {text.encode_hex(data)}"
+        Flush => "flush"
+        Delim => "delim"
+        End => "end"
     }
 }
 
-fn source(t: *testing.T, location: str) -> *git.Repository {
-    let r = bare(t, location)
-    for name in ["base.pack", "thin.pack"] {
-        git.add_pack(r, fixture(t, name)) catch {
+fn describe_pkt(p: Pkt) -> str {
+    match p {
+        Line(data) => "data {text.encode_hex(data)}"
+        FlushP => "flush"
+        DelimP => "delim"
+        EndP => "end"
+    }
+}
+
+fn read_all_packets(data: u8[]) -> str[] {
+    let reader = pkt_reader(data)
+    var out: str[] = []
+    for more(reader) {
+        let p = next_packet(reader) catch {
             e => {
-                t.fatal("add {name}: {git.message(e)}")
-                return r
+                out.push("error")
+                return out
+            }
+        }
+        out.push(describe_packet(p))
+    }
+    out
+}
+
+fn test_pkt_lines_are_hex_framed_and_read_back_in_order(t: *testing.T) {
+    let _ = t.check_property(2000, 501, random_pkts, fn(ps: Pkt[]) -> bool {
+        let data = written(ps)
+        slices.equal(data, encode_model(ps)) && slices.equal(read_all_packets(data), slices.map(ps, describe_pkt))
+    })
+}
+
+fn hex_value(c: u8) -> i64 {
+    if c >= '0' && c <= '9' {
+        return i64(c - '0')
+    }
+    if c >= 'a' && c <= 'f' {
+        return i64(c - 'a') + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return i64(c - 'A') + 10
+    }
+    -1
+}
+
+fn model_packets(data: u8[]) -> str[] {
+    var out: str[] = []
+    var at = 0
+    for at < data.len {
+        if data.len - at < 4 {
+            out.push("error")
+            return out
+        }
+        var size = 0
+        for c in data[at..at + 4] {
+            let d = hex_value(c)
+            if d < 0 {
+                out.push("error")
+                return out
+            }
+            size = size * 16 + d
+        }
+        if size == 0 || size == 1 || size == 2 {
+            out.push(["flush", "delim", "end"][size])
+            at += 4
+            continue
+        }
+        if size < 4 || size > data.len - at {
+            out.push("error")
+            return out
+        }
+        out.push("data {text.encode_hex(data[at + 4..at + size])}")
+        at += size
+    }
+    out
+}
+
+fn test_reading_any_bytes_as_pkt_lines_agrees_with_a_model(t: *testing.T) {
+    let seeds = [written([Pkt.Line(bytes("want abc\n")), Pkt.FlushP]), bytes("0003"), bytes("000x"), bytes("FFFF"), bytes("0002000100")]
+    let _ = t.check_bytes(4000, 502, 200, seeds, fn(data: u8[]) -> bool { slices.equal(read_all_packets(data), model_packets(data)) })
+}
+
+fn until_flush(data: u8[]) -> str {
+    let got = read_until_flush(io.bytes_reader(data)) catch {
+        e => return match e {
+            Remote(m) => "remote {m}"
+            Protocol(_) => "protocol"
+            Io(_) => "io"
+            _ => "other"
+        }
+    }
+    "ok {text.encode_hex(got)}"
+}
+
+fn model_until_flush(ps: Pkt[], data: u8[]) -> str {
+    var at = 0
+    for p in ps {
+        match p {
+            FlushP => return "ok {text.encode_hex(data[..at + 4])}"
+            DelimP => {
+                at += 4
+            }
+            EndP => {
+                at += 4
+            }
+            Line(body) => {
+                at += 4 + body.len
+                if body.len >= 4 && str(body[..4]) == "ERR " {
+                    return "remote {text.trim_suffix(str(body[4..]), "\n")}"
+                }
             }
         }
     }
-    file.write_file("{r.git_dir}/packed-refs", fixture(t, "packed-refs")) catch {
-        e => t.fatal("write packed-refs: {testing.format(e)}")
-    }
-    r
+    "io"
 }
 
-fn listed(t: *testing.T, r: *git.Repository) -> str[] {
-    let found: git.Ref[] = git.refs(r, "refs/") catch {
-        e => {
-            t.fatal("list refs: {git.message(e)}")
-            []
+fn random_reply(mut r: rand.Rng) -> Pkt[] {
+    var out = random_pkts(mut r)
+    if rand.chance(mut r, 0.3) {
+        slices.insert(mut out, rand.below(mut r, out.len + 1), Pkt.Line(bytes("ERR {random_word(mut r)}\n")))
+    }
+    out
+}
+
+fn random_word(mut r: rand.Rng) -> str {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 1, 10) {
+        out.push(u8('a' + rand.below(mut r, 26)))
+    }
+    str(out)
+}
+
+fn test_reading_until_flush_keeps_every_packet_and_stops_at_an_error_line(t: *testing.T) {
+    let _ = t.check_property(2000, 503, random_reply, fn(ps: Pkt[]) -> bool {
+        let data = written(ps)
+        until_flush(data) == model_until_flush(ps, data)
+    })
+}
+
+fn sideband_outcome(packets: u8[][]) -> str {
+    var pack: u8[] = []
+    for p in packets {
+        sideband(p, mut pack) catch {
+            e => return match e {
+                Remote(m) => "remote {m}"
+                Protocol(_) => "protocol"
+                _ => "other"
+            }
         }
     }
+    "ok {text.encode_hex(pack)}"
+}
+
+fn model_sideband(packets: u8[][]) -> str {
+    var pack: u8[] = []
+    for p in packets {
+        if p.len == 0 {
+            return "protocol"
+        }
+        if p[0] == 1 {
+            for b in p[1..] {
+                pack.push(b)
+            }
+        } else if p[0] == 3 {
+            return "remote {text.trim_suffix(str(p[1..]), "\n")}"
+        } else if p[0] != 2 {
+            return "protocol"
+        }
+    }
+    "ok {text.encode_hex(pack)}"
+}
+
+fn test_side_band_packets_split_pack_progress_and_errors(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> u8[][] {
+        var out: u8[][] = []
+        for _ in 0..rand.between(mut r, 0, 6) {
+            var p = random_bytes(mut r, 30)
+            if p.len > 0 && rand.chance(mut r, 0.9) {
+                p[0] = u8(rand.pick(mut r, [1, 1, 2, 3]) ?? 1)
+            }
+            out.push(p)
+        }
+        out
+    }
+    let _ = t.check_property(3000, 504, gen, fn(ps: u8[][]) -> bool { sideband_outcome(ps) == model_sideband(ps) })
+}
+
+struct Location {
+    form: i64
+    bare_at: bool
+    user: str
+    host: str
+    ipv6: bool
+    port: i64
+    path: str
+}
+
+fn random_location(mut r: rand.Rng) -> Location {
+    let user = rand.pick(mut r, ["", "", "git", "u", "a.b"]) ?? ""
+    let ipv6 = rand.chance(mut r, 0.2)
+    let host = if ipv6 { rand.pick(mut r, ["::1", "fe80::2", "2001:db8::7"]) ?? "::1" } else { rand.pick(mut r, ["example.com", "github.com", "h", "-oProxyCommand=x", "host.example", ""]) ?? "h" }
+    let path = rand.pick(mut r, ["a/b.git", "~/r.git", "-x", "it's", "octo/r.git", "", "-oProxyCommand=x", "r"]) ?? "r"
+    Location { form: rand.below(mut r, 3), bare_at: rand.chance(mut r, 0.2), user, host, ipv6, port: if rand.chance(mut r, 0.4) { rand.between(mut r, 1, 65535) } else { 0 }, path }
+}
+
+fn location_url(l: Location) -> str {
+    let user = if l.user == "" && !l.bare_at { "" } else { "{l.user}@" }
+    if l.form == 2 {
+        let host = if l.ipv6 { "[{l.host}]" } else { l.host }
+        return "{user}{host}:{l.path}"
+    }
+    let scheme = if l.form == 0 { "ssh://" } else { "git+ssh://" }
+    let host = if l.ipv6 { "[{l.host}]" } else { l.host }
+    let port = if l.port == 0 { "" } else { ":{l.port}" }
+    "{scheme}{user}{host}{port}/{l.path}"
+}
+
+fn model_target(l: Location) -> str {
+    if l.form == 2 {
+        if l.ipv6 {
+            return "skip"
+        }
+        if l.host == "" || l.path == "" || l.host[0] == '-' || l.path[0] == '-' {
+            return "refused"
+        }
+        return "{l.user} {l.host} 22 {l.path}"
+    }
+    let path = if l.path.len > 0 && l.path[0] == '~' { l.path } else { "/{l.path}" }
+    if l.host == "" || l.host[0] == '-' {
+        return "refused"
+    }
+    "{l.user} {l.host} {if l.port == 0 { 22 } else { l.port }} {path}"
+}
+
+fn test_ssh_locations_parse_into_user_host_port_and_path_as_a_model_says(t: *testing.T) {
+    let _ = t.check_property(3000, 505, random_location, fn(l: Location) -> bool {
+        let want = model_target(l)
+        if want == "skip" {
+            return true
+        }
+        let got = ssh_target(location_url(l)) catch {
+            e => return want == "refused"
+        }
+        "{got.user} {got.host} {got.port} {got.path}" == want
+    })
+}
+
+fn test_a_shell_quoted_string_reaches_sh_unchanged(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str[] {
+        var out: str[] = []
+        for _ in 0..30 {
+            var s: u8[] = []
+            for _ in 0..rand.between(mut r, 0, 12) {
+                s.push(rand.pick(mut r, bytes("a'\" $`\\!*?;&|()<>{{}}~#\t")) ?? 'a')
+            }
+            out.push(str(s))
+        }
+        out
+    }
+    let _ = t.check_property(3, 506, gen, fn(words: str[]) -> bool {
+        let quoted = text.join(slices.map(words, shell_quote), " ")
+        let out = process.run(process.command("sh", ["-c", "printf '%s\\001' {quoted}"]), []) or return false
+        let mark = str([u8(1)])
+        str(out.stdout) == text.join(words, mark) + mark
+    })
+}
+
+struct Rule {
+    base: str
+    prefix: str
+}
+
+struct Rewriting {
+    rules: Rule[]
+    url: str
+}
+
+fn test_the_longest_matching_insteadof_prefix_rewrites_a_url(t: *testing.T) {
+    let prefixes = ["https://", "https://example.com/", "https://example.com/a", "git://", "http", "ssh://git@"]
+    let gen = fn(mut r: rand.Rng) -> Rewriting {
+        var rules: Rule[] = []
+        for _ in 0..rand.between(mut r, 0, 4) {
+            rules.push(Rule { base: rand.pick(mut r, ["file:///all/", "ssh://git@example.com/", "B/", "https://mirror/"]) ?? "B/", prefix: rand.pick(mut r, prefixes) ?? "git://" })
+        }
+        let url = (rand.pick(mut r, prefixes) ?? "") + (rand.pick(mut r, ["a/b", "x", "", "other.org/c"]) ?? "")
+        Rewriting { rules, url }
+    }
+    let _ = t.check_property(3000, 507, gen, fn(w: Rewriting) -> bool {
+        var source = ""
+        for rule in w.rules {
+            source = source + "[url \"{rule.base}\"]\n\tinsteadOf = {rule.prefix}\n"
+        }
+        source = source + "[other]\n\tinsteadOf = git\n"
+        let c = git.parse_config(source, "config") or return false
+        var best = ""
+        var base = ""
+        for rule in w.rules {
+            if text.starts_with(w.url, rule.prefix) && rule.prefix.len > best.len {
+                best = rule.prefix
+                base = rule.base
+            }
+        }
+        let want = if best == "" { w.url } else { base + w.url[best.len..] }
+        rewrite(c, w.url) == want
+    })
+}
+
+struct SshConfig {
+    lines: str[]
+    host: str
+    user: str
+    port: i64
+}
+
+fn glob(p: str, s: str) -> bool {
+    if p.len == 0 {
+        return s.len == 0
+    }
+    if p[0] == '*' {
+        return glob(p[1..], s) || (s.len > 0 && glob(p, s[1..]))
+    }
+    s.len > 0 && (p[0] == '?' || p[0] == s[0]) && glob(p[1..], s[1..])
+}
+
+fn random_ssh_config(mut r: rand.Rng) -> SshConfig {
+    var lines: str[] = []
+    for _ in 0..rand.between(mut r, 0, 10) {
+        let sep = rand.pick(mut r, [" ", "=", " = ", "\t"]) ?? " "
+        let line = match rand.below(mut r, 9) {
+            0 => "Host {rand.pick(mut r, ["*", "example.com", "*.com", "other", "!example.com *", "e?ample.com", "x y"]) ?? "*"}"
+            1 => "Match all"
+            2 => "HostName{sep}{rand.pick(mut r, ["real.example", "10.0.0.1"]) ?? "h"}"
+            3 => "User{sep}{random_word(mut r)}"
+            4 => "Port{sep}{rand.pick(mut r, ["2222", "22", "x", "443"]) ?? "22"}"
+            5 => "IdentityFile{sep}{rand.pick(mut r, ["~/.ssh/id_a", "/keys/id_b", "~x/c"]) ?? "/k"}"
+            6 => "# comment"
+            7 => "{rand.pick(mut r, ["user", "PORT", "hostname", "identityfile"]) ?? "user"}{sep}{random_word(mut r)}"
+            _ => "ForwardAgent yes"
+        }
+        lines.push(line)
+    }
+    SshConfig { lines, host: rand.pick(mut r, ["example.com", "other", "abc.com"]) ?? "other", user: rand.pick(mut r, ["", "", "me"]) ?? "", port: rand.pick(mut r, [22, 22, 2200]) ?? 22 }
+}
+
+fn model_host_config(c: SshConfig, home: str) -> str {
+    var host = c.host
+    var user = c.user
+    var port = c.port
+    var identities: str[] = []
+    var applies = true
+    var seen: str[] = []
+    for raw in c.lines {
+        let fields = text.fields(text.replace(raw, "=", " "))
+        if fields.len < 2 || raw[0] == '#' {
+            continue
+        }
+        let keyword = text.lower(fields[0])
+        if keyword == "host" {
+            applies = slices.any(fields[1..], fn(p) { p[0] != '!' && glob(p, c.host) })
+            continue
+        }
+        if keyword == "match" {
+            applies = false
+            continue
+        }
+        if !applies || (slices.contains(seen, keyword) && keyword != "identityfile") {
+            continue
+        }
+        seen.push(keyword)
+        if keyword == "hostname" {
+            host = fields[1]
+        } else if keyword == "user" && user == "" {
+            user = fields[1]
+        } else if keyword == "port" && c.port == 22 {
+            port = text.parse_int(fields[1]) or 22
+        } else if keyword == "identityfile" {
+            identities.push(if text.starts_with(fields[1], "~/") { "{home}/{fields[1][2..]}" } else { fields[1] })
+        }
+    }
+    "{host} {user} {port} {text.join(identities, ",")}"
+}
+
+fn test_ssh_host_config_takes_the_first_value_of_each_keyword_in_matching_blocks(t: *testing.T) {
+    let home = file.temp_dir("low-remote-home") or panic("temp dir")
+    defer file.remove_all(home) or {}
+    file.mkdir("{home}/.ssh") or panic("mkdir")
+    os.set_env("HOME", home) or panic("set HOME")
+    let _ = t.check_property(500, 508, random_ssh_config, fn(c: SshConfig) -> bool {
+        file.write_text("{home}/.ssh/config", text.join(c.lines, "\n")) or panic("write config")
+        let got = host_config(SshTarget { user: c.user, host: c.host, port: c.port, path: "/r" })
+        "{got.host} {got.user} {got.port} {text.join(got.identities, ",")}" == model_host_config(c, home)
+    })
+}
+
+enum Place {
+    FileUrl(path: str)
+    Scheme(name: str, rest: str)
+    ScpLike(host: str, path: str)
+    Drive(letter: str, slash: str, rest: str)
+    Plain(path: str)
+}
+
+fn random_segment(mut r: rand.Rng) -> str {
+    rand.pick(mut r, ["a", "repo.git", "x:y", "", "C:", "..", "h:p"]) ?? "a"
+}
+
+fn random_place(mut r: rand.Rng) -> Place {
+    let rest = "{random_segment(mut r)}/{random_segment(mut r)}"
+    match rand.below(mut r, 5) {
+        0 => Place.FileUrl(rest)
+        1 => Place.Scheme(rand.pick(mut r, ["http", "ssh", "git", "x"]) ?? "x", rest)
+        2 => Place.ScpLike(rand.pick(mut r, ["h", "host", "u@host", "[::1]", "ab"]) ?? "h", rand.pick(mut r, ["", "p", "x:y", "a/b", "\\p"]) ?? "p")
+        3 => Place.Drive(str([u8('A' + rand.below(mut r, 26))]), rand.pick(mut r, ["/", "\\"]) ?? "/", if rand.chance(mut r, 0.3) { "" } else { rest })
+        _ => Place.Plain(rand.pick(mut r, ["/abs/{rest}", "./{rest}", "../{rest}", "dir/{rest}", "name"]) ?? "name")
+    }
+}
+
+fn place_url(p: Place) -> str {
+    match p {
+        FileUrl(path) => "file://{path}"
+        Scheme(name, rest) => "{name}://{rest}"
+        ScpLike(host, path) => "{host}:{path}"
+        Drive(letter, slash, rest) => "{letter}:{slash}{rest}"
+        Plain(path) => path
+    }
+}
+
+fn place_local(p: Place) -> str? {
+    match p {
+        FileUrl(path) => some(path)
+        Scheme(_, _) => none
+        ScpLike(host, path) => if host.len == 1 && path.len > 0 && (path[0] == '/' || path[0] == '\\') { some(place_url(p)) } else { none }
+        Drive(_, slash, rest) => if slash == "/" && text.starts_with(rest, "/") { none } else { some(place_url(p)) }
+        Plain(path) => some(path)
+    }
+}
+
+fn test_a_location_is_local_unless_it_has_a_scheme_or_the_scp_form(t: *testing.T) {
+    let _ = t.check_property(3000, 506, random_place, fn(p: Place) -> bool { local_path(place_url(p)) == place_local(p) })
+}
+
+struct Refusal {
+    status: i64
+    credential: bool
+}
+
+fn refusal_outcome(port: i64, credential: bool) -> str {
+    let creds = fn(url: str) -> Credential? { if credential { some(Credential { user: "u", password: "p" }) } else { none } }
+    let dst = git.init(file.temp_dir("low-refused") or panic("temp"), true) or panic("init")
+    defer file.remove_all(dst.git_dir) or {}
+    let _ = fetch(dst, "http://127.0.0.1:{port}/src.git", Options { credentials: creds }) catch {
+        e => return match e {
+            Auth(_) => "auth"
+            Http(_, status) => "http {status}"
+            _ => "other"
+        }
+    }
+    "ok"
+}
+
+fn refusing(status: i64) -> fn(http.Request) -> http.Response {
+    fn(req: http.Request) -> http.Response {
+        let authorized = slices.any(req.headers, fn(h) { text.lower(h.name) == "authorization" })
+        http.response(if status == 401 && authorized { 404 } else { status }, "")
+    }
+}
+
+fn test_an_http_refusal_fails_a_fetch_as_auth_only_for_401_and_403(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Refusal { Refusal { status: rand.pick(mut r, [401, 403, 404, 410, 400, 500, 502]) ?? 404, credential: rand.chance(mut r, 0.5) } }
+    let _ = t.check_property(40, 507, gen, fn(f: Refusal) -> bool {
+        using l = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(l.handle, refusing(f.status))
+        let expected = match f.status {
+            401 => if f.credential { "http 404" } else { "auth" }
+            403 => "auth"
+            _ => "http {f.status}"
+        }
+        refusal_outcome(l.handle.addr.port, f.credential) == expected
+    })
+}
+
+fn has_git() -> bool {
+    if process.find("git") == none {
+        return false
+    }
+    os.set_env("GIT_CONFIG_GLOBAL", "/dev/null") or panic("set")
+    os.set_env("GIT_CONFIG_NOSYSTEM", "1") or panic("set")
+    true
+}
+
+fn git_out(args: str[]) -> str? {
+    var c = process.command("git", slices.concat(["-c", "user.name=low", "-c", "user.email=low@example.com", "-c", "init.defaultBranch=main"], args))
+    c.stdout = Piped
+    c.stderr = Piped
+    let out = process.run(c, []) or return none
+    if !process.success(out.status) {
+        return none
+    }
+    text.trim(str(out.stdout))
+}
+
+fn git_ok(args: str[]) -> bool {
+    git_out(args) != none
+}
+
+fn show_refs(dir: str) -> str[] {
+    let listed = git_out(["--git-dir", dir, "show-ref", "-d", "--heads", "--tags"]) ?? ""
+    var refs: [str: str] = [:]
+    var names: str[] = []
+    for line in text.lines(listed) {
+        let f = text.fields(line)
+        if f.len < 2 {
+            continue
+        }
+        if text.ends_with(f[1], "^{{}}") {
+            let name = f[1][..f[1].len - 3]
+            let before = refs[name] ?? ""
+            refs[name] = "{before} {f[0]}"
+        } else {
+            names.push(f[1])
+            refs[f[1]] = "{f[0]}"
+        }
+    }
+    slices.sort(mut names)
+    var out: str[] = []
+    for n in names {
+        let ids = refs[n] ?? ""
+        out.push("{n} {ids}")
+    }
+    out
+}
+
+fn our_refs(r: *git.Repository) -> str[] {
+    let found = git.refs(r, "refs/") or return ["error"]
     var out: str[] = []
     for ref in found {
-        out.push("{ref.name} {ref.id} {ref.peeled}")
+        out.push(if ref.peeled == "" { "{ref.name} {ref.id}" } else { "{ref.name} {ref.id} {ref.peeled}" })
     }
+    slices.sort(mut out)
     out
 }
 
-fn listing_lines(l: Listing) -> str[] {
+enum Change {
+    Commit(branch: str, content: str)
+    Tag(name: str, annotated: bool, branch: str)
+    Fetch(transport: i64, prefixes: str[])
+    FetchMissing(name: str)
+    Clone
+}
+
+fn random_prefixes(mut r: rand.Rng) -> str[] {
+    match rand.below(mut r, 7) {
+        < 2 => ["refs/heads/", "refs/tags/"]
+        < 4 => []
+        3 => ["refs/heads/"]
+        4 => ["refs/tags/"]
+        _ => ["refs/heads/ma", "refs/tags/v1"]
+    }
+}
+
+fn under_prefixes(line: str, prefixes: str[]) -> bool {
+    prefixes.len == 0 || slices.any(prefixes, fn(p) { text.starts_with(line, p) })
+}
+
+fn listed_lines(refs: git.Ref[]) -> str[] {
     var out: str[] = []
-    for ref in l.refs {
-        out.push("{ref.name} {ref.id} {ref.peeled}")
+    for ref in refs {
+        if ref.name != "HEAD" {
+            out.push(if ref.peeled == "" { "{ref.name} {ref.id}" } else { "{ref.name} {ref.id} {ref.peeled}" })
+        }
     }
+    slices.sort(mut out)
     out
 }
 
-fn fetched(t: *testing.T, r: *git.Repository, url: str) -> Listing {
-    fetch(r, url, Options {}) catch {
-        e => {
-            t.fatal("fetch {url}: {message(e)}")
-            Listing { refs: [], head: "" }
+fn remote_error_of(url: str) -> str {
+    var c = process.command("git", ["ls-remote", url])
+    c.stdout = Piped
+    c.stderr = Piped
+    let out = process.run(c, []) or return ""
+    for line in text.lines(str(out.stderr)) {
+        match text.strip_prefix(line, "fatal: remote error: ") {
+            some(m) => return m
+            none => {}
+        }
+    }
+    ""
+}
+
+fn random_fetch(mut r: rand.Rng) -> Change {
+    let transport = rand.pick(mut r, [0, 1, 2, 3, 3, 4]) ?? 3
+    Change.Fetch(transport, random_prefixes(mut r))
+}
+
+fn random_change(mut r: rand.Rng) -> Change {
+    let branch = rand.pick(mut r, ["main", "main", "topic", "fix"]) ?? "main"
+    match rand.below(mut r, 12) {
+        < 4 => Change.Commit(branch, random_word(mut r))
+        < 6 => Change.Tag("v{rand.below(mut r, 5)}", rand.chance(mut r, 0.6), branch)
+        6 => Change.Clone
+        7 => Change.FetchMissing(random_word(mut r))
+        _ => random_fetch(mut r)
+    }
+}
+
+struct Served {
+    dir: str
+    http_port: i64
+    daemon_port: i64
+    v0_port: i64
+    v2_port: i64
+}
+
+fn fetch_agrees(src: str, dst: *git.Repository, url: str, prefixes: str[]) -> bool {
+    let source_refs = show_refs("{src}/.git")
+    let wanted = slices.filter(source_refs, fn(line) { under_prefixes(line, prefixes) })
+    let listing = fetch(dst, url, Options { prefixes }) catch {
+        e => return wanted.len == 0 && source_refs.len == 0
+    }
+    let current = git_out(["-C", src, "symbolic-ref", "HEAD"]) ?? ""
+    let head_ok = git_out(["-C", src, "rev-parse", "--verify", "-q", "HEAD"]) == none || listing.head == current
+    let held = our_refs(dst)
+    let complete = prefixes.len == 0 || slices.equal(prefixes, ["refs/heads/", "refs/tags/"])
+    let fetched = if complete { slices.equal(held, source_refs) } else { slices.all(wanted, fn(line) { slices.contains(held, line) }) }
+    head_ok && slices.equal(listed_lines(listing.refs), wanted) && fetched && git_ok(["--git-dir", dst.git_dir, "fsck", "--strict", "--no-dangling"])
+}
+
+fn apply_change(s: Served, src: str, dst: *git.Repository, round: i64, c: Change) -> bool {
+    match c {
+        Commit(branch, content) => {
+            let exists = git_out(["-C", src, "rev-parse", "--verify", "-q", "refs/heads/{branch}"]) != none
+            let switch: str[] = if exists { ["-C", src, "checkout", "-q", branch] } else { ["-C", src, "checkout", "-q", "-b", branch] }
+            if !git_ok(switch) {
+                return false
+            }
+            file.write_text("{src}/f.txt", content) or return false
+            git_ok(["-C", src, "add", "f.txt"]) && git_ok(["-C", src, "commit", "-q", "--allow-empty", "-m", content])
+        }
+        Tag(name, annotated, branch) => {
+            if git_out(["-C", src, "rev-parse", "--verify", "-q", "refs/heads/{branch}"]) == none {
+                return true
+            }
+            let args = if annotated { ["-C", src, "tag", "-f", "-a", "-m", name, name, branch] } else { ["-C", src, "tag", "-f", name, branch] }
+            git_ok(args)
+        }
+        FetchMissing(name) => {
+            let url = "git://127.0.0.1:{s.daemon_port}/{name}"
+            let expected = remote_error_of(url)
+            let _ = fetch(dst, url, Options {}) catch {
+                e => return match e {
+                    Remote(m) => m == expected && expected != ""
+                    _ => false
+                }
+            }
+            false
+        }
+        Fetch(transport, prefixes) => {
+            let url = match transport {
+                0 => "http://127.0.0.1:{s.http_port}/src.git"
+                1 => "git://127.0.0.1:{s.daemon_port}/src{round}"
+                3 => "http://127.0.0.1:{s.v0_port}/src.git"
+                4 => "http://127.0.0.1:{s.v2_port}/src.git"
+                _ => src
+            }
+            fetch_agrees(src, dst, url, prefixes)
+        }
+        Clone => {
+            let target = file.temp_dir("low-clone") or return false
+            defer file.remove_all(target) or {}
+            if !git_ok(["clone", "--quiet", "--mirror", "http://127.0.0.1:{s.http_port}/src.git", target]) {
+                return show_refs("{src}/.git").len == 0
+            }
+            git_ok(["--git-dir", target, "fsck", "--strict", "--no-dangling"]) && slices.equal(show_refs(target), show_refs("{src}/.git"))
         }
     }
 }
 
-fn add_commit(t: *testing.T, r: *git.Repository, body: str) -> str {
-    let parent = git.resolve(r, "refs/heads/main") catch { e => testing.must(t, e, "") }
-    let blob = git.write_object(r, Blob, bytes(body)) catch { e => testing.must(t, e, "") }
-    let tree = git.write_tree(r, [git.TreeEntry { name: "added.txt", mode: File, id: blob }]) catch { e => testing.must(t, e, "") }
-    let who = git.Signature { name: "low", email: "low@example.com", time: 1700001000 }
-    let commit = git.write_commit(r, git.Commit { tree, parents: [parent], author: who, committer: who, message: "added\n" }) catch { e => testing.must(t, e, "") }
-    git.set_ref(r, "refs/heads/main", commit) catch { e => t.fatal(git.message(e)) }
-    commit
+struct Count {
+    n: i64 = 0
 }
 
-fn listener(t: *testing.T) -> net.Listener {
-    net.listen("127.0.0.1", 0) catch {
-        e => {
-            t.fatal("listen: {testing.format(e)}")
-            panic("unreachable")
-        }
+fn upload_pack_output(dir: str, v2: bool, args: str[], input: u8[]) -> u8[]? {
+    let protocol: str[] = if v2 { ["GIT_PROTOCOL=version=2"] } else { [] }
+    var c = process.command("env", slices.concat(protocol, slices.concat(["git", "upload-pack", "--stateless-rpc"], slices.concat(args, [dir]))))
+    c.stdout = Piped
+    c.stderr = Piped
+    let out = process.run(c, input) or return none
+    if !process.success(out.status) {
+        return none
+    }
+    out.stdout
+}
+
+fn git_upload_pack_handler(dir: str, v2: bool) -> fn(http.Request) -> http.Response {
+    fn(req: http.Request) -> http.Response {
+        let advertising = req.method == "GET" && text.ends_with(req.path, "/info/refs")
+        let body = if advertising { upload_pack_output(dir, v2, ["--http-backend-info-refs"], []) } else { upload_pack_output(dir, v2, [], req.body) }
+        let found = body ?? return http.response(500, "upload-pack failed")
+        var out = http.response(200, "")
+        out.body = if advertising && !v2 { slices.concat(bytes("001e# service=git-upload-pack\n0000"), found) } else { found }
+        out.headers.push(header.Header { name: "content-type", value: if advertising { "application/x-git-upload-pack-advertisement" } else { "application/x-git-upload-pack-result" } })
+        out
     }
 }
 
@@ -104,87 +796,9 @@ fn serve_in_background(l: net.ListenerHandle, handler: fn(http.Request) -> http.
     http.serve_on(l, handler) or {}
 }
 
-fn test_a_fetch_over_http_brings_every_reference_and_object_and_then_new_commits(t: *testing.T) {
-    let dir = scratch(t)
-    defer file.remove_all(dir) or {}
-    let src = source(t, "{dir}/src.git")
-    using l = listener(t)
-    spawn serve_in_background(l.handle, http_handler(src))
-    let url = "http://127.0.0.1:{l.handle.addr.port}/src.git"
-    let dst = bare(t, "{dir}/dst.git")
-    let first = fetched(t, dst, url)
-    t.equal(first.head, "refs/heads/main")
-    t.equal_slice(listing_lines(first), listed(t, src))
-    t.equal_slice(listed(t, dst), listed(t, src))
-    for line in text.lines(text.trim(str(fixture(t, "objects.txt")))) {
-        let id = text.fields(line)[0]
-        t.error_if(!git.has(dst, id), "{id} was not fetched")
-    }
-    let commit = add_commit(t, src, "second\n")
-    fetched(t, dst, url)
-    t.equal(git.resolve(dst, "main") catch { e => testing.must(t, e, "") }, commit)
-    let listing = list(url, Options { prefixes: ["refs/tags/"] }) catch { e => testing.must(t, e, Listing { refs: [], head: "" }) }
-    t.equal(listing.refs.len, 3)
-}
-
-fn has_git(t: *testing.T) -> bool {
-    if process.find("git") == none {
-        t.skip("needs git on PATH")
-        return false
-    }
-    for pair in [["GIT_CONFIG_GLOBAL", "/dev/null"], ["GIT_CONFIG_NOSYSTEM", "1"]] {
-        os.set_env(pair[0], pair[1]) catch {
-            e => t.fatal("set {pair[0]}: {testing.format(e)}")
-        }
-    }
-    true
-}
-
-fn git_output(t: *testing.T, args: str[]) -> str {
-    var c = process.command("git", args)
-    c.stdout = Piped
-    c.stderr = Piped
-    let out = process.run(c, []) catch {
-        e => testing.must(t, e, process.Output { status: Exited(1), stdout: [], stderr: [] })
-    }
-    if !process.success(out.status) {
-        t.fatal("git {text.join(args, " ")}: {str(out.stderr)}")
-    }
-    text.trim(str(out.stdout))
-}
-
-fn test_git_clones_the_served_repository(t: *testing.T) {
-    if !has_git(t) {
-        return
-    }
-    let dir = scratch(t)
-    defer file.remove_all(dir) or {}
-    let src = source(t, "{dir}/src.git")
-    using l = listener(t)
-    spawn serve_in_background(l.handle, http_handler(src))
-    let url = "http://127.0.0.1:{l.handle.addr.port}/src.git"
-    git_output(t, ["clone", "--quiet", "--mirror", url, "{dir}/clone.git"])
-    git_output(t, ["--git-dir", "{dir}/clone.git", "fsck", "--strict", "--no-dangling"])
-    t.equal(git_output(t, ["--git-dir", "{dir}/clone.git", "show-ref", "-d"]), text.trim(str(fixture(t, "refs.txt"))))
-    add_commit(t, src, "second\n")
-    git_output(t, ["--git-dir", "{dir}/clone.git", "fetch", "--quiet", "origin"])
-    git_output(t, ["--git-dir", "{dir}/clone.git", "fsck", "--strict", "--no-dangling"])
-    t.equal(git_output(t, ["--git-dir", "{dir}/clone.git", "rev-parse", "main"]), git.resolve(src, "main") catch { e => testing.must(t, e, "") })
-}
-
-fn free_port(t: *testing.T) -> i64 {
-    using l = net.listen("127.0.0.1", 0) catch {
-        e => {
-            t.fatal("listen: {testing.format(e)}")
-            return 0
-        }
-    }
+fn free_port() -> i64 {
+    using l = net.listen("127.0.0.1", 0) or panic("listen")
     l.handle.addr.port
-}
-
-struct Daemon {
-    handle: *process.ChildHandle
-    port: i64
 }
 
 fn logged_until(stream: io.Stream, line: str) -> str {
@@ -200,85 +814,121 @@ fn logged_until(stream: io.Stream, line: str) -> str {
     log
 }
 
-fn git_daemon(t: *testing.T, dir: str) -> Daemon? {
-    var log = ""
+fn git_daemon(dir: str) -> Daemon? {
     for _ in 0..3 {
-        let port = free_port(t)
+        let port = free_port()
         var daemon = process.command("git", ["daemon", "--verbose", "--export-all", "--reuseaddr", "--base-path={dir}", "--listen=127.0.0.1", "--port={port}", dir])
         daemon.stderr = Piped
-        let handle = process.start_handle(daemon) catch {
-            e => {
-                t.skip("git daemon does not start: {testing.format(e)}")
-                return none
-            }
-        }
-        log = logged_until(handle.stderr ?? return none, "Ready to rumble")
+        let handle = process.start_handle(daemon) or return none
+        let log = logged_until(handle.stderr ?? return none, "Ready to rumble")
         if text.contains(log, "Ready to rumble") {
             return Daemon { handle, port }
         }
         let _ = process.wait_on(handle) or process.Exit.Exited(1)
-        if !text.contains(log, "Address already in use") {
-            break
-        }
     }
-    t.skip("git daemon did not listen: {log}")
     none
 }
 
-fn test_a_fetch_over_the_git_protocol_from_git_daemon_matches_the_source(t: *testing.T) {
-    if !has_git(t) {
+struct Daemon {
+    handle: *process.ChildHandle
+    port: i64
+}
+
+fn test_fetches_and_clones_follow_the_source_repository_over_every_transport(t: *testing.T) {
+    if !has_git() {
+        testing.skip(t, "needs git on PATH")
         return
     }
-    let dir = scratch(t)
+    let dir = file.temp_dir("low-remote-") or panic("temp dir")
     defer file.remove_all(dir) or {}
-    let src = source(t, "{dir}/src.git")
-    let daemon = git_daemon(t, dir) ?? return
+    let daemon = git_daemon(dir) ?? panic("git daemon did not start")
     using child = process.adopt(daemon.handle)
-    let port = daemon.port
-    let url = "git://127.0.0.1:{port}/src.git"
-    let dst = bare(t, "{dir}/dst.git")
-    let l = fetched(t, dst, url)
-    t.equal(l.head, "refs/heads/main")
-    t.equal_slice(listed(t, dst), listed(t, src))
-    let commit = add_commit(t, src, "second\n")
-    fetched(t, dst, url)
-    t.equal(git.resolve(dst, "main") catch { e => testing.must(t, e, "") }, commit)
-    git_output(t, ["--git-dir", "{dir}/dst.git", "fsck", "--strict", "--no-dangling"])
-}
-
-fn test_the_longest_matching_insteadof_rewrites_a_url(t: *testing.T) {
-    let c = git.parse_config("[url \"file:///all/\"]\n\tinsteadOf = https://\n[url \"ssh://git@example.com/\"]\n\tinsteadOf = https://example.com/\n", "config") catch {
-        e => testing.must(t, e, git.Config { settings: [] })
-    }
-    t.equal(rewrite(c, "https://example.com/a/b"), "ssh://git@example.com/a/b")
-    t.equal(rewrite(c, "https://other.org/c"), "file:///all/other.org/c")
-    t.equal(rewrite(c, "git://example.com/d"), "git://example.com/d")
-}
-
-struct TargetCase {
-    url: str
-    want: str
-}
-
-fn test_ssh_locations_parse_into_user_host_port_and_path(t: *testing.T) {
-    let cases = [
-        TargetCase { url: "ssh://git@example.com/a/b.git", want: "git example.com 22 /a/b.git" }
-        TargetCase { url: "ssh://example.com:2222/~/r.git", want: " example.com 2222 ~/r.git" }
-        TargetCase { url: "git+ssh://u@[::1]:2200/r", want: "u ::1 2200 /r" }
-        TargetCase { url: "git@github.com:octo/r.git", want: "git github.com 22 octo/r.git" }
-        TargetCase { url: "[host.example]:it's", want: " host.example 22 it's" }
-        TargetCase { url: "ssh://example.com/-oProxyCommand=x", want: " example.com 22 /-oProxyCommand=x" }
-        TargetCase { url: "example.com:-x", want: "refused" }
-        TargetCase { url: "ssh://-oProxyCommand=x/r", want: "refused" }
-    ]
-    t.table_of(cases, fn(c: TargetCase) -> str { c.url }, fn(t: *testing.T, c: TargetCase) {
-        let got = ssh_target(c.url) catch {
-            _ => {
-                t.equal("refused", c.want)
-                return
+    let round = new(Count {})
+    let _ = t.check_commands(18, 509, 14, random_change, fn(changes: Change[]) -> bool {
+        round.n += 1
+        let src = "{dir}/src{round.n}"
+        if !git_ok(["init", "-q", src]) {
+            return false
+        }
+        let src_repo = git.open(src) or return false
+        let dst = git.init("{dir}/dst{round.n}.git", true) or return false
+        using l = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(l.handle, http_handler(src_repo))
+        using v0 = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(v0.handle, git_upload_pack_handler(src, false))
+        using v2 = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(v2.handle, git_upload_pack_handler(src, true))
+        let served = Served { dir, http_port: l.handle.addr.port, daemon_port: daemon.port, v0_port: v0.handle.addr.port, v2_port: v2.handle.addr.port }
+        for c in changes {
+            if !apply_change(served, src, dst, round.n, c) {
+                return false
             }
         }
-        t.equal("{got.user} {got.host} {got.port} {got.path}", c.want)
+        true
     })
-    t.equal(shell_quote("it's"), "'it'\\''s'")
+}
+
+fn test_an_empty_prefix_list_fetches_every_reference_from_a_server(t: *testing.T) {
+    if !has_git() {
+        return
+    }
+    let dir = file.temp_dir("low-remote-prefix-") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let daemon = git_daemon(dir) ?? panic("git daemon did not start")
+    using child = process.adopt(daemon.handle)
+    let round = new(Count {})
+    let gen = fn(mut r: rand.Rng) -> Change {
+        match random_change(mut r) {
+            Fetch(_, _) => Change.Fetch(rand.pick(mut r, [0, 1, 3, 4]) ?? 0, [])
+            c => c
+        }
+    }
+    let _ = t.check_commands(10, 510, 10, gen, fn(changes: Change[]) -> bool {
+        round.n += 1
+        let src = "{dir}/src{round.n}"
+        if !git_ok(["init", "-q", src]) {
+            return false
+        }
+        let src_repo = git.open(src) or return false
+        let dst = git.init("{dir}/dst{round.n}.git", true) or return false
+        using l = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(l.handle, http_handler(src_repo))
+        using v2 = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(v2.handle, git_upload_pack_handler(src, true))
+        using v0 = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(v0.handle, git_upload_pack_handler(src, false))
+        let served = Served { dir, http_port: l.handle.addr.port, daemon_port: daemon.port, v0_port: v0.handle.addr.port, v2_port: v2.handle.addr.port }
+        slices.all(changes, fn(c) { apply_change(served, src, dst, round.n, c) })
+    })
+}
+
+fn test_a_version_0_fetch_into_a_repository_with_common_history_succeeds(t: *testing.T) {
+    if !has_git() {
+        return
+    }
+    let dir = file.temp_dir("low-remote-v0-") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let round = new(Count {})
+    let gen = fn(mut r: rand.Rng) -> Change {
+        match random_change(mut r) {
+            Fetch(_, _) => Change.Fetch(3, ["refs/heads/", "refs/tags/"])
+            FetchMissing(_) => Change.Fetch(3, ["refs/heads/", "refs/tags/"])
+            c => c
+        }
+    }
+    let _ = t.check_commands(10, 511, 12, gen, fn(changes: Change[]) -> bool {
+        round.n += 1
+        let src = "{dir}/src{round.n}"
+        if !git_ok(["init", "-q", src]) {
+            return false
+        }
+        let src_repo = git.open(src) or return false
+        let dst = git.init("{dir}/dst{round.n}.git", true) or return false
+        using l = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(l.handle, http_handler(src_repo))
+        using v0 = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(v0.handle, git_upload_pack_handler(src, false))
+        let served = Served { dir, http_port: l.handle.addr.port, daemon_port: 0, v0_port: v0.handle.addr.port, v2_port: 0 }
+        slices.all(changes, fn(c) { apply_change(served, src, dst, round.n, c) })
+    })
 }

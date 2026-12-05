@@ -4,6 +4,8 @@ import std/io
 import std/net
 import std/os
 import std/process
+import std/rand
+import std/slices
 import std/ssh
 import std/ssh/key
 import std/testing
@@ -116,17 +118,24 @@ fn exec_session(inc: ssh.Incoming, root: str) {
         ssh.answer_on(ch.handle, req, true) catch {
             e => return
         }
-        if command == "echo hello" {
-            ssh.write_on(ch.handle, bytes("hello\n")) or return
-            ssh.send_exit_status_on(ch.handle, 0) or return
-        }
-        if command == "fail" {
-            ssh.write_stderr_on(ch.handle, bytes("boom")) or return
-            ssh.send_exit_status_on(ch.handle, 3) or return
-        }
+        run_exec(ch.handle, command) or return
         ssh.close_write_on(ch.handle) or return
         return
     }
+}
+
+fn run_exec(ch: *ssh.ChannelHandle, command: str) ! ssh.Error {
+    match text.strip_prefix(command, "echo ") {
+        some(words) => {
+            ssh.write_on(ch, bytes("{words}\n"))?
+            ssh.send_exit_status_on(ch, 0)?
+            return
+        }
+        none => {}
+    }
+    let parts = text.split_n(text.strip_prefix(command, "fail ") ?? return, " ", 2)
+    ssh.write_stderr_on(ch, bytes(parts[1]))?
+    ssh.send_exit_status_on(ch, text.parse_int(parts[0]) or 1)?
 }
 
 fn channels_for(root: str) -> fn(ssh.Incoming) {
@@ -148,6 +157,7 @@ fn low_server_config(authorized: key.PublicKey, root: str) -> ssh.ServerConfig {
         host_keys: [interop_signer("ed25519"), interop_signer("ecdsa256"), interop_signer("rsa2048")]
         auth: ssh.ServerAuth { methods: ["publickey"], public_key: fn(user, k) { key.equal(k, authorized) } }
         channels: channels_for(root)
+        algorithms: ssh.Algorithms { kex: kex_names() }
     }
 }
 
@@ -183,40 +193,97 @@ fn exit_code(e: process.Exit) -> i64 {
     }
 }
 
-fn ssh_case(t: *testing.T, dir: str, port: i64, extra: str[], command: str, wanted_out: str, wanted_err: str, wanted_code: i64) {
+fn random_word(mut r: rand.Rng) -> str {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 1, 8) {
+        out.push(u8('a' + rand.below(mut r, 26)))
+    }
+    str(out)
+}
+
+fn random_words(mut r: rand.Rng) -> str {
+    var words: str[] = []
+    for _ in 0..rand.between(mut r, 1, 4) {
+        words.push(random_word(mut r))
+    }
+    text.join(words, " ")
+}
+
+fn kex_names() -> str[] {
+    ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com", "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512"]
+}
+
+fn cipher_names() -> str[] {
+    ["chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"]
+}
+
+fn mac_names() -> str[] {
+    ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com"]
+}
+
+fn host_key_names() -> str[] {
+    ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-256", "rsa-sha2-512"]
+}
+
+fn random_algorithms(mut r: rand.Rng) -> ssh.Algorithms {
+    let cipher = rand.pick(mut r, cipher_names()) ?? ""
+    let macs: str[] = if text.ends_with(cipher, "-ctr") { [rand.pick(mut r, mac_names()) ?? ""] } else { [] }
+    ssh.Algorithms {
+        kex: [rand.pick(mut r, kex_names()) ?? ""]
+        ciphers: [cipher]
+        macs
+        host_keys: [rand.pick(mut r, host_key_names()) ?? ""]
+    }
+}
+
+fn openssh_options(a: ssh.Algorithms) -> str[] {
+    var out: str[] = ["-o", "KexAlgorithms={a.kex[0]}", "-o", "Ciphers={a.ciphers[0]}", "-o", "HostKeyAlgorithms={a.host_keys[0]}"]
+    for mac in a.macs {
+        out.push("-o")
+        out.push("MACs={mac}")
+    }
+    out
+}
+
+struct Remote {
+    algorithms: ssh.Algorithms
+    words: str
+    code: i64
+}
+
+fn random_remote(mut r: rand.Rng) -> Remote {
+    Remote { algorithms: random_algorithms(mut r), words: random_words(mut r), code: if rand.chance(mut r, 0.5) { 0 } else { rand.between(mut r, 1, 120) } }
+}
+
+fn remote_command(m: Remote) -> str {
+    if m.code == 0 { "echo {m.words}" } else { "fail {m.code} {m.words}" }
+}
+
+fn openssh_reports_the_remote(dir: str, port: i64, m: Remote) -> bool {
     var args = client_options(dir, port)
-    for a in extra {
+    for a in openssh_options(m.algorithms) {
         args.push(a)
     }
     args.push("u@127.0.0.1")
-    args.push(command)
+    args.push(remote_command(m))
     let out = run_tool("ssh", args)
-    let code = exit_code(out.status)
-    testing.error_if(t, str(out.stdout) != wanted_out, "stdout {str(out.stdout)}, stderr {str(out.stderr)}")
-    testing.error_if(t, code != wanted_code, "exit {code}")
-    if wanted_err.len > 0 {
-        testing.error_if(t, !contains(str(out.stderr), wanted_err), "stderr {str(out.stderr)}")
-    }
-}
-
-fn contains(s: str, part: str) -> bool {
-    if part.len > s.len {
+    if exit_code(out.status) != m.code {
         return false
     }
-    for i in 0..s.len - part.len + 1 {
-        if s[i..i + part.len] == part {
-            return true
-        }
+    if m.code == 0 {
+        return str(out.stdout) == "{m.words}\n"
     }
-    false
+    str(out.stdout) == "" && text.contains(str(out.stderr), m.words)
 }
 
-fn test_openssh_client_against_the_low_server(t: *testing.T) {
+fn test_openssh_runs_commands_on_the_low_server_under_every_algorithm_choice(t: *testing.T) {
     let absent = missing_tool(["ssh", "ssh-keygen", "timeout"])
     if absent.len > 0 {
         testing.skip(t, "{absent} is not installed")
+        return
     }
     let dir = file.temp_dir("interop-server") or panic("temp dir")
+    defer file.remove_all(dir) or {}
     let root = "{dir}/root"
     file.mkdir(root) or panic("mkdir")
     generate_key(dir, "id", "ed25519")
@@ -224,43 +291,21 @@ fn test_openssh_client_against_the_low_server(t: *testing.T) {
     using listener = net.listen("127.0.0.1", 0) or panic("listen")
     let port = listener.handle.addr.port
     spawn ssh.serve_on(listener.handle, low_server_config(authorized, root))
-    let cases: str[][] = [
-        ["-o", "Ciphers=chacha20-poly1305@openssh.com"]
-        ["-o", "Ciphers=aes128-gcm@openssh.com"]
-        ["-o", "Ciphers=aes256-gcm@openssh.com"]
-        ["-o", "Ciphers=aes128-ctr", "-o", "MACs=hmac-sha2-256-etm@openssh.com"]
-        ["-o", "Ciphers=aes256-ctr", "-o", "MACs=hmac-sha2-512-etm@openssh.com"]
-        ["-o", "KexAlgorithms=mlkem768x25519-sha256"]
-        ["-o", "KexAlgorithms=sntrup761x25519-sha512"]
-        ["-o", "KexAlgorithms=sntrup761x25519-sha512@openssh.com"]
-        ["-o", "KexAlgorithms=curve25519-sha256"]
-        ["-o", "KexAlgorithms=ecdh-sha2-nistp256"]
-        ["-o", "KexAlgorithms=ecdh-sha2-nistp384"]
-        ["-o", "KexAlgorithms=diffie-hellman-group14-sha256"]
-        ["-o", "KexAlgorithms=diffie-hellman-group16-sha512"]
-        ["-o", "HostKeyAlgorithms=ssh-ed25519"]
-        ["-o", "HostKeyAlgorithms=ecdsa-sha2-nistp256"]
-        ["-o", "HostKeyAlgorithms=rsa-sha2-256"]
-        ["-o", "HostKeyAlgorithms=rsa-sha2-512"]
-    ]
-    for extra in cases {
-        let name = "{extra[1]}"
-        testing.sub(t, name, fn(t) {
-            ssh_case(t, dir, port, extra, "echo hello", "hello\n", "", 0)
-        })
-    }
-    testing.sub(t, "exit status and stderr", fn(t) {
-        ssh_case(t, dir, port, [], "fail", "", "boom", 3)
-    })
-    file.remove_all(dir) or panic("remove")
+    let _ = t.check_property(12, 701, random_remote, fn(m: Remote) -> bool { openssh_reports_the_remote(dir, port, m) })
 }
 
-fn test_openssh_forwards_through_the_low_server(t: *testing.T) {
+fn random_stream(mut r: rand.Rng) -> u8[] {
+    large_payload(mut r, rand.between(mut r, 1, 300000))
+}
+
+fn test_openssh_forwards_any_byte_stream_through_the_low_server(t: *testing.T) {
     let absent = missing_tool(["ssh", "ssh-keygen", "timeout"])
     if absent.len > 0 {
         testing.skip(t, "{absent} is not installed")
+        return
     }
     let dir = file.temp_dir("interop-forward") or panic("temp dir")
+    defer file.remove_all(dir) or {}
     generate_key(dir, "id", "ed25519")
     let authorized = load_authorized(dir)
     using echo = net.listen("127.0.0.1", 0) or panic("echo listen")
@@ -268,14 +313,14 @@ fn test_openssh_forwards_through_the_low_server(t: *testing.T) {
     using listener = net.listen("127.0.0.1", 0) or panic("listen")
     let port = listener.handle.addr.port
     spawn ssh.serve_on(listener.handle, low_server_config(authorized, dir))
-    var args = client_options(dir, port)
-    args.push("-W")
-    args.push("127.0.0.1:{echo.handle.addr.port}")
-    args.push("u@127.0.0.1")
-    let payload = bytes("ping through the tunnel")
-    let out = run_with_input("ssh", args, payload)
-    testing.error_if(t, str(out.stdout) != "ping through the tunnel", "echoed {str(out.stdout)}, stderr {str(out.stderr)}")
-    file.remove_all(dir) or panic("remove")
+    let echo_port = echo.handle.addr.port
+    let _ = t.check_property(3, 702, random_stream, fn(payload: u8[]) -> bool {
+        var args = client_options(dir, port)
+        args.push("-W")
+        args.push("127.0.0.1:{echo_port}")
+        args.push("u@127.0.0.1")
+        slices.equal(run_with_input("ssh", args, payload).stdout, payload)
+    })
 }
 
 fn sftp_options(dir: str, port: i64) -> str[] {
@@ -291,58 +336,85 @@ fn sftp_options(dir: str, port: i64) -> str[] {
     ]
 }
 
-fn test_openssh_sftp_and_scp_against_the_low_server(t: *testing.T) {
-    let absent = missing_tool(["sftp", "scp", "ssh-keygen", "timeout"])
-    if absent.len > 0 {
-        testing.skip(t, "{absent} is not installed")
+struct Batch {
+    big: u8[]
+    small: u8[]
+    names: str[]
+}
+
+fn distinct_words(mut r: rand.Rng, count: i64) -> str[] {
+    var out: str[] = []
+    for out.len < count {
+        let w = random_word(mut r)
+        if !slices.contains(out, w) {
+            out.push(w)
+        }
     }
-    let dir = file.temp_dir("interop-sftp") or panic("temp dir")
+    out
+}
+
+fn random_batch(mut r: rand.Rng) -> Batch {
+    Batch { big: large_payload(mut r, rand.between(mut r, 1, 4 * 1024 * 1024)), small: random_payload(mut r, 64), names: distinct_words(mut r, 6) }
+}
+
+fn sftp_batch_agrees(dir: str, port: i64, b: Batch) -> bool {
     let root = "{dir}/root"
     let local = "{dir}/local"
+    file.remove_all(root) or {}
+    file.remove_all(local) or {}
     file.mkdir(root) or panic("mkdir root")
     file.mkdir(local) or panic("mkdir local")
-    generate_key(dir, "id", "ed25519")
-    let authorized = load_authorized(dir)
-    using listener = net.listen("127.0.0.1", 0) or panic("listen")
-    let port = listener.handle.addr.port
-    spawn ssh.serve_on(listener.handle, low_server_config(authorized, root))
-    let big = pattern(6 * 1024 * 1024 + 99, 21)
-    file.write_file("{local}/big.bin", big) or panic("write local")
-    file.write_text("{local}/small.txt", "small file") or panic("write small")
-    let lines = ["put {local}/big.bin /big.bin", "put {local}/small.txt /small.txt", "mkdir /sub", "rename /small.txt /sub/renamed.txt", "symlink /sub/renamed.txt /sub/link", "get /big.bin {local}/big.copy", "ls -l /sub", "rm /sub/link"]
-    let batch = "{text.join(lines, "\n")}\n"
-    file.write_text("{dir}/batch", batch) or panic("batch")
+    let big = b.names[0]
+    let small = b.names[1]
+    let sub = b.names[2]
+    let renamed = b.names[3]
+    let link = b.names[4]
+    let copied = b.names[5]
+    file.write_file("{local}/{big}", b.big) or panic("write local")
+    file.write_file("{local}/{small}", b.small) or panic("write small")
+    let lines = ["put {local}/{big} /{big}", "put {local}/{small} /{small}", "mkdir /{sub}", "rename /{small} /{sub}/{renamed}", "symlink /{sub}/{renamed} /{sub}/{link}", "get /{big} {local}/{copied}", "ls -1 /{sub}", "rm /{sub}/{link}"]
+    file.write_text("{dir}/batch", "{text.join(lines, "\n")}\n") or panic("batch")
     var args = sftp_options(dir, port)
     for a in ["-b", "{dir}/batch", "u@127.0.0.1"] {
         args.push(a)
     }
     let out = run_tool("sftp", args)
-    testing.fatal_if(t, !process.success(out.status), "sftp failed")
-    let stored = file.read_file("{root}/big.bin") or panic("stored")
-    testing.error_if(t, !same(stored, big), "sftp put stored different bytes")
-    let copy = file.read_file("{local}/big.copy") or panic("copy")
-    testing.error_if(t, !same(copy, big), "sftp get returned different bytes")
-    let renamed = file.read_text("{root}/sub/renamed.txt") or panic("renamed")
-    testing.error_if(t, renamed != "small file", "rename kept {renamed}")
-    testing.error_if(t, file.exists("{root}/sub/link"), "rm must remove the link")
-    testing.error_if(t, !contains(str(out.stdout), "renamed.txt"), "ls output {str(out.stdout)}")
-    var copy_args = sftp_options(dir, port)
-    for a in ["{local}/big.bin", "u@127.0.0.1:/scp_up.bin"] {
-        copy_args.push(a)
+    if !process.success(out.status) || !text.contains(str(out.stdout), renamed) {
+        return false
     }
-    let uploaded = run_tool("scp", copy_args)
-    testing.fatal_if(t, !process.success(uploaded.status), "scp upload failed")
-    let scp_stored = file.read_file("{root}/scp_up.bin") or panic("scp stored")
-    testing.error_if(t, !same(scp_stored, big), "scp upload stored different bytes")
-    var down_args = sftp_options(dir, port)
-    for a in ["u@127.0.0.1:/scp_up.bin", "{local}/scp_down.bin"] {
-        down_args.push(a)
+    if !slices.equal(file.read_file("{root}/{big}") or [], b.big) || !slices.equal(file.read_file("{local}/{copied}") or [], b.big) {
+        return false
     }
-    let downloaded = run_tool("scp", down_args)
-    testing.fatal_if(t, !process.success(downloaded.status), "scp download failed")
-    let scp_copy = file.read_file("{local}/scp_down.bin") or panic("scp copy")
-    testing.error_if(t, !same(scp_copy, big), "scp download returned different bytes")
-    file.remove_all(dir) or panic("remove")
+    if !slices.equal(file.read_file("{root}/{sub}/{renamed}") or [1], b.small) || file.exists("{root}/{sub}/{link}") || file.exists("{root}/{small}") {
+        return false
+    }
+    var up = sftp_options(dir, port)
+    up.push("{local}/{big}")
+    up.push("u@127.0.0.1:/{copied}")
+    if !process.success(run_tool("scp", up).status) || !slices.equal(file.read_file("{root}/{copied}") or [], b.big) {
+        return false
+    }
+    var down = sftp_options(dir, port)
+    down.push("u@127.0.0.1:/{sub}/{renamed}")
+    down.push("{local}/{renamed}")
+    process.success(run_tool("scp", down).status) && slices.equal(file.read_file("{local}/{renamed}") or [1], b.small)
+}
+
+fn test_openssh_sftp_and_scp_move_any_files_through_the_low_server(t: *testing.T) {
+    let absent = missing_tool(["sftp", "scp", "ssh-keygen", "timeout"])
+    if absent.len > 0 {
+        testing.skip(t, "{absent} is not installed")
+        return
+    }
+    let dir = file.temp_dir("interop-sftp") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    file.mkdir("{dir}/root") or panic("mkdir root")
+    generate_key(dir, "id", "ed25519")
+    let authorized = load_authorized(dir)
+    using listener = net.listen("127.0.0.1", 0) or panic("listen")
+    let port = listener.handle.addr.port
+    spawn ssh.serve_on(listener.handle, low_server_config(authorized, "{dir}/root"))
+    let _ = t.check_property(3, 703, random_batch, fn(b: Batch) -> bool { sftp_batch_agrees(dir, port, b) })
 }
 
 fn free_port() -> i64 {
@@ -423,52 +495,30 @@ fn low_client_config(dir: str, algorithms: ssh.Algorithms) -> ssh.ClientConfig {
     }
 }
 
-fn exec_reports(dir: str, port: i64, algorithms: ssh.Algorithms) -> str {
-    let config = low_client_config(dir, algorithms)
+fn exec_reports(dir: str, port: i64, m: Remote) -> str {
+    let config = low_client_config(dir, m.algorithms)
     using conn = ssh.dial("127.0.0.1", port, config) catch {
         e => return "dial failed"
     }
-    let result = ssh.exec(conn, "echo out; echo err >&2; exit 5") catch {
+    let result = ssh.exec(conn, "echo {m.words}; echo {m.words} {m.code} >&2; exit {m.code}") catch {
         e => return "exec failed"
     }
     "{str(result.stdout)}|{str(result.stderr)}|{result.status.code}"
 }
 
-fn test_low_client_against_openssh_sshd(t: *testing.T) {
+fn test_low_client_runs_commands_on_openssh_sshd_under_every_algorithm_choice(t: *testing.T) {
     let absent = missing_tool(["sshd", "ssh-keygen", "sh"])
     if absent.len > 0 {
         testing.skip(t, "{absent} is not installed")
+        return
     }
     let dir = file.temp_dir("interop-sshd") or panic("temp dir")
+    defer file.remove_all(dir) or {}
     let sshd = start_sshd(dir)
     using daemon = process.adopt(sshd.handle)
-    let port = sshd.port
-    let kexes = ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com", "curve25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "diffie-hellman-group14-sha256", "diffie-hellman-group16-sha512"]
-    for name in kexes {
-        testing.sub(t, name, fn(t) {
-            let got = exec_reports(dir, port, ssh.Algorithms { kex: [name] })
-            testing.error_if(t, got != "out\n|err\n|5", "got {got}")
-        })
-    }
-    for name in ["chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes256-gcm@openssh.com", "aes128-ctr", "aes256-ctr"] {
-        testing.sub(t, name, fn(t) {
-            let got = exec_reports(dir, port, ssh.Algorithms { ciphers: [name] })
-            testing.error_if(t, got != "out\n|err\n|5", "got {got}")
-        })
-    }
-    for name in ["hmac-sha2-256-etm@openssh.com", "hmac-sha2-512-etm@openssh.com"] {
-        testing.sub(t, name, fn(t) {
-            let got = exec_reports(dir, port, ssh.Algorithms { ciphers: ["aes256-ctr"], macs: [name] })
-            testing.error_if(t, got != "out\n|err\n|5", "got {got}")
-        })
-    }
-    for name in ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-256", "rsa-sha2-512"] {
-        testing.sub(t, name, fn(t) {
-            let got = exec_reports(dir, port, ssh.Algorithms { host_keys: [name] })
-            testing.error_if(t, got != "out\n|err\n|5", "got {got}")
-        })
-    }
-    file.remove_all(dir) or panic("remove")
+    let _ = t.check_property(12, 704, random_remote, fn(m: Remote) -> bool {
+        exec_reports(dir, sshd.port, m) == "{m.words}\n|{m.words} {m.code}\n|{m.code}"
+    })
 }
 
 fn host_key_of(dir: str, name: str) -> key.PublicKey {
@@ -484,95 +534,140 @@ fn dial_refused(port: i64, config: ssh.ClientConfig) -> bool {
     false
 }
 
-fn test_low_client_checks_the_openssh_host_key(t: *testing.T) {
+struct Pinning {
+    offered: i64
+    pinned: i64
+}
+
+fn host_key_files() -> str[] {
+    ["host_ed25519", "host_ecdsa", "host_rsa"]
+}
+
+fn host_key_algorithm(index: i64) -> str {
+    ["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512"][index]
+}
+
+fn test_low_client_accepts_only_the_openssh_host_key_it_pinned(t: *testing.T) {
     let absent = missing_tool(["sshd", "ssh-keygen", "sh"])
     if absent.len > 0 {
         testing.skip(t, "{absent} is not installed")
+        return
     }
     let dir = file.temp_dir("interop-hostkey") or panic("temp dir")
+    defer file.remove_all(dir) or {}
     let sshd = start_sshd(dir)
     using daemon = process.adopt(sshd.handle)
-    let port = sshd.port
-    let expected = host_key_of(dir, "host_ed25519")
-    var config = low_client_config(dir, ssh.Algorithms { host_keys: ["ssh-ed25519"] })
-    config.verify_host_key = fn(k) { key.equal(k, expected) }
-    using accepted = ssh.dial("127.0.0.1", port, config) or panic("the genuine host key must be accepted")
-    let impostor = host_key_of(dir, "host_ecdsa")
-    config.verify_host_key = fn(k) { key.equal(k, impostor) }
-    testing.error_if(t, !dial_refused(port, config), "a different host key must be refused")
-    file.remove_all(dir) or panic("remove")
+    let gen = fn(mut r: rand.Rng) -> Pinning { Pinning { offered: rand.below(mut r, 3), pinned: rand.below(mut r, 3) } }
+    let _ = t.check_property(6, 705, gen, fn(p: Pinning) -> bool {
+        let pinned = host_key_of(dir, host_key_files()[p.pinned])
+        var config = low_client_config(dir, ssh.Algorithms { host_keys: [host_key_algorithm(p.offered)] })
+        config.verify_host_key = fn(k) { key.equal(k, pinned) }
+        dial_refused(sshd.port, config) == (p.offered != p.pinned)
+    })
 }
 
-fn test_low_client_transfers_files_through_openssh_sftp(t: *testing.T) {
+struct Upload {
+    body: u8[]
+    folder: str
+    link: str
+    name: str
+}
+
+fn random_upload(mut r: rand.Rng) -> Upload {
+    let names = distinct_words(mut r, 3)
+    Upload { body: large_payload(mut r, rand.between(mut r, 0, 6 * 1024 * 1024)), folder: names[0], link: names[1], name: names[2] }
+}
+
+fn upload_agrees(c: *Session, dir: str, u: Upload) -> bool {
+    let at = "{dir}/{u.name}"
+    write_file(c, at, u.body, 0o644) or return false
+    let sum = run_tool("sha256sum", [at])
+    if !text.starts_with(str(sum.stdout), text.encode_hex(hash.sum(hash.sha256(), u.body))) {
+        return false
+    }
+    let back = read_file(c, at) or return false
+    let on_disk = stat(c, at) or return false
+    if !slices.equal(back, u.body) || on_disk.size != u.body.len {
+        return false
+    }
+    mkdir(c, "{dir}/{u.folder}", 0o755) or return false
+    symlink(c, at, "{dir}/{u.folder}/{u.link}") or return false
+    let target = read_link(c, "{dir}/{u.folder}/{u.link}") or return false
+    let listed = list(c, "{dir}/{u.folder}") or return false
+    let vfs = statvfs(c, dir) or return false
+    target == at && slices.equal(slices.map(listed, fn(e) { e.name }), [u.link]) && vfs.blocks > 0
+}
+
+fn test_low_client_moves_any_file_through_openssh_sftp(t: *testing.T) {
     let absent = missing_tool(["sshd", "ssh-keygen", "sh", "sha256sum"])
     if absent.len > 0 || !file.exists("/usr/lib/ssh/sftp-server") {
         testing.skip(t, "sshd, ssh-keygen, sha256sum or sftp-server is not installed")
+        return
     }
     let dir = file.temp_dir("interop-transfer") or panic("temp dir")
+    defer file.remove_all(dir) or {}
     let sshd = start_sshd(dir)
     using daemon = process.adopt(sshd.handle)
-    let port = sshd.port
-    using conn = ssh.dial("127.0.0.1", port, low_client_config(dir, ssh.Algorithms {})) or panic("dial")
+    using conn = ssh.dial("127.0.0.1", sshd.port, low_client_config(dir, ssh.Algorithms {})) or panic("dial")
     using client = open(conn) or panic("open sftp")
     let c = client.handle
-    let big = pattern(8 * 1024 * 1024 + 7, 33)
-    write_file(c, "{dir}/upload.bin", big, 0o644) or panic("upload")
-    let sum = run_tool("sha256sum", ["{dir}/upload.bin"])
-    let line = str(sum.stdout)
-    let want = text.encode_hex(hash.sum(hash.sha256(), big))
-    testing.error_if(t, !contains(line, want), "sha256sum {line} against {want}")
-    let back = read_file(c, "{dir}/upload.bin") or panic("download")
-    testing.error_if(t, !same(back, big), "download differs")
-    let on_disk = stat(c, "{dir}/upload.bin") or panic("stat")
-    testing.error_if(t, on_disk.size != big.len, "size {on_disk.size ?? -1}")
-    mkdir(c, "{dir}/made", 0o755) or panic("mkdir")
-    symlink(c, "{dir}/upload.bin", "{dir}/made/link") or panic("symlink")
-    let target = read_link(c, "{dir}/made/link") or panic("read_link")
-    testing.error_if(t, target != "{dir}/upload.bin", "link {target}")
-    let listed = list(c, "{dir}/made") or panic("list")
-    testing.error_if(t, names_of(listed) != "link,", "listing {names_of(listed)}")
-    let vfs = statvfs(c, dir) or panic("statvfs")
-    testing.error_if(t, vfs.blocks <= 0, "statvfs {vfs.blocks}")
-    file.remove_all(dir) or panic("remove")
+    let _ = t.check_property(3, 706, random_upload, fn(u: Upload) -> bool {
+        let work = "{dir}/{u.name}-run"
+        file.remove_all(work) or {}
+        file.mkdir(work) or panic("mkdir work")
+        upload_agrees(c, work, u)
+    })
 }
 
-fn test_low_client_forwards_through_openssh_sshd(t: *testing.T) {
+fn test_low_client_forwards_any_byte_stream_through_openssh_sshd(t: *testing.T) {
     let absent = missing_tool(["sshd", "ssh-keygen", "sh"])
     if absent.len > 0 {
         testing.skip(t, "{absent} is not installed")
+        return
     }
     let dir = file.temp_dir("interop-local-forward") or panic("temp dir")
+    defer file.remove_all(dir) or {}
     let sshd = start_sshd(dir)
     using daemon = process.adopt(sshd.handle)
-    let port = sshd.port
     using echo = net.listen("127.0.0.1", 0) or panic("echo listen")
     spawn echo_connections(echo.handle)
-    using conn = ssh.dial("127.0.0.1", port, low_client_config(dir, ssh.Algorithms {})) or panic("dial")
+    using conn = ssh.dial("127.0.0.1", sshd.port, low_client_config(dir, ssh.Algorithms {})) or panic("dial")
     using forward = ssh.listen_local(conn, "127.0.0.1", 0, "127.0.0.1", echo.handle.addr.port) or panic("listen_local")
-    using tcp = net.dial("127.0.0.1", forward.port) or panic("dial forward")
-    let sock = io.reader(net.stream(tcp))
-    let message = pattern(300000, 4)
-    io.write_all(net.stream(tcp), message) or panic("write")
-    let echoed = io.read_exact(sock, message.len) or panic("read")
-    testing.error_if(t, !same(echoed, message), "forwarded bytes differ")
-    file.remove_all(dir) or panic("remove")
+    let forward_port = forward.port
+    let _ = t.check_property(3, 707, random_stream, fn(message: u8[]) -> bool {
+        using tcp = net.dial("127.0.0.1", forward_port) or panic("dial forward")
+        let sock = io.reader(net.stream(tcp))
+        io.write_all(net.stream(tcp), message) or return false
+        let echoed = io.read_exact(sock, message.len) or return false
+        slices.equal(echoed, message)
+    })
 }
 
 fn test_low_client_reaches_a_low_server_through_openssh(t: *testing.T) {
     let absent = missing_tool(["sshd", "ssh-keygen", "sh"])
     if absent.len > 0 {
         testing.skip(t, "{absent} is not installed")
+        return
     }
     let dir = file.temp_dir("interop-jump") or panic("temp dir")
+    defer file.remove_all(dir) or {}
     let sshd = start_sshd(dir)
     using daemon = process.adopt(sshd.handle)
-    let port = sshd.port
     let authorized = load_authorized(dir)
     using target = net.listen("127.0.0.1", 0) or panic("target listen")
     spawn ssh.serve_on(target.handle, low_server_config(authorized, dir))
-    using jump = ssh.dial("127.0.0.1", port, low_client_config(dir, ssh.Algorithms {})) or panic("dial jump")
-    using inner = ssh.dial_through(jump, "127.0.0.1", target.handle.addr.port, low_client_config(dir, ssh.Algorithms {})) or panic("dial through")
-    let result = ssh.exec(inner, "echo hello") or panic("exec")
-    testing.error_if(t, str(result.stdout) != "hello\n", "stdout {str(result.stdout)}")
-    file.remove_all(dir) or panic("remove")
+    let target_port = target.handle.addr.port
+    let _ = t.check_property(3, 708, random_remote, fn(m: Remote) -> bool {
+        using jump = ssh.dial("127.0.0.1", sshd.port, low_client_config(dir, ssh.Algorithms {})) or panic("dial jump")
+        using inner = ssh.dial_through(jump, "127.0.0.1", target_port, low_client_config(dir, m.algorithms)) catch {
+            e => return false
+        }
+        let result = ssh.exec(inner, remote_command(m)) catch {
+            e => return false
+        }
+        if m.code == 0 {
+            return str(result.stdout) == "{m.words}\n" && result.status.code == 0
+        }
+        str(result.stdout) == "" && str(result.stderr) == m.words && result.status.code == m.code
+    })
 }

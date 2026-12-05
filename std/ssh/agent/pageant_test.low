@@ -1,65 +1,176 @@
 import std/io
+import std/rand
+import std/slices
 import std/testing
 
 struct Exchange {
     seen: u8[][]
+    reply: u8[]
 }
 
-fn answer_with_no_identities(seen: *Exchange) -> fn(u8[]) -> u8[] ! io.Error {
-    fn(frame) {
-        seen.seen.push(frame)
-        [0, 0, 0, 5, msg_identities_answer, 0, 0, 0, 0]
+struct Relayed {
+    size: i64
+    body: u8[]
+    cuts: i64[]
+    reply: u8[]
+    reads: i64[]
+    extra: i64
+}
+
+fn random_relayed(mut r: rand.Rng) -> Relayed {
+    var body: u8[] = []
+    for _ in 0..rand.between(mut r, 1, 300) {
+        body.push(u8(rand.below(mut r, 256)))
     }
+    let size = match rand.below(mut r, 8) {
+        0 => 0
+        1 => max_message + rand.between(mut r, 1, 1000)
+        _ => body.len
+    }
+    var cuts: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 6) {
+        cuts.push(rand.between(mut r, 0, body.len + 4))
+    }
+    slices.sort(mut cuts)
+    var reply: u8[] = []
+    for _ in 0..rand.between(mut r, 0, 200) {
+        reply.push(u8(rand.below(mut r, 256)))
+    }
+    var reads: i64[] = []
+    for _ in 0..rand.between(mut r, 1, 6) {
+        reads.push(rand.between(mut r, 1, 80))
+    }
+    Relayed { size, body, cuts, reply, reads, extra: if rand.chance(mut r, 0.2) { rand.between(mut r, 1, 3) } else { 0 } }
 }
 
-fn test_pageant_request_and_reply_are_framed_like_an_agent_stream(t: *testing.T) {
-    let seen = new(Exchange { seen: [] })
-    using a = agent_over(pageant_stream(answer_with_no_identities(seen)))
-    let first = identities(a) or panic("identities")
-    let second = identities(a) or panic("identities again")
-    testing.error_if(t, first.len != 0 || second.len != 0, "the agent holds no keys")
-    testing.error_if(t, seen.seen.len != 2, "each request is one exchange, got {seen.seen.len}")
-    testing.equal_slice(t, seen.seen[0], [0, 0, 0, 1, msg_request_identities])
+fn frame_of(c: Relayed) -> u8[] {
+    var out: u8[] = []
+    io.put_be32(mut out, c.size)
+    io.append(mut out, c.body)
+    for _ in 0..c.extra {
+        out.push(7)
+    }
+    out
 }
 
-fn test_pageant_waits_for_the_whole_frame(t: *testing.T) {
-    let seen = new(Exchange { seen: [] })
-    let stream = pageant_stream(answer_with_no_identities(seen))
-    stream.write([0, 0]) or panic("write")
-    stream.write([0, 2, msg_sign_request]) or panic("write")
-    testing.error_if(t, seen.seen.len != 0, "a frame that is not complete is not sent")
-    stream.write([0]) or panic("write")
-    testing.error_if(t, seen.seen.len != 1, "the last byte completes the frame")
-    var reply = io.buffer(3)
-    let n = stream.read(reply) or panic("read")
-    testing.error_if(t, n != 3, "a read returns what the buffer holds, got {n}")
-    let rest = io.buffer(16)
-    let m = stream.read(rest) or panic("read the rest")
-    testing.error_if(t, m != 6, "the reply is 4 bytes of length and 5 of body, got {m} after 3")
-    let end = stream.read(rest) or panic("read at end")
-    testing.error_if(t, end != 0, "a read after the reply is 0")
-}
-
-fn test_pageant_rejects_a_frame_that_cannot_be_an_agent_message(t: *testing.T) {
-    let seen = new(Exchange { seen: [] })
-    let stream = pageant_stream(answer_with_no_identities(seen))
-    stream.write([255, 255, 255, 255]) catch {
-        e => {
-            testing.expect_error(t, e, io.Error.Invalid, 0)
-            return
+fn chunk_ends(cuts: i64[], total: i64) -> i64[] {
+    var ends: i64[] = []
+    var at = 0
+    for cut in cuts {
+        let end = if cut > total { total } else { cut }
+        if end > at {
+            ends.push(end)
+            at = end
         }
     }
-    t.error("a frame that cannot be an agent message was accepted")
+    if at < total {
+        ends.push(total)
+    }
+    ends
 }
 
-fn test_pageant_rejects_bytes_after_the_frame(t: *testing.T) {
-    let seen = new(Exchange { seen: [] })
-    let stream = pageant_stream(answer_with_no_identities(seen))
-    stream.write([0, 0, 0, 1, msg_request_identities, 0]) catch {
-        e => {
-            testing.expect_error(t, e, io.Error.Invalid, 0)
-            return
+fn refused_write(stream: io.Stream, data: u8[], ends: i64[]) -> i64 {
+    var at = 0
+    for end in ends {
+        let n = stream.write(data[at..end]) catch {
+            e => return end
+        }
+        if n != end - at {
+            return -2
+        }
+        at = end
+    }
+    -1
+}
+
+fn first_end_reaching(ends: i64[], least: i64) -> i64 {
+    for end in ends {
+        if end >= least {
+            return end
         }
     }
-    t.error("bytes after the frame were accepted")
+    -1
+}
+
+fn read_back(stream: io.Stream, sizes: i64[], total: i64) -> u8[] {
+    var out: u8[] = []
+    var i = 0
+    for {
+        let buf = io.buffer(sizes[i % sizes.len])
+        let n = stream.read(buf) or 0
+        if n == 0 {
+            return out
+        }
+        io.append(mut out, buf[..n])
+        i += 1
+        if out.len > total + 1000 {
+            return out
+        }
+    }
+}
+
+fn frame_ends_a_write(c: Relayed, total: i64) -> bool {
+    let end = 4 + c.size
+    for cut in c.cuts {
+        if cut >= end && cut <= total {
+            return cut == end
+        }
+    }
+    total == end
+}
+
+fn test_the_pageant_relay_hands_over_exactly_one_whole_frame_and_reads_back_the_reply(t: *testing.T) {
+    let _ = t.check_property(3000, 481, random_relayed, fn(c: Relayed) -> bool {
+        let seen = new(Exchange { seen: [], reply: c.reply })
+        let stream = pageant_stream(fn(frame) {
+            seen.seen.push(frame)
+            seen.reply
+        })
+        let data = frame_of(c)
+        let ends = chunk_ends(c.cuts, data.len)
+        let refused = refused_write(stream, data, ends)
+        let bad_size = c.size < 1 || c.size > max_message
+        if bad_size {
+            return refused == first_end_reaching(ends, 4) && seen.seen.len == 0
+        }
+        if c.extra > 0 && !frame_ends_a_write(c, data.len) {
+            return refused == first_end_reaching(ends, 5 + c.size) && seen.seen.len == 0
+        }
+        let whole = data[..4 + c.size]
+        refused == -1 && seen.seen.len == 1 && slices.equal(seen.seen[0], whole) && slices.equal(read_back(stream, c.reads, c.reply.len), c.reply)
+    })
+}
+
+fn test_a_relay_serves_one_request_after_another(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Relayed[] {
+        var out: Relayed[] = []
+        for _ in 0..rand.between(mut r, 1, 5) {
+            var c = random_relayed(mut r)
+            c.size = c.body.len
+            c.extra = 0
+            out.push(c)
+        }
+        out
+    }
+    let _ = t.check_property(500, 482, gen, fn(cs: Relayed[]) -> bool {
+        let seen = new(Exchange { seen: [], reply: [] })
+        let stream = pageant_stream(fn(frame) {
+            seen.seen.push(frame)
+            seen.reply
+        })
+        if (stream.read(io.buffer(8)) or -1) != 0 {
+            return false
+        }
+        for i, c in cs {
+            seen.reply = c.reply
+            let data = frame_of(c)
+            if refused_write(stream, data, chunk_ends(c.cuts, data.len)) != -1 || seen.seen.len != i + 1 {
+                return false
+            }
+            if !slices.equal(read_back(stream, c.reads, c.reply.len), c.reply) {
+                return false
+            }
+        }
+        true
+    })
 }

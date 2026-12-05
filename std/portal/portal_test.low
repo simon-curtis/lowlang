@@ -1,187 +1,388 @@
 import std/dbus
-import std/file
+import std/rand
+import std/slices
 import std/testing
 import std/text
 
-fn hex_of(data: u8[]) -> str {
-    var out: u8[] = []
-    for b in data {
-        text.append_hex(mut out, i64(b), 2, false)
+fn word(mut r: rand.Rng) -> str {
+    let parts = ["", "a", "Bé", " ", "x/y", "*.png", "image/gif", "_1", "wayland:abc"]
+    var out = ""
+    for _ in 0..rand.between(mut r, 0, 3) {
+        out = "{out}{rand.pick(mut r, parts) ?? ""}"
     }
-    str(out)
+    out
 }
 
-fn fixture(t: *testing.T, name: str) -> str {
-    let contents = file.read_text("testdata/portal/{name}.hex") catch {
-        e => {
-            t.fatal("read {name}.hex: {e}")
-            return ""
+fn words(mut r: rand.Rng) -> str[] {
+    var out: str[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        out.push(word(mut r))
+    }
+    out
+}
+
+fn random_filter(mut r: rand.Rng) -> FileFilter {
+    FileFilter { name: word(mut r), globs: words(mut r), mime_types: words(mut r) }
+}
+
+fn random_dialog(mut r: rand.Rng) -> FileDialog {
+    var filters: FileFilter[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        filters.push(random_filter(mut r))
+    }
+    let current: FileFilter? = if rand.chance(mut r, 0.5) { random_filter(mut r) } else { none }
+    FileDialog {
+        parent_window: word(mut r)
+        title: word(mut r)
+        accept_label: word(mut r)
+        modal: rand.chance(mut r, 0.5)
+        multiple: rand.chance(mut r, 0.5)
+        directory: rand.chance(mut r, 0.5)
+        filters
+        current_filter: current
+        current_name: word(mut r)
+        current_folder: word(mut r)
+        current_file: word(mut r)
+    }
+}
+
+fn encoded(v: dbus.Value) -> str {
+    let e = dbus.encode([v], dbus.ByteOrder.Little) or { return "unencodable" }
+    "{dbus.signature_of(v) or "?"} {e.data}"
+}
+
+fn patterns_model(f: FileFilter) -> dbus.Value {
+    var items: dbus.Value[] = []
+    for g in f.globs {
+        items.push(dbus.Value.Struct([dbus.Value.UInt32(0), dbus.Value.String(g)]))
+    }
+    for m in f.mime_types {
+        items.push(dbus.Value.Struct([dbus.Value.UInt32(1), dbus.Value.String(m)]))
+    }
+    dbus.Value.Struct([dbus.Value.String(f.name), dbus.Value.Array("(us)", items)])
+}
+
+fn nul_ended(s: str) -> dbus.Value {
+    dbus.Value.Bytes(slices.concat(bytes(s), [u8(0)]))
+}
+
+fn dialog_model(d: FileDialog, token: str, saving: bool) -> [str: dbus.Value] {
+    let want: [str: dbus.Value] = [:]
+    want["handle_token"] = dbus.Value.String(token)
+    want["modal"] = dbus.Value.Boolean(d.modal)
+    if d.accept_label != "" {
+        want["accept_label"] = dbus.Value.String(d.accept_label)
+    }
+    if !saving {
+        want["multiple"] = dbus.Value.Boolean(d.multiple)
+        want["directory"] = dbus.Value.Boolean(d.directory)
+    }
+    if d.filters.len != 0 {
+        want["filters"] = dbus.Value.Array("(sa(us))", slices.map(d.filters, patterns_model))
+    }
+    match d.current_filter {
+        some(f) => { want["current_filter"] = patterns_model(f) }
+        none => {}
+    }
+    if saving && d.current_name != "" {
+        want["current_name"] = dbus.Value.String(d.current_name)
+    }
+    if d.current_folder != "" {
+        want["current_folder"] = nul_ended(d.current_folder)
+    }
+    if saving && d.current_file != "" {
+        want["current_file"] = nul_ended(d.current_file)
+    }
+    want
+}
+
+fn same_dict(got: [str: dbus.Value], want: [str: dbus.Value]) -> bool {
+    if got.len != want.len {
+        return false
+    }
+    for key, v in want {
+        let other = got[key] ?? return false
+        if encoded(other) != encoded(v) {
+            return false
         }
     }
-    text.trim(contents)
+    true
 }
 
-fn body_hex(t: *testing.T, m: dbus.Message) -> str {
-    let encoded = dbus.encode(m.body, dbus.ByteOrder.Little) catch {
-        e => {
-            t.fatal("encode {m.member}: {e}")
-            return ""
+fn survives_the_wire(m: dbus.Message) -> dbus.Message? {
+    var sent = m
+    sent.serial = 7
+    let e = dbus.encode_message(sent, dbus.ByteOrder.Little) or { return none }
+    dbus.decode_message(e.data, []) or none
+}
+
+fn addressed(m: dbus.Message, interface: str, member: str) -> bool {
+    m.destination == "org.freedesktop.portal.Desktop" && m.path == "/org/freedesktop/portal/desktop" && m.interface == interface && m.member == member
+}
+
+fn test_dialog_calls_carry_the_options_a_model_lists(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> FileDialog { random_dialog(mut r) }
+    let _ = t.check_property(400, 121, gen, fn(d: FileDialog) -> bool {
+        for saving in [false, true] {
+            let token = "t{d.title.len}"
+            let call = if saving { save_file_call(d, token) } else { open_file_call(d, token) }
+            let back = survives_the_wire(call) ?? return false
+            let options = dbus.dict_of(back.body[2]) or { return false }
+            let member = if saving { "SaveFile" } else { "OpenFile" }
+            if !addressed(back, "org.freedesktop.portal.FileChooser", member) || back.body.len != 3 || (dbus.string_of(back.body[0]) or "?") != d.parent_window || (dbus.string_of(back.body[1]) or "?") != d.title || !same_dict(options, dialog_model(d, token, saving)) {
+                return false
+            }
         }
-    }
-    hex_of(encoded.data)
-}
-
-fn images() -> FileFilter {
-    FileFilter { name: "Images", globs: ["*.png", "*.jpg"], mime_types: ["image/gif"] }
-}
-
-fn plain_text() -> FileFilter {
-    FileFilter { name: "Text", mime_types: ["text/plain"] }
-}
-
-fn test_open_file_marshals_as_jeepney_does(t: *testing.T) {
-    let call = open_file_call(FileDialog {
-        parent_window: "wayland:abc123",
-        title: "Open picture",
-        accept_label: "Choose",
-        multiple: true,
-        filters: [images(), plain_text()],
-        current_filter: some(plain_text()),
-        current_folder: "/home/me/pictures",
-    }, "low1")
-    testing.equal(t, body_hex(t, call), fixture(t, "open_file"))
-    testing.equal(t, call.destination, "org.freedesktop.portal.Desktop")
-    testing.equal(t, call.path, "/org/freedesktop/portal/desktop")
-    testing.equal(t, call.interface, "org.freedesktop.portal.FileChooser")
-    testing.equal(t, call.member, "OpenFile")
-}
-
-fn test_save_file_marshals_as_jeepney_does(t: *testing.T) {
-    let call = save_file_call(FileDialog {
-        parent_window: "x11:2a00007",
-        title: "Save as",
-        modal: false,
-        multiple: true,
-        directory: true,
-        filters: [plain_text()],
-        current_name: "notes.txt",
-        current_folder: "/tmp",
-        current_file: "/tmp/notes.txt",
-    }, "low2")
-    testing.equal(t, body_hex(t, call), fixture(t, "save_file"))
-    testing.equal(t, call.member, "SaveFile")
-}
-
-fn test_open_uri_marshals_as_jeepney_does(t: *testing.T) {
-    let call = open_uri_call("https://example.org/a b", UriRequest { writable: true, ask: true }, "low3")
-    testing.equal(t, body_hex(t, call), fixture(t, "open_uri"))
-    testing.equal(t, call.interface, "org.freedesktop.portal.OpenURI")
-}
-
-fn test_read_marshals_as_jeepney_does(t: *testing.T) {
-    let call = read_setting_call("org.freedesktop.appearance", "color-scheme")
-    testing.equal(t, body_hex(t, call), fixture(t, "read_setting"))
-    testing.equal(t, call.interface, "org.freedesktop.portal.Settings")
-}
-
-fn test_add_notification_marshals_as_jeepney_does(t: *testing.T) {
-    let call = add_notification_call("mail-1", Notification {
-        title: "New mail",
-        body: "Three messages",
-        icon_name: "mail-unread",
-        priority: Priority.High,
-        default_action: "open",
-        buttons: [NotificationButton { label: "Reply", action: "reply" }, NotificationButton { label: "Archive", action: "archive" }],
+        true
     })
-    testing.equal(t, body_hex(t, call), fixture(t, "add_notification"))
-    testing.equal(t, call.interface, "org.freedesktop.portal.Notification")
 }
 
-fn test_a_request_path_follows_the_specification(t: *testing.T) {
-    testing.equal(t, request_path(":1.42", "token"), "/org/freedesktop/portal/desktop/request/1_42/token")
-}
-
-fn reply_of(body: dbus.Value[]) -> dbus.Message {
-    dbus.Message { kind: dbus.MessageType.MethodReturn, body }
-}
-
-fn nested(v: dbus.Value) -> dbus.Value {
-    dbus.variant(dbus.variant(v))
-}
-
-fn test_the_portal_nests_a_setting_in_two_variants(t: *testing.T) {
-    let on = dbus.bool_of(setting_of(reply_of([nested(dbus.Value.Boolean(true))])) or panic("on")) or panic("on bool")
-    let off = dbus.bool_of(setting_of(reply_of([nested(dbus.Value.Boolean(false))])) or panic("off")) or panic("off bool")
-    testing.is_true(t, on)
-    testing.is_false(t, off)
-}
-
-fn test_one_variant_is_enough(t: *testing.T) {
-    let v = setting_of(reply_of([dbus.variant(dbus.Value.String("x"))])) or panic("one")
-    testing.equal(t, dbus.string_of(v) or "", "x")
-}
-
-fn test_a_reply_with_no_value_fails(t: *testing.T) {
-    setting_of(reply_of([])) catch {
-        e => return
+fn random_notification(mut r: rand.Rng) -> Notification {
+    var buttons: NotificationButton[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        buttons.push(NotificationButton { label: word(mut r), action: word(mut r) })
     }
-    t.error("a reply with no value was accepted")
+    Notification { title: word(mut r), body: word(mut r), icon_name: word(mut r), priority: rand.pick(mut r, [Priority.Low, Priority.Normal, Priority.High, Priority.Urgent]) ?? Priority.Normal, default_action: word(mut r), buttons }
 }
 
-fn test_the_color_scheme_follows_the_specification(t: *testing.T) {
-    testing.equal(t, scheme_of(dbus.Value.UInt32(0)) or ColorScheme.Light, ColorScheme.NoPreference)
-    testing.equal(t, scheme_of(dbus.Value.UInt32(1)) or ColorScheme.Light, ColorScheme.Dark)
-    testing.equal(t, scheme_of(dbus.Value.UInt32(2)) or ColorScheme.Dark, ColorScheme.Light)
-}
-
-fn rgb_of(r: f64, g: f64, b: f64) -> dbus.Value {
-    dbus.Value.Struct([dbus.Value.Double(r), dbus.Value.Double(g), dbus.Value.Double(b)])
-}
-
-fn test_an_accent_colour_outside_the_unit_range_is_none(t: *testing.T) {
-    let set = accent_of(rgb_of(0.25, 0.5, 1.0)) or panic("set")
-    testing.equal(t, (set ?? AccentColor { r: 0.0, g: 0.0, b: 0.0 }).g, 0.5)
-    testing.is_true(t, (accent_of(rgb_of(-1.0, -1.0, -1.0)) or panic("unset")) == none)
-}
-
-fn test_a_setting_change_reads_its_namespace_key_and_value(t: *testing.T) {
-    let m = dbus.Message {
-        kind: dbus.MessageType.Signal,
-        body: [dbus.Value.String("org.freedesktop.appearance"), dbus.Value.String("color-scheme"), dbus.variant(dbus.Value.UInt32(1))],
+fn notification_model(n: Notification) -> [str: dbus.Value] {
+    let want: [str: dbus.Value] = [:]
+    want["title"] = dbus.Value.String(n.title)
+    if n.body != "" {
+        want["body"] = dbus.Value.String(n.body)
     }
-    let change = setting_change(m) or panic("change")
-    testing.equal(t, change.namespace, "org.freedesktop.appearance")
-    testing.equal(t, change.key, "color-scheme")
-    testing.equal(t, dbus.uint_of(change.value) or 99, 1)
-}
-
-fn test_a_response_reads_its_code_and_results(t: *testing.T) {
-    let m = dbus.Message {
-        kind: dbus.MessageType.Signal,
-        body: [dbus.Value.UInt32(1), dbus.dict(["uris": dbus.strings(["file:///a"])])],
+    if n.icon_name != "" {
+        want["icon"] = dbus.Value.Struct([dbus.Value.String("themed"), dbus.Value.Variant(new(dbus.Value.Array("s", [dbus.Value.String(n.icon_name)])))])
     }
-    let r = parse_response(m) or panic("response")
-    testing.equal(t, r.code, 1)
-    testing.is_true(t, r.results["uris"] != none)
-}
-
-fn test_a_selection_reads_its_uris_and_filter(t: *testing.T) {
-    let filter = filter_value(images())
-    let r = Response { code: 0, results: ["uris": dbus.strings(["file:///a.png", "file:///b.png"]), "current_filter": filter] }
-    let s = selection_of(r) or panic("selection")
-    testing.equal_slice(t, s.uris, ["file:///a.png", "file:///b.png"])
-    let chosen = s.filter ?? FileFilter { name: "" }
-    testing.equal(t, chosen.name, "Images")
-    testing.equal_slice(t, chosen.globs, ["*.png", "*.jpg"])
-    testing.equal_slice(t, chosen.mime_types, ["image/gif"])
-}
-
-fn test_an_action_reads_its_id_and_action(t: *testing.T) {
-    let m = dbus.Message {
-        kind: dbus.MessageType.Signal,
-        body: [dbus.Value.String("mail-1"), dbus.Value.String("reply"), dbus.Value.Array("v", [])],
+    want["priority"] = dbus.Value.String(match n.priority {
+        Low => "low"
+        Normal => "normal"
+        High => "high"
+        Urgent => "urgent"
+    })
+    if n.default_action != "" {
+        want["default-action"] = dbus.Value.String(n.default_action)
     }
-    let a = action_invoked(m) or panic("action")
-    testing.equal(t, a.id, "mail-1")
-    testing.equal(t, a.action, "reply")
+    if n.buttons.len != 0 {
+        want["buttons"] = dbus.Value.Array("a{{sv}}", slices.map(n.buttons, fn(b: NotificationButton) -> dbus.Value { dbus.dict(["label": dbus.Value.String(b.label), "action": dbus.Value.String(b.action)]) }))
+    }
+    want
+}
+
+fn test_a_notification_call_carries_the_fields_a_model_lists(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Notification { random_notification(mut r) }
+    let _ = t.check_property(400, 122, gen, fn(n: Notification) -> bool {
+        let id = "n{n.title.len}"
+        let back = survives_the_wire(add_notification_call(id, n)) ?? return false
+        let fields = dbus.dict_of(back.body[1]) or { return false }
+        addressed(back, "org.freedesktop.portal.Notification", "AddNotification") && back.body.len == 2 && (dbus.string_of(back.body[0]) or "?") == id && same_dict(fields, notification_model(n))
+    })
+}
+
+struct Uri {
+    uri: str
+    request: UriRequest
+}
+
+fn test_an_open_uri_call_sets_only_the_flags_asked_for(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Uri { Uri { uri: "https://e.org/{word(mut r)}", request: UriRequest { parent_window: word(mut r), writable: rand.chance(mut r, 0.5), ask: rand.chance(mut r, 0.5) } } }
+    let _ = t.check_property(300, 123, gen, fn(u: Uri) -> bool {
+        let back = survives_the_wire(open_uri_call(u.uri, u.request, "tok")) ?? return false
+        let options = dbus.dict_of(back.body[2]) or { return false }
+        let want: [str: dbus.Value] = ["handle_token": dbus.Value.String("tok")]
+        if u.request.writable {
+            want["writable"] = dbus.Value.Boolean(true)
+        }
+        if u.request.ask {
+            want["ask"] = dbus.Value.Boolean(true)
+        }
+        addressed(back, "org.freedesktop.portal.OpenURI", "OpenURI") && (dbus.string_of(back.body[0]) or "?") == u.request.parent_window && (dbus.string_of(back.body[1]) or "?") == u.uri && same_dict(options, want)
+    })
+}
+
+fn test_a_read_call_names_the_namespace_and_key(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str[] { [word(mut r), word(mut r)] }
+    let _ = t.check_property(300, 124, gen, fn(p: str[]) -> bool {
+        let back = survives_the_wire(read_setting_call(p[0], p[1])) ?? return false
+        addressed(back, "org.freedesktop.portal.Settings", "Read") && back.body.len == 2 && (dbus.string_of(back.body[0]) or "?") == p[0] && (dbus.string_of(back.body[1]) or "?") == p[1]
+    })
+}
+
+fn test_a_request_path_turns_the_sender_into_one_element(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str[] {
+        var sender = if rand.chance(mut r, 0.8) { ":" } else { "" }
+        for i in 0..rand.between(mut r, 1, 4) {
+            sender = "{sender}{if i > 0 { "." } else { "" }}{rand.between(mut r, 0, 999)}"
+        }
+        [sender, "tok{rand.between(mut r, 0, 99)}"]
+    }
+    let _ = t.check_property(500, 125, gen, fn(p: str[]) -> bool {
+        let got = request_path(p[0], p[1])
+        let parts = text.split(got, '/')
+        let element = parts[parts.len - 2]
+        let undone = text.replace(element, "_", ".")
+        text.starts_with(got, "/org/freedesktop/portal/desktop/request/") && parts.len == 8 && parts[7] == p[1] && (undone == p[0] || ":{undone}" == p[0]) && !text.contains(element, ".") && !text.contains(element, ":")
+    })
+}
+
+fn random_plain(mut r: rand.Rng) -> dbus.Value {
+    match rand.below(mut r, 4) {
+        0 => dbus.Value.Boolean(rand.chance(mut r, 0.5))
+        1 => dbus.Value.UInt32(u32(rand.below(mut r, 5)))
+        2 => dbus.Value.String(word(mut r))
+        _ => dbus.Value.Double(rand.float(mut r))
+    }
+}
+
+fn wrapped(v: dbus.Value, depth: i64) -> dbus.Value {
+    var out = v
+    for _ in 0..depth {
+        out = dbus.variant(out)
+    }
+    out
+}
+
+struct Nested {
+    value: dbus.Value
+    depth: i64
+    extra: i64
+}
+
+fn random_nested(mut r: rand.Rng) -> Nested {
+    Nested { value: random_plain(mut r), depth: rand.between(mut r, 0, 4), extra: rand.pick(mut r, [-1, 0, 0, 0, 1]) ?? 0 }
+}
+
+fn test_a_setting_reply_unwraps_every_variant_of_its_one_value(t: *testing.T) {
+    let _ = t.check_property(500, 126, random_nested, fn(n: Nested) -> bool {
+        var body: dbus.Value[] = []
+        for _ in 0..1 + n.extra {
+            body.push(wrapped(n.value, n.depth))
+        }
+        let got = setting_of(dbus.Message { kind: dbus.MessageType.MethodReturn, body }) catch { e => return body.len != 1 }
+        body.len == 1 && encoded(got) == encoded(n.value)
+    })
+}
+
+fn test_the_colour_scheme_maps_one_and_two_and_nothing_else(t: *testing.T) {
+    let _ = t.check_ints(300, 127, 0, 20, fn(n: i64) -> bool {
+        let got = scheme_of(dbus.Value.UInt32(u32(n))) or { return false }
+        let want = match n {
+            1 => ColorScheme.Dark
+            2 => ColorScheme.Light
+            _ => ColorScheme.NoPreference
+        }
+        got == want
+    })
+}
+
+fn test_an_accent_colour_is_none_when_any_channel_leaves_the_unit_range(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> f64[] {
+        var out: f64[] = []
+        for _ in 0..rand.pick(mut r, [3, 3, 3, 2, 4]) ?? 3 {
+            out.push(rand.pick(mut r, [0.0, 1.0, -0.001, 1.001, rand.float(mut r), rand.float(mut r) * 3.0 - 1.0]) ?? 0.5)
+        }
+        out
+    }
+    let _ = t.check_property(1000, 128, gen, fn(c: f64[]) -> bool {
+        let fields = slices.map(c, fn(x: f64) -> dbus.Value { dbus.Value.Double(x) })
+        let got = accent_of(dbus.Value.Struct(fields)) catch { e => return c.len != 3 }
+        let inside = c.all(fn(x) { x >= 0.0 && x <= 1.0 })
+        match got {
+            some(a) => c.len == 3 && inside && a.r == c[0] && a.g == c[1] && a.b == c[2]
+            none => c.len == 3 && !inside
+        }
+    })
+}
+
+struct Body {
+    values: dbus.Value[]
+    texts: str[]
+}
+
+fn random_body(mut r: rand.Rng) -> Body {
+    let size = rand.pick(mut r, [2, 3, 3, 3, 1, 4]) ?? 3
+    var values: dbus.Value[] = []
+    var texts: str[] = []
+    for i in 0..size {
+        let s = word(mut r)
+        texts.push(s)
+        values.push(if i < 2 { dbus.Value.String(s) } else { wrapped(dbus.Value.String(s), rand.between(mut r, 0, 3)) })
+    }
+    Body { values, texts }
+}
+
+fn test_a_setting_change_reads_three_values_and_unwraps_the_last(t: *testing.T) {
+    let _ = t.check_property(500, 129, random_body, fn(b: Body) -> bool {
+        let change = setting_change(dbus.Message { kind: dbus.MessageType.Signal, body: b.values }) catch { e => return b.values.len != 3 }
+        b.values.len == 3 && change.namespace == b.texts[0] && change.key == b.texts[1] && (dbus.string_of(change.value) or "?") == b.texts[2]
+    })
+}
+
+fn test_an_action_reads_the_first_two_values(t: *testing.T) {
+    let _ = t.check_property(500, 130, random_body, fn(b: Body) -> bool {
+        let a = action_invoked(dbus.Message { kind: dbus.MessageType.Signal, body: b.values }) catch { e => return b.values.len < 2 }
+        b.values.len >= 2 && a.id == b.texts[0] && a.action == b.texts[1]
+    })
+}
+
+struct Answer {
+    code: i64
+    uris: str[]
+    filter: FileFilter?
+    extra: i64
+}
+
+fn random_answer(mut r: rand.Rng) -> Answer {
+    let f: FileFilter? = if rand.chance(mut r, 0.5) { random_filter(mut r) } else { none }
+    Answer { code: rand.between(mut r, 0, 3), uris: words(mut r), filter: f, extra: rand.pick(mut r, [0, 0, 0, 1, -1]) ?? 0 }
+}
+
+fn test_a_response_and_its_selection_read_back_what_was_sent(t: *testing.T) {
+    let _ = t.check_property(500, 131, random_answer, fn(a: Answer) -> bool {
+        let results: [str: dbus.Value] = ["uris": dbus.strings(a.uris)]
+        match a.filter {
+            some(f) => { results["current_filter"] = patterns_model(f) }
+            none => {}
+        }
+        var body = [dbus.Value.UInt32(u32(a.code)), dbus.dict(results)]
+        if a.extra > 0 {
+            body.push(dbus.Value.String("x"))
+        } else if a.extra < 0 {
+            body = [body[0]]
+        }
+        let response = parse_response(dbus.Message { kind: dbus.MessageType.Signal, body }) catch { e => return a.extra != 0 }
+        let s = selection_of(response) or { return false }
+        let filter_back = match s.filter {
+            some(got) => match a.filter {
+                some(want) => got.name == want.name && slices.equal(got.globs, want.globs) && slices.equal(got.mime_types, want.mime_types)
+                none => false
+            }
+            none => !has_filter(a.filter)
+        }
+        a.extra == 0 && response.code == a.code && slices.equal(s.uris, a.uris) && filter_back
+    })
+}
+
+fn test_a_filter_pattern_needs_two_fields(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 0, 4), rand.between(mut r, 0, 4)] }
+    let _ = t.check_property(200, 132, gen, fn(sizes: i64[]) -> bool {
+        var pattern: dbus.Value[] = []
+        for i in 0..sizes[1] {
+            pattern.push(if i == 0 { dbus.Value.UInt32(0) } else { dbus.Value.String("p") })
+        }
+        var fields: dbus.Value[] = []
+        for i in 0..sizes[0] {
+            fields.push(if i == 0 { dbus.Value.String("n") } else { dbus.Value.Array("(us)", [dbus.Value.Struct(pattern)]) })
+        }
+        let r = Response { code: 0, results: ["current_filter": dbus.Value.Struct(fields)] }
+        let s = selection_of(r) catch { e => return sizes[0] != 2 || sizes[1] != 2 }
+        sizes[0] == 2 && sizes[1] == 2 && has_filter(s.filter)
+    })
+}
+
+fn has_filter(f: FileFilter?) -> bool {
+    match f {
+        some(_) => true
+        none => false
+    }
 }

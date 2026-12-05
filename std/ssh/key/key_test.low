@@ -1,5 +1,8 @@
-import std/crypto/x509
+import std/base64
+import std/crypto/hash
 import std/file
+import std/process
+import std/rand
 import std/slices
 import std/testing
 import std/text
@@ -10,14 +13,13 @@ fn read_text(name: str) -> str {
     file.read_text("{vectors}/{name}") catch { e => panic("read {name}: {e}") }
 }
 
-fn public_of_file(name: str) -> PublicKey {
+fn fixture_key(name: str) -> PublicKey {
     let parsed = parse_line(read_text("{name}.pub")) or panic("parse {name}.pub")
     parsed.key
 }
 
-fn expected_fingerprint(name: str) -> str {
-    let fields = text.fields(read_text("{name}.fingerprint"))
-    fields[1]
+fn fixture_names() -> str[] {
+    ["ed25519", "ed25519_encrypted", "ecdsa256", "ecdsa384", "rsa2048", "rsa_encrypted", "rsa_pem", "ecdsa_pem", "ca", "host"]
 }
 
 fn failure_name(e: Error) -> str {
@@ -34,13 +36,184 @@ fn failure_name(e: Error) -> str {
     }
 }
 
-fn load_failure(name: str, passphrase: str) -> str {
-    let _ = load_private_key("{vectors}/{name}", passphrase) catch { e => return failure_name(e) }
+fn keygen(args: str[]) -> bool {
+    let ran = process.run(process.Command { program: "ssh-keygen", args, stdout: process.Stdio.Piped, stderr: process.Stdio.Piped }, []) or { return false }
+    process.success(ran.status)
+}
+
+fn keygen_output(args: str[]) -> str {
+    let ran = process.run(process.Command { program: "ssh-keygen", args, stdout: process.Stdio.Piped, stderr: process.Stdio.Piped }, []) or { return "" }
+    str(ran.stdout)
+}
+
+fn have_keygen(t: *testing.T) {
+    if (process.find("ssh-keygen") ?? "") == "" {
+        t.skip("ssh-keygen is not installed")
+    }
+}
+
+fn unpadded_sha256(data: u8[]) -> str {
+    text.trim_suffix(text.trim_suffix(base64.encode(hash.sum(hash.sha256(), data)), "="), "=")
+}
+
+fn test_fingerprint_is_the_unpadded_base64_of_the_blob_digest(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str { rand.pick(mut r, fixture_names()) ?? "ca" }
+    let _ = t.check_property(50, 201, gen, fn(name: str) -> bool {
+        let k = fixture_key(name)
+        fingerprint(k) == "SHA256:{unpadded_sha256(k.blob)}"
+    })
+}
+
+struct Count {
+    n: i64 = 0
+}
+
+fn random_comment(mut r: rand.Rng) -> str {
+    let parts = ["", "user@host", "a b", "é", "x=y"]
+    rand.pick(mut r, parts) ?? ""
+}
+
+struct Made {
+    kind: str
+    comment: str
+    passphrase: str
+}
+
+fn random_made(mut r: rand.Rng) -> Made {
+    Made { kind: rand.pick(mut r, ["ed25519", "ecdsa256", "ecdsa384"]) ?? "ed25519", comment: random_comment(mut r), passphrase: if rand.chance(mut r, 0.4) { "pw{rand.between(mut r, 0, 999)}" } else { "" } }
+}
+
+fn keygen_type(kind: str) -> str[] {
+    match kind {
+        "ecdsa256" => ["-t", "ecdsa", "-b", "256"]
+        "ecdsa384" => ["-t", "ecdsa", "-b", "384"]
+        _ => ["-t", "ed25519"]
+    }
+}
+
+fn load_failure(path: str, passphrase: str) -> str {
+    let _ = load_private_key(path, passphrase) catch { e => return failure_name(e) }
     ""
 }
 
-fn line_failure(line: str) -> str {
-    let _ = parse_line(line) catch { e => return failure_name(e) }
+fn signs_and_verifies(private_path: str, passphrase: str, public: PublicKey, data: u8[]) -> bool {
+    let private = load_private_key(private_path, passphrase) or { return false }
+    let derived = public_of(private) or { return false }
+    if !equal(derived, public) {
+        return false
+    }
+    for algorithm in signature_algorithms(public.material) {
+        let blob = sign(private, algorithm, data) or { return false }
+        if !verify(public, algorithm, data, blob) || verify(public, algorithm, slices.concat(data, [u8(1)]), blob) {
+            return false
+        }
+    }
+    true
+}
+
+fn test_keys_from_ssh_keygen_parse_fingerprint_and_sign_alike(t: *testing.T) {
+    have_keygen(t)
+    let dir = file.temp_dir("ssh-keys") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let round = new(Count {})
+    let _ = t.check_property(10, 202, random_made, fn(m: Made) -> bool {
+        round.n += 1
+        let path = "{dir}/k{round.n}"
+        if !keygen(slices.concat(keygen_type(m.kind), ["-q", "-a", "2", "-N", m.passphrase, "-C", m.comment, "-f", path])) {
+            return false
+        }
+        let line = file.read_text("{path}.pub") or { return false }
+        let parsed = parse_line(line) or { return false }
+        let listed = text.fields(keygen_output(["-l", "-f", "{path}.pub"]))
+        let printed = listed.len > 1 && listed[1] == fingerprint(parsed.key)
+        let round_trip = format_line(parsed.key, parsed.comment) == text.trim(line) && parsed.comment == m.comment
+        let locked = m.passphrase == "" || load_failure(path, "{m.passphrase}x") == "WrongPassphrase" && load_failure(path, "") == "Encrypted"
+        printed && round_trip && locked && signs_and_verifies(path, m.passphrase, parsed.key, bytes("signed {round.n} {m.comment}"))
+    })
+}
+
+fn test_fixture_private_keys_sign_what_their_public_keys_verify(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str[] {
+        let name = rand.pick(mut r, ["ed25519", "ecdsa256", "ecdsa384", "rsa2048", "rsa_pem", "ecdsa_pem"]) ?? "ed25519"
+        var message = ""
+        for _ in 0..rand.between(mut r, 0, 40) {
+            message = "{message}{rand.pick(mut r, ["a", "z", "\0", " "]) ?? ""}"
+        }
+        [name, message]
+    }
+    let _ = t.check_property(8, 203, gen, fn(p: str[]) -> bool { signs_and_verifies("{vectors}/{p[0]}", "", fixture_key(p[0]), bytes(p[1])) })
+}
+
+struct Cert {
+    subject: i64
+    host: bool
+    principals: str[]
+    after: i64
+    before: i64
+    serial: i64
+    key_id: str
+    force: bool
+    unknown_critical: bool
+}
+
+fn random_cert(mut r: rand.Rng) -> Cert {
+    var principals: str[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        principals.push(rand.pick(mut r, ["alice", "bob", "carol", "a.test", "b.test"]) ?? "alice")
+    }
+    let after = rand.between(mut r, 1000000000, 2000000000)
+    Cert {
+        subject: rand.below(mut r, 4)
+        host: rand.chance(mut r, 0.4)
+        principals: slices.unique(principals)
+        after
+        before: after + rand.between(mut r, 1, 100000000)
+        serial: rand.between(mut r, 0, 1000000)
+        key_id: "id{rand.between(mut r, 0, 99)}"
+        force: rand.chance(mut r, 0.5)
+        unknown_critical: rand.chance(mut r, 0.2)
+    }
+}
+
+fn subject_name(i: i64) -> str {
+    ["ed25519", "ecdsa256", "ecdsa384", "rsa2048"][i]
+}
+
+fn cert_args(c: Cert, ca: str, pub_path: str) -> str[] {
+    var args = ["-q", "-s", ca, "-I", c.key_id, "-V", "0x{text.hex(c.after)}:0x{text.hex(c.before)}", "-z", "{c.serial}"]
+    if c.principals.len > 0 {
+        args = slices.concat(args, ["-n", text.join(c.principals, ",")])
+    }
+    if c.host {
+        args.push("-h")
+    }
+    if c.force && !c.host {
+        args = slices.concat(args, ["-O", "force-command=/bin/true"])
+    }
+    if c.unknown_critical && !c.host {
+        args = slices.concat(args, ["-O", "critical:made-up=x"])
+    }
+    args.push(pub_path)
+    args
+}
+
+fn model_check(c: Cert, trusted: bool, principal: str, cert_type: i64, now: i64) -> str {
+    let wanted_type = if c.host { host_certificate } else { user_certificate }
+    if cert_type != wanted_type {
+        return "Invalid"
+    }
+    if !trusted {
+        return "Untrusted"
+    }
+    if now < c.after || now >= c.before {
+        return "Expired"
+    }
+    if c.principals.len > 0 && !slices.contains(c.principals, principal) {
+        return "Principal"
+    }
+    if c.unknown_critical && !c.host {
+        return "Unsupported"
+    }
     ""
 }
 
@@ -49,120 +222,107 @@ fn check_failure(k: PublicKey, authorities: PublicKey[], principal: str, cert_ty
     ""
 }
 
-fn test_fingerprints_match_ssh_keygen(t: *testing.T) {
-    for name in ["ed25519", "ed25519_encrypted", "ecdsa256", "ecdsa384", "rsa2048", "rsa_encrypted", "ca", "host"] {
-        let k = public_of_file(name)
-        testing.error_if(t, fingerprint(k) != expected_fingerprint(name), "fingerprint of {name}")
-    }
+fn same_material(a: Material, b: Material) -> bool {
+    kind_of(a) == kind_of(b) && public_key(a).blob.len > 0 && slices.equal(public_key(a).blob, public_key(b).blob)
 }
 
-fn test_format_line_round_trips(t: *testing.T) {
-    for name in ["ed25519", "ecdsa256", "ecdsa384", "rsa2048"] {
-        let line = read_text("{name}.pub")
-        let parsed = parse_line(line) or panic("parse")
-        let want = text.trim(line)
-        testing.error_if(t, format_line(parsed.key, parsed.comment) != want, "format of {name}")
-    }
-}
-
-fn sign_and_verify(t: *testing.T, name: str, algorithm: str, private: x509.PrivateKey) {
-    let public = public_of_file(name)
-    let derived = public_of(private) or panic("public_of")
-    testing.error_if(t, !equal(derived, public), "{name}: private key does not match its public key")
-    let data = bytes("signed by {name}")
-    let blob = sign(private, algorithm, data) or panic("sign")
-    testing.error_if(t, !verify(public, algorithm, data, blob), "{name}: signature must verify")
-    testing.error_if(t, verify(public, algorithm, bytes("other"), blob), "{name}: signature must not verify other data")
-}
-
-fn test_unencrypted_private_keys(t: *testing.T) {
-    let cases = [
-        ["ed25519", "ssh-ed25519"]
-        ["ecdsa256", "ecdsa-sha2-nistp256"]
-        ["ecdsa384", "ecdsa-sha2-nistp384"]
-        ["rsa2048", "rsa-sha2-256"]
-        ["rsa2048", "rsa-sha2-512"]
-        ["rsa_pem", "rsa-sha2-256"]
-        ["ecdsa_pem", "ecdsa-sha2-nistp256"]
-    ]
-    for c in cases {
-        let private = load_private_key("{vectors}/{c[0]}", "") or panic("load {c[0]}")
-        sign_and_verify(t, c[0], c[1], private)
-    }
-}
-
-fn test_encrypted_private_keys(t: *testing.T) {
-    for name in ["ed25519_encrypted", "rsa_encrypted"] {
-        let algorithm = if name == "rsa_encrypted" { "rsa-sha2-512" } else { "ssh-ed25519" }
-        let private = load_private_key("{vectors}/{name}", "correct horse") or panic("load {name}")
-        sign_and_verify(t, name, algorithm, private)
-        testing.error_if(t, load_failure(name, "wrong") != "WrongPassphrase", "{name}: wrong passphrase")
-        testing.error_if(t, load_failure(name, "") != "Encrypted", "{name}: no passphrase")
-    }
-}
-
-fn test_user_certificate(t: *testing.T) {
-    let k = public_of_file("ed25519-cert")
-    let ca = public_of_file("ca")
-    let c = match k.certificate {
-        some(c) => c
-        none => panic("no certificate")
-    }
-    testing.error_if(t, c.key_id != "user-cert-id", "key id")
-    testing.error_if(t, c.serial != 7, "serial")
-    testing.error_if(t, c.cert_type != user_certificate, "type")
-    testing.error_if(t, !slices.equal(c.principals, ["alice", "bob"]), "principals")
-    testing.error_if(t, c.valid_after != 1767225600, "valid after")
-    testing.error_if(t, c.valid_before != 2114294400, "valid before")
-    let plain = public_of_file("ed25519")
-    let same_material = match c.key.material {
-        Ed25519(a) => match plain.material {
-            Ed25519(b) => slices.equal(a, b)
-            _ => false
+fn test_certificates_from_ssh_keygen_parse_and_check_as_a_model_says(t: *testing.T) {
+    have_keygen(t)
+    let dir = file.temp_dir("ssh-certs") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    file.copy("{vectors}/ca", "{dir}/ca") or panic("copy")
+    file.chmod("{dir}/ca", 0o600) or panic("chmod")
+    let ca = fixture_key("ca")
+    let other = fixture_key("host")
+    let round = new(Count {})
+    let _ = t.check_property(20, 204, random_cert, fn(c: Cert) -> bool {
+        round.n += 1
+        let name = subject_name(c.subject)
+        let pub_path = "{dir}/s{round.n}.pub"
+        file.copy("{vectors}/{name}.pub", pub_path) or { return false }
+        if !keygen(cert_args(c, "{dir}/ca", pub_path)) {
+            return false
         }
-        _ => false
+        let k = (parse_line(file.read_text("{dir}/s{round.n}-cert.pub") or { return false }) or { return false }).key
+        let cert = k.certificate ?? return false
+        let fields = cert.key_id == c.key_id && cert.serial == u64(c.serial) && cert.cert_type == (if c.host { host_certificate } else { user_certificate }) && slices.equal(cert.principals, c.principals) && cert.valid_after == u64(c.after) && cert.valid_before == u64(c.before) && same_material(cert.key.material, fixture_key(name).material) && equal(cert.signature_key, ca)
+        let critical = slices.map(cert.critical_options, fn(o: Option) -> str { o.name })
+        let options = slices.contains(critical, "force-command") == (c.force && !c.host) && slices.contains(critical, "made-up") == (c.unknown_critical && !c.host)
+        let signed = certificate_signed_by(k, ca) && !certificate_signed_by(k, other) && !certificate_signed_by(fixture_key(name), ca)
+        var checks = true
+        for principal in ["alice", "zed", "a.test"] {
+            for cert_type in [user_certificate, host_certificate] {
+                for now in [c.after - 1, c.after, c.before - 1, c.before, -5] {
+                    for authorities in [[ca], [other], [other, ca], []] {
+                        let trusted = authorities.len > 0 && equal(authorities[authorities.len - 1], ca)
+                        if check_failure(k, authorities, principal, cert_type, now) != model_check(c, trusted, principal, cert_type, now) {
+                            checks = false
+                        }
+                    }
+                }
+            }
+        }
+        let plain = check_failure(fixture_key(name), [ca], "alice", user_certificate, c.after) == "Invalid"
+        fields && options && signed && checks && plain
+    })
+}
+
+fn cert_blobs() -> u8[][] {
+    var out: u8[][] = []
+    for name in ["ed25519-cert", "host-cert", "rsa2048-cert", "ecdsa256_expired-cert", "hostca-cert"] {
+        out.push(fixture_key(name).blob)
     }
-    testing.error_if(t, !same_material, "certified key material")
-    testing.error_if(t, !certificate_signed_by(k, ca), "signed by the CA")
-    testing.error_if(t, certificate_signed_by(k, public_of_file("ed25519")), "not signed by another key")
-    testing.error_if(t, c.critical_options.len != 1 || c.critical_options[0].name != "force-command", "critical options")
-    let now = 1800000000
-    testing.error_if(t, check_failure(k, [ca], "alice", user_certificate, now) != "", "valid certificate")
-    testing.error_if(t, check_failure(k, [ca], "carol", user_certificate, now) != "Principal", "principal")
-    testing.error_if(t, check_failure(k, [ca], "alice", host_certificate, now) != "Invalid", "type")
-    testing.error_if(t, check_failure(k, [public_of_file("host")], "alice", user_certificate, now) != "Untrusted", "authority")
-    testing.error_if(t, check_failure(k, [ca], "alice", user_certificate, 1700000000) != "Expired", "before the window")
-    testing.error_if(t, check_failure(k, [ca], "alice", user_certificate, 2200000000) != "Expired", "after the window")
+    out
 }
 
-fn test_host_certificate(t: *testing.T) {
-    let k = public_of_file("host-cert")
-    let ca = public_of_file("ca")
-    let now = 1800000000
-    testing.error_if(t, check_failure(k, [ca], "example.test", host_certificate, now) != "", "valid host certificate")
-    testing.error_if(t, check_failure(k, [ca], "other.test", host_certificate, now) != "Principal", "host principal")
+fn test_a_changed_certificate_blob_is_refused_or_not_signed_by_the_ca(t: *testing.T) {
+    let blobs = cert_blobs()
+    let ca = fixture_key("ca")
+    let _ = t.check_bytes(1500, 205, 2000, blobs, fn(blob: u8[]) -> bool {
+        let k = parse_blob(blob) catch { e => return true }
+        let original = slices.any(blobs, fn(b) { slices.equal(b, blob) })
+        let signed_by_ca = certificate_signed_by(k, ca)
+        let signed_part_changed = match k.certificate {
+            some(c) => !slices.any(blobs, fn(b) { slices.starts_with(b, c.signed) })
+            none => false
+        }
+        !(signed_by_ca && signed_part_changed) && (original || !signed_by_ca || !signed_part_changed)
+    })
 }
 
-fn test_expired_and_rsa_certificates(t: *testing.T) {
-    let ca = public_of_file("ca")
-    let expired = public_of_file("ecdsa256_expired-cert")
-    testing.error_if(t, check_failure(expired, [ca], "alice", user_certificate, 1800000000) != "Expired", "expired certificate")
-    let rsa_cert = public_of_file("rsa2048-cert")
-    testing.error_if(t, check_failure(rsa_cert, [ca], "alice", user_certificate, 1800000000) != "", "rsa certificate")
-    let plain = public_of_file("rsa2048")
-    testing.error_if(t, check_failure(plain, [ca], "alice", user_certificate, 1800000000) != "Invalid", "not a certificate")
-}
-
-fn test_certificate_tamper_detected(t: *testing.T) {
-    let parsed = parse_line(read_text("ed25519-cert.pub")) or panic("parse")
-    let blob = slices.clone(parsed.key.blob)
-    blob[blob.len / 2] ^= 1
-    let k = parse_blob(blob) catch { e => return }
-    testing.error_if(t, certificate_signed_by(k, public_of_file("ca")), "tampered certificate verified")
-}
-
-fn test_malformed_lines(t: *testing.T) {
-    for line in ["", "ssh-ed25519", "ssh-ed25519 !!!!", "ssh-rsa AAAA", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAA"] {
-        testing.error_if(t, line_failure(line) == "", "accepted {line}")
+fn public_lines() -> u8[][] {
+    var out: u8[][] = []
+    for name in fixture_names() {
+        out.push(bytes(text.trim(read_text("{name}.pub"))))
     }
+    for name in ["ed25519-cert", "host-cert"] {
+        out.push(bytes(text.trim(read_text("{name}.pub"))))
+    }
+    out
+}
+
+fn test_a_parsed_line_formats_back_to_a_line_that_parses_the_same(t: *testing.T) {
+    let _ = t.check_bytes(3000, 206, 1200, public_lines(), fn(raw: u8[]) -> bool {
+        let line = str(raw)
+        let parsed = parse_line(line) catch { e => return true }
+        let fields = text.fields(line)
+        let again = parse_line(format_line(parsed.key, parsed.comment)) or { return false }
+        equal(again.key, parsed.key) && again.comment == parsed.comment && parsed.key.kind == fields[0] && slices.equal(base64.decode(fields[1]) or [], parsed.key.blob)
+    })
+}
+
+fn test_lines_with_too_few_fields_or_bad_base64_are_malformed(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str {
+        let line = text.trim(read_text("{rand.pick(mut r, fixture_names()) ?? "ca"}.pub"))
+        let fields = text.fields(line)
+        match rand.below(mut r, 3) {
+            0 => fields[0]
+            1 => "{fields[0]} !{fields[1]}"
+            _ => "{fields[0]} {fields[1][..rand.between(mut r, 1, fields[1].len - 1)]}"
+        }
+    }
+    let _ = t.check_property(300, 207, gen, fn(line: str) -> bool {
+        let _ = parse_line(line) catch { e => return failure_name(e) == "Malformed" || failure_name(e) == "Unsupported" }
+        false
+    })
 }

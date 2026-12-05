@@ -1,17 +1,8 @@
 import std/io
 import std/net
+import std/rand
 import std/slices
 import std/testing
-
-const workers = 8
-
-fn payload_for(index: i64) -> u8[] {
-    var out: u8[] = []
-    for round in 0..(index + 1) * 700 {
-        out.push(u8((index * 31 + round) % 251))
-    }
-    out
-}
 
 fn read_count_on(h: *ChannelHandle, count: i64) -> u8[] ! Error {
     var got: u8[] = []
@@ -26,122 +17,151 @@ fn read_count_on(h: *ChannelHandle, count: i64) -> u8[] ! Error {
     got
 }
 
-fn echo_once(h: *ConnectionHandle, port: i64, index: i64) -> str {
-    let payload = payload_for(index)
-    using ch = direct_tcpip_on(h, "127.0.0.1", port, "127.0.0.1", 40000 + index) catch {
-        e => return "open {error_name(e)}"
-    }
-    write_on(ch.handle, payload) catch {
-        e => return "write {error_name(e)}"
-    }
-    let got = read_count_on(ch.handle, payload.len) catch {
-        e => return "read {error_name(e)}"
-    }
-    if !slices.equal(got, payload) {
-        return "worker {index} read {got.len} bytes that differ"
-    }
-    ""
+fn echo_once(h: *ConnectionHandle, port: i64, payload: u8[], origin: i64) -> bool {
+    using ch = direct_tcpip_on(h, "127.0.0.1", port, "127.0.0.1", origin) or return false
+    write_on(ch.handle, payload) or return false
+    let got = read_count_on(ch.handle, payload.len) or return false
+    close_write_on(ch.handle) or return false
+    let rest = read_count_on(ch.handle, 1) or return false
+    slices.equal(got, payload) && rest.len == 0
 }
 
-fn echo_worker(h: *ConnectionHandle, port: i64, index: i64, out: chan[str]) {
-    out <- echo_once(h, port, index)
+fn session_once(h: *ConnectionHandle, word: str) -> bool {
+    using ch = open_session_on(h) or return false
+    exec_on(ch.handle, "echo {word}") or return false
+    let got = read_count_on(ch.handle, word.len + 2) or return false
+    str(got) == "{word}\n"
 }
 
-fn keepalive_worker(h: *ConnectionHandle, out: chan[str]) {
-    keepalive_on(h) catch {
-        e => {
-            out <- error_name(e)
-            return
+enum Job {
+    Echo(payload: u8[])
+    Keepalive
+    Session(word: str)
+}
+
+fn run_job(h: *ConnectionHandle, port: i64, job: Job, index: i64, out: chan[bool]) {
+    let ok = match job {
+        Echo(payload) => echo_once(h, port, payload, 40000 + index)
+        Keepalive => {
+            keepalive_on(h) or {
+                out <- false
+                return
+            }
+            true
         }
+        Session(word) => session_once(h, word)
     }
-    out <- ""
+    out <- ok
 }
 
-fn session_worker(h: *ConnectionHandle, out: chan[str]) {
-    using ch = open_session_on(h) catch {
-        e => {
-            out <- error_name(e)
-            return
-        }
-    }
-    exec_on(ch.handle, "echo hello") catch {
-        e => {
-            out <- error_name(e)
-            return
-        }
-    }
-    let got = read_count_on(ch.handle, 6) catch {
-        e => {
-            out <- error_name(e)
-            return
-        }
-    }
-    out <- if slices.equal(got, bytes("hello\n")) { "" } else { "got {str(got)}" }
-}
-
-fn expect_all_empty(t: *testing.T, results: chan[str], count: i64, what: str) {
-    for i in 0..count {
-        let result = (<-results) ?? "channel closed"
-        testing.error_if(t, result != "", "{what}: {result}")
+fn random_job(mut r: rand.Rng) -> Job {
+    match rand.below(mut r, 3) {
+        0 => Job.Echo(random_payload(mut r, if rand.chance(mut r, 0.3) { 60000 } else { 2000 }))
+        1 => Job.Keepalive
+        _ => Job.Session(random_word(mut r, 10))
     }
 }
 
-fn test_handle_opens_direct_tcpip_channels_from_many_threads(t: *testing.T) {
+fn random_jobs(mut r: rand.Rng) -> Job[] {
+    var out: Job[] = []
+    for _ in 0..rand.between(mut r, 1, 10) {
+        out.push(random_job(mut r))
+    }
+    out
+}
+
+fn test_one_handle_serves_channels_and_keepalives_from_many_threads(t: *testing.T) {
     using echo = net.listen("127.0.0.1", 0) or panic("listen")
     spawn echo_loop(echo.handle)
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    let results = chan[str](workers)
-    for index in 0..workers {
-        spawn echo_worker(conn.handle, echo.handle.addr.port, index, results)
-    }
-    expect_all_empty(t, results, workers, "echo")
+    let port = echo.handle.addr.port
+    let _ = t.check_property(5, 461, random_jobs, fn(jobs: Job[]) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
+        let results = chan[bool](jobs.len)
+        for i, job in jobs {
+            spawn run_job(conn.handle, port, job, i, results)
+        }
+        var all = true
+        for _ in 0..jobs.len {
+            all = all && ((<-results) ?? false)
+        }
+        all
+    })
 }
 
-fn test_handle_serves_keepalives_and_sessions_from_other_threads(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    let results = chan[str](workers * 2)
-    for index in 0..workers {
-        spawn keepalive_worker(conn.handle, results)
-        spawn session_worker(conn.handle, results)
-    }
-    expect_all_empty(t, results, workers * 2, "mixed")
-}
-
-fn ended_handle() -> *ConnectionHandle {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    conn.handle
-}
-
-fn open_failure(h: *ConnectionHandle) -> str {
+fn open_failure(h: *ConnectionHandle) -> bool {
     using ch = direct_tcpip_on(h, "127.0.0.1", 9, "127.0.0.1", 1) catch {
-        e => return error_name(e)
+        e => return true
     }
-    ""
+    false
 }
 
-fn session_failure(h: *ConnectionHandle) -> str {
+fn session_failure(h: *ConnectionHandle) -> bool {
     using ch = open_session_on(h) catch {
-        e => return error_name(e)
+        e => return true
     }
-    ""
+    false
 }
 
-fn keepalive_failure(h: *ConnectionHandle) -> str {
+fn keepalive_failure(h: *ConnectionHandle) -> bool {
     keepalive_on(h) catch {
-        e => return error_name(e)
+        e => return true
     }
-    ""
+    false
 }
 
-fn test_handle_fails_after_the_connection_is_dropped(t: *testing.T) {
-    let h = ended_handle()
-    let opened = open_failure(h)
-    testing.error_if(t, opened == "", "direct-tcpip on a dropped connection must fail")
-    let session = session_failure(h)
-    testing.error_if(t, session == "", "session on a dropped connection must fail")
-    let alive = keepalive_failure(h)
-    testing.error_if(t, alive == "", "keepalive on a dropped connection must fail")
+fn exec_failure(conn: Connection) -> bool {
+    let _ = exec(conn, "echo late") catch {
+        e => return true
+    }
+    false
+}
+
+struct Drop {
+    by_client: bool
+    pending: i64
+    after: Job[]
+}
+
+fn read_ends(h: *ChannelHandle) -> bool {
+    let n = read_on(h, io.buffer(16)) catch {
+        e => return true
+    }
+    n == 0
+}
+
+fn reads_end_after_drop(conn: Connection, ends: net.ConnPair, d: Drop, count: i64) -> bool {
+    if count > 0 {
+        using ch = open_session(conn) or return false
+        exec_on(ch.handle, "upper") or return false
+        return reads_end_after_drop(conn, ends, d, count - 1) && read_ends(ch.handle)
+    }
+    if d.by_client {
+        disconnect_on(conn.handle)
+    } else {
+        net.shutdown_write(ends.second) or { return false }
+    }
+    true
+}
+
+fn test_a_dropped_connection_ends_pending_reads_and_fails_every_new_operation(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Drop { Drop { by_client: rand.chance(mut r, 0.5), pending: rand.between(mut r, 0, 3), after: random_jobs(mut r) } }
+    let _ = t.check_property(8, 462, gen, fn(d: Drop) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
+        if !reads_end_after_drop(conn, ends, d, d.pending) {
+            return false
+        }
+        for job in d.after {
+            let failed = match job {
+                Echo(payload) => open_failure(conn.handle)
+                Keepalive => keepalive_failure(conn.handle)
+                Session(word) => session_failure(conn.handle)
+            }
+            if !failed {
+                return false
+            }
+        }
+        exec_failure(conn)
+    })
 }

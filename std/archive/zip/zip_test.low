@@ -1,47 +1,54 @@
-import std/archive/zip
+import std/file
 import std/hash
 import std/io
+import std/process
+import std/rand
+import std/slices
 import std/testing
 import std/text
 
-struct Sink {
-    seen: u8[]
+enum Item {
+    Added(Entry, u8[])
+    Streamed(Entry, u8[], i64)
+    Folder(str)
+    Link(str, str)
 }
 
-fn error_name(e: io.Error) -> str {
-    match e {
-        Invalid => "Invalid"
-        _ => "other"
-    }
+struct Plan {
+    wide: bool
+    items: Item[]
 }
 
-fn sample(n: i64, seed: i64) -> u8[] {
-    var out = io.buffer(n)
-    var x = seed
-    for i in 0..n {
-        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
-        out[i] = if (i / 64) % 3 == 0 { u8((x >> 16) & 255) } else { u8(97 + (i % 26)) }
+fn random_data(mut r: rand.Rng) -> u8[] {
+    let size = rand.pick(mut r, [0, 1, 3, 100, 1000, 5000, 70000]) ?? 0
+    let repetitive = rand.chance(mut r, 0.5)
+    let out = io.buffer(size)
+    for i in 0..size {
+        out[i] = if repetitive { u8(97 + i % 7) } else { u8(rand.below(mut r, 256)) }
     }
     out
 }
 
-fn no_archive() -> zip.Archive {
-    zip.Archive { data: [], limits: zip.Limits {}, entries: [], comment: "" }
+fn random_method(mut r: rand.Rng) -> Method {
+    rand.pick(mut r, [Method.Stored, Method.Deflate, Method.Deflate, Method.Other(12)]) ?? Method.Deflate
 }
 
-fn no_bytes() -> u8[] {
-    []
+fn random_plan(mut r: rand.Rng) -> Plan {
+    var items: Item[] = []
+    for i in 0..rand.between(mut r, 0, 6) {
+        let name = "e{i}/{rand.pick(mut r, ["a.txt", "b", "é.bin"]) ?? "a"}"
+        let entry = Entry { name, method: random_method(mut r), mtime: rand.between(mut r, 0, 2147483647), mode: rand.pick(mut r, [0o600, 0o644, 0o755, 0o4755]) ?? 0o644 }
+        items.push(match rand.below(mut r, 4) {
+            0 => Item.Added(entry, random_data(mut r))
+            1 => Item.Streamed(entry, random_data(mut r), rand.pick(mut r, [1, 7, 4096, 100000]) ?? 7)
+            2 => Item.Folder("d{i}/")
+            _ => Item.Link("l{i}", "../t{rand.between(mut r, 0, 99)}")
+        })
+    }
+    Plan { wide: rand.chance(mut r, 0.3), items }
 }
 
-fn no_flags() -> str[] {
-    []
-}
-
-fn missing() -> zip.Entry {
-    zip.Entry { name: "" }
-}
-
-fn stream_in(ew: *zip.EntryWriter, data: u8[], piece: i64) ! io.Error {
+fn stream_in(ew: *EntryWriter, data: u8[], piece: i64) ! io.Error {
     var at = 0
     for at < data.len {
         let stop = if at + piece < data.len { at + piece } else { data.len }
@@ -50,208 +57,131 @@ fn stream_in(ew: *zip.EntryWriter, data: u8[], piece: i64) ! io.Error {
     }
 }
 
-fn build_mixed(deflated: u8[], stored: u8[]) -> u8[] ! io.Error {
-    let w = zip.writer()
-    w.add_file("first.txt", bytes("added before"), Deflate)?
-    let a = w.begin_entry(zip.Entry { name: "streamed/deflated.bin", mtime: 1700000000, mode: 0o600 })?
-    stream_in(a, deflated, 37)?
-    a.end_entry()?
-    let b = w.begin_entry(zip.Entry { name: "streamed/stored.bin", method: Stored })?
-    stream_in(b, stored, 1000)?
-    b.end_entry()?
-    w.add_dir("dir")?
-    w.add_file("dir/last.txt", bytes("added after"), Stored)?
+fn write_plan(w: *Writer, p: Plan) ! io.Error {
+    if p.wide {
+        w.force_zip64()
+    }
+    for item in p.items {
+        match item {
+            Added(e, data) => w.add(e, data)?
+            Streamed(e, data, piece) => {
+                let ew = w.begin_entry(e)?
+                stream_in(ew, data, piece)?
+                ew.end_entry()?
+            }
+            Folder(name) => w.add_dir(name)?
+            Link(name, target) => w.add_symlink(name, target)?
+        }
+    }
     w.finish()?
+}
+
+fn built(p: Plan) -> u8[] {
+    let w = writer()
+    write_plan(w, p) or { return [] }
     w.output()
 }
 
-fn test_streamed_entries_read_back_next_to_added_ones(t: *testing.T) {
-    let deflated = sample(100000, 1)
-    let stored = sample(30000, 2)
-    let out = build_mixed(deflated, stored) catch { e => testing.must(t, e, no_bytes()) }
-    let a = zip.open(out) catch { e => testing.must(t, e, no_archive()) }
-    t.equal(a.entries.len, 5)
-    t.equal_slice(a.read_entry("streamed/deflated.bin") catch { e => testing.must(t, e, no_bytes()) }, deflated)
-    t.equal_slice(a.read_entry("streamed/stored.bin") catch { e => testing.must(t, e, no_bytes()) }, stored)
-    t.equal_slice(a.read_entry("first.txt") catch { e => testing.must(t, e, no_bytes()) }, bytes("added before"))
-    t.equal_slice(a.read_entry("dir/last.txt") catch { e => testing.must(t, e, no_bytes()) }, bytes("added after"))
-    let d = a.find("streamed/deflated.bin") ?? missing()
-    t.equal(d.flags & 8, 8)
-    t.equal(d.size, deflated.len)
-    t.is_true(d.compressed < deflated.len)
-    t.equal(d.mode, 0o600)
-    t.equal(d.mtime, 1700000000)
-    let s = a.find("streamed/stored.bin") ?? missing()
-    t.equal(s.flags & 8, 8)
-    t.equal(s.compressed, stored.len)
-    let plain = a.find("first.txt") ?? missing()
-    t.equal(plain.flags & 8, 0)
+struct Expected {
+    name: str
+    kind: Kind
+    data: u8[]
+    mode: i64
+    mtime: i64
+    streamed: bool
 }
 
-fn build_empty() -> u8[] ! io.Error {
-    let w = zip.writer()
-    let a = w.begin_entry(zip.Entry { name: "empty-deflated" })?
-    a.end_entry()?
-    let b = w.begin_entry(zip.Entry { name: "empty-stored", method: Stored })?
-    b.write_entry(no_bytes())?
-    b.end_entry()?
-    w.finish()?
-    w.output()
+fn expected(p: Plan) -> Expected[] {
+    var out: Expected[] = []
+    for item in p.items {
+        out.push(match item {
+            Added(e, data) => Expected { name: e.name, kind: Kind.File, data, mode: e.mode, mtime: e.mtime, streamed: false }
+            Streamed(e, data, _) => Expected { name: e.name, kind: Kind.File, data, mode: e.mode, mtime: e.mtime, streamed: true }
+            Folder(name) => Expected { name, kind: Kind.Dir, data: [], mode: 0o755, mtime: 0, streamed: false }
+            Link(name, target) => Expected { name, kind: Kind.Symlink, data: bytes(target), mode: 0o777, mtime: 0, streamed: false }
+        })
+    }
+    out
 }
 
-fn test_an_empty_streamed_entry_reads_back_empty(t: *testing.T) {
-    let out = build_empty() catch { e => testing.must(t, e, no_bytes()) }
-    let a = zip.open(out) catch { e => testing.must(t, e, no_archive()) }
-    t.equal(a.entries.len, 2)
-    t.equal(a.read_entry("empty-deflated") catch { e => testing.must(t, e, bytes("x")) }.len, 0)
-    t.equal(a.read_entry("empty-stored") catch { e => testing.must(t, e, bytes("x")) }.len, 0)
-}
-
-fn build_wide(data: u8[]) -> u8[] ! io.Error {
-    let w = zip.writer()
-    w.force_zip64()
-    let a = w.begin_entry(zip.Entry { name: "wide.bin" })?
-    stream_in(a, data, 4096)?
-    a.end_entry()?
-    let b = w.begin_entry(zip.Entry { name: "wide-stored.bin", method: Stored })?
-    stream_in(b, data, 4096)?
-    b.end_entry()?
-    w.finish()?
-    w.output()
-}
-
-fn test_a_forced_zip64_streamed_entry_reads_back(t: *testing.T) {
-    let data = sample(50000, 3)
-    let out = build_wide(data) catch { e => testing.must(t, e, no_bytes()) }
-    t.equal(io.le16(out, 4), 45)
-    t.equal(io.le32(out, 18), 0xFFFFFFFF)
-    t.equal(io.le32(out, 22), 0xFFFFFFFF)
-    let a = zip.open(out) catch { e => testing.must(t, e, no_archive()) }
-    t.equal(a.entries.len, 2)
-    t.equal_slice(a.read_entry("wide.bin") catch { e => testing.must(t, e, no_bytes()) }, data)
-    t.equal_slice(a.read_entry("wide-stored.bin") catch { e => testing.must(t, e, no_bytes()) }, data)
-    let e = a.find("wide.bin") ?? missing()
-    t.equal(e.size, data.len)
-    t.equal(e.flags & 8, 8)
-    t.equal(io.le32(out, e.offset + 18), 0xFFFFFFFF)
-    t.is_true(io.le16(out, e.offset + 28) >= 20)
+fn descriptor_matches(out: u8[], e: Entry, data: u8[]) -> bool {
     let at = e.offset + 30 + io.le16(out, e.offset + 26) + io.le16(out, e.offset + 28) + e.compressed
-    t.equal(io.le32(out, at), 0x08074b50)
-    t.equal(io.le32(out, at + 4), e.crc)
-    t.equal(io.le64(out, at + 8), e.compressed)
-    t.equal(io.le64(out, at + 16), e.size)
-    t.equal(io.le32(out, at + 24), 0x04034b50)
-}
-
-fn build_narrow() -> u8[] ! io.Error {
-    let w = zip.writer()
-    let ew = w.begin_entry(zip.Entry { name: "a", method: Stored })?
-    ew.write_entry(bytes("abc"))?
-    ew.end_entry()?
-    w.finish()?
-    w.output()
-}
-
-fn test_a_narrow_streamed_entry_has_a_four_byte_descriptor(t: *testing.T) {
-    let out = build_narrow() catch { e => testing.must(t, e, no_bytes()) }
-    t.equal(io.le16(out, 4), 20)
-    t.equal(io.le16(out, 6) & 8, 8)
-    t.equal(io.le32(out, 14), 0)
-    t.equal(io.le32(out, 18), 0)
-    t.equal(io.le32(out, 22), 0)
-    let at = 30 + io.le16(out, 26) + io.le16(out, 28) + 3
-    t.equal(io.le32(out, at), 0x08074b50)
-    t.equal(io.le32(out, at + 4), i64(hash.crc32(bytes("abc"))))
-    t.equal(io.le32(out, at + 8), 3)
-    t.equal(io.le32(out, at + 12), 3)
-    t.equal(io.le32(out, at + 16), 0x02014b50)
-}
-
-fn begin_outcome(w: *zip.Writer, e: zip.Entry) -> str {
-    let _ = w.begin_entry(e) catch {
-        err => return error_name(err)
+    let crc = i64(hash.crc32(data))
+    if io.le32(out, at) != 0x08074b50 || io.le32(out, at + 4) != crc {
+        return false
     }
-    "ok"
-}
-
-fn add_outcome(w: *zip.Writer) -> str {
-    w.add_file("other", bytes("x"), Stored) catch {
-        err => return error_name(err)
+    if io.le16(out, e.offset + 4) >= 45 {
+        io.le64(out, at + 8) == e.compressed && io.le64(out, at + 16) == data.len
+    } else {
+        io.le32(out, at + 8) == e.compressed && io.le32(out, at + 12) == data.len
     }
-    "ok"
 }
 
-fn dir_outcome(w: *zip.Writer) -> str {
-    w.add_dir("other") catch {
-        err => return error_name(err)
+fn entry_matches(a: Archive, out: u8[], e: Entry, x: Expected) -> bool {
+    let data = a.read_entry(x.name) or { return false }
+    let found = a.find(x.name) ?? return false
+    let local = io.le32(out, e.offset) == 0x04034b50 && found.offset == e.offset
+    let streamed = (e.flags & 8 != 0) == x.streamed && (!x.streamed || descriptor_matches(out, e, x.data))
+    let stored_plain = match e.method {
+        Stored => e.compressed == e.size
+        Deflate => true
+        Other(_) => false
     }
-    "ok"
+    e.name == x.name && e.kind == x.kind && slices.equal(data, x.data) && e.size == x.data.len && e.crc == i64(hash.crc32(x.data)) && e.mode == x.mode && e.mtime == x.mtime && local && streamed && stored_plain
 }
 
-fn symlink_outcome(w: *zip.Writer) -> str {
-    w.add_symlink("other", "target") catch {
-        err => return error_name(err)
+fn test_an_archive_reads_back_every_entry_the_writer_added(t: *testing.T) {
+    let _ = t.check_property(150, 151, random_plan, fn(p: Plan) -> bool {
+        let out = built(p)
+        let a = open(out) or { return false }
+        let want = expected(p)
+        if a.entries.len != want.len || a.comment != "" {
+            return false
+        }
+        for i, e in a.entries {
+            if !entry_matches(a, out, e, want[i]) {
+                return false
+            }
+        }
+        true
+    })
+}
+
+fn test_a_forced_writer_marks_every_entry_zip64(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Plan {
+        var p = random_plan(mut r)
+        p.wide = true
+        p
     }
-    "ok"
+    let _ = t.check_property(60, 152, gen, fn(p: Plan) -> bool {
+        let out = built(p)
+        let a = open(out) or { return false }
+        for e in a.entries {
+            if io.le16(out, e.offset + 4) != 45 || io.le16(out, e.offset + 28) < 20 {
+                return false
+            }
+            if e.flags & 8 != 0 && (io.le32(out, e.offset + 18) != 0xFFFFFFFF || io.le32(out, e.offset + 22) != 0xFFFFFFFF) {
+                return false
+            }
+        }
+        let tail = out.len - 22
+        io.le32(out, tail) == 0x06054b50 && io.le32(out, tail - 20) == 0x07064b50
+    })
 }
 
-fn finish_outcome(w: *zip.Writer) -> str {
-    w.finish() catch {
-        err => return error_name(err)
-    }
-    "ok"
+fn test_a_narrow_streamed_entry_zeroes_its_header_sizes(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> u8[] { random_data(mut r) }
+    let _ = t.check_property(60, 153, gen, fn(data: u8[]) -> bool {
+        let p = Plan { wide: false, items: [Item.Streamed(Entry { name: "a", method: Method.Stored }, data, 9)] }
+        let out = built(p)
+        let at = 30 + io.le16(out, 26) + io.le16(out, 28) + data.len
+        io.le16(out, 4) == 20 && io.le16(out, 6) & 8 == 8 && io.le32(out, 14) == 0 && io.le32(out, 18) == 0 && io.le32(out, 22) == 0 && io.le32(out, at) == 0x08074b50 && io.le32(out, at + 4) == i64(hash.crc32(data)) && io.le32(out, at + 8) == data.len && io.le32(out, at + 12) == data.len && io.le32(out, at + 16) == 0x02014b50
+    })
 }
 
-fn write_outcome(ew: *zip.EntryWriter) -> str {
-    ew.write_entry(bytes("x")) catch {
-        err => return error_name(err)
-    }
-    "ok"
-}
-
-fn end_outcome(ew: *zip.EntryWriter) -> str {
-    ew.end_entry() catch {
-        err => return error_name(err)
-    }
-    "ok"
-}
-
-fn while_open() -> str[] {
-    let w = zip.writer()
-    let ew = w.begin_entry(zip.Entry { name: "open" }) catch {
-        e => return [error_name(e)]
-    }
-    let during = [add_outcome(w), dir_outcome(w), symlink_outcome(w), begin_outcome(w, zip.Entry { name: "second" }), finish_outcome(w)]
-    let ended = end_outcome(ew)
-    let after = [add_outcome(w), finish_outcome(w), begin_outcome(w, zip.Entry { name: "late" })]
-    [during[0], during[1], during[2], during[3], during[4], ended, after[0], after[1], after[2]]
-}
-
-fn test_an_open_entry_blocks_every_other_write(t: *testing.T) {
-    t.equal_slice(while_open(), ["Invalid", "Invalid", "Invalid", "Invalid", "Invalid", "ok", "ok", "ok", "Invalid"])
-}
-
-fn after_end() -> str[] {
-    let w = zip.writer()
-    let ew = w.begin_entry(zip.Entry { name: "done" }) catch {
-        e => return [error_name(e)]
-    }
-    let first = end_outcome(ew)
-    [first, write_outcome(ew), end_outcome(ew)]
-}
-
-fn test_an_ended_entry_rejects_more_calls(t: *testing.T) {
-    t.equal_slice(after_end(), ["ok", "Invalid", "Invalid"])
-}
-
-fn test_only_a_file_entry_streams(t: *testing.T) {
-    let w = zip.writer()
-    t.equal(begin_outcome(w, zip.Entry { name: "d", kind: Dir }), "Invalid")
-    t.equal(begin_outcome(w, zip.Entry { name: "l", kind: Symlink }), "Invalid")
-    t.equal(begin_outcome(w, zip.Entry { name: "" }), "Invalid")
-    t.equal(add_outcome(w), "ok")
-    t.equal(finish_outcome(w), "ok")
-    t.equal(begin_outcome(w, zip.Entry { name: "after-finish" }), "Invalid")
+struct Sink {
+    seen: u8[]
+    sizes: i64[]
 }
 
 fn recording(sink: *Sink) -> io.Stream {
@@ -265,31 +195,190 @@ fn recording(sink: *Sink) -> io.Stream {
     }
 }
 
-fn stream_to_sink(sink: *Sink, deflated: u8[], stored: u8[]) -> str[] ! io.Error {
-    let w = zip.stream_writer(recording(sink))
-    let a = w.begin_entry(zip.Entry { name: "stored.bin", method: Stored })?
-    let after_header = sink.seen.len
-    stream_in(a, stored, 4096)?
-    let stored_before_end = sink.seen.len - after_header
-    a.end_entry()?
-    let b = w.begin_entry(zip.Entry { name: "deflated.bin" })?
-    let deflated_start = sink.seen.len
-    stream_in(b, deflated, 4096)?
-    let deflated_before_end = sink.seen.len - deflated_start
-    b.end_entry()?
-    w.finish()?
-    ["{stored_before_end == stored.len}", "{deflated_before_end > 20000}", "{w.output().len}"]
+fn test_a_stream_writer_sends_the_bytes_the_buffered_writer_keeps(t: *testing.T) {
+    let _ = t.check_property(80, 154, random_plan, fn(p: Plan) -> bool {
+        let sink = new(Sink { seen: [], sizes: [] })
+        let w = stream_writer(recording(sink))
+        write_plan(w, p) or { return false }
+        slices.equal(sink.seen, built(p)) && w.output().len == 0
+    })
 }
 
-fn test_a_stream_writer_receives_entry_bytes_before_the_entry_ends(t: *testing.T) {
-    let stored = sample(50000, 4)
-    let deflated = sample(400000, 5)
-    let sink = new(Sink { seen: [] })
-    let seen = stream_to_sink(sink, deflated, stored) catch { e => testing.must(t, e, no_flags()) }
-    t.equal_slice(seen, ["true", "true", "0"])
-    let a = zip.open(sink.seen) catch { e => testing.must(t, e, no_archive()) }
-    t.equal_slice(a.read_entry("stored.bin") catch { e => testing.must(t, e, no_bytes()) }, stored)
-    t.equal_slice(a.read_entry("deflated.bin") catch { e => testing.must(t, e, no_bytes()) }, deflated)
+fn test_stored_pieces_reach_the_sink_before_the_entry_ends(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> u8[][] {
+        var pieces: u8[][] = []
+        for _ in 0..rand.between(mut r, 1, 6) {
+            pieces.push(random_data(mut r))
+        }
+        pieces
+    }
+    let _ = t.check_property(80, 155, gen, fn(pieces: u8[][]) -> bool {
+        let sink = new(Sink { seen: [], sizes: [] })
+        let w = stream_writer(recording(sink))
+        let ew = w.begin_entry(Entry { name: "s", method: Method.Stored }) or { return false }
+        for piece in pieces {
+            let before = sink.seen.len
+            ew.write_entry(piece) or { return false }
+            if sink.seen.len - before != piece.len {
+                return false
+            }
+        }
+        ew.end_entry() or { return false }
+        w.finish() or { return false }
+        let a = open(sink.seen) or { return false }
+        slices.equal(a.read_entry("s") or [u8(0)], slices.flatten(pieces))
+    })
+}
+
+enum Call {
+    Begin(i64)
+    Write
+    End
+    AddFile
+    AddDir
+    AddLink
+    Finish
+}
+
+fn random_call(mut r: rand.Rng) -> Call {
+    match rand.below(mut r, 7) {
+        0 => Call.Begin(rand.below(mut r, 5))
+        1 => Call.Write
+        2 => Call.End
+        3 => Call.AddFile
+        4 => Call.AddDir
+        5 => Call.AddLink
+        _ => Call.Finish
+    }
+}
+
+fn write_outcome(ew: *EntryWriter, chunk: u8[]) -> str {
+    ew.write_entry(chunk) catch { e => return error_name(e) }
+    "ok"
+}
+
+fn end_outcome(ew: *EntryWriter) -> str {
+    ew.end_entry() catch { e => return error_name(e) }
+    "ok"
+}
+
+fn finish_outcome(w: *Writer) -> str {
+    w.finish() catch { e => return error_name(e) }
+    "ok"
+}
+
+fn error_name(e: io.Error) -> str {
+    match e {
+        Invalid => "Invalid"
+        _ => "other"
+    }
+}
+
+fn add_outcome(w: *Writer, call: Call) -> str {
+    match call {
+        AddFile => w.add_file("f", bytes("x"), Method.Stored) catch { e => return error_name(e) }
+        AddDir => w.add_dir("d/") catch { e => return error_name(e) }
+        _ => w.add_symlink("l", "t") catch { e => return error_name(e) }
+    }
+    "ok"
+}
+
+fn begin_outcome(w: *Writer, which: i64) -> *EntryWriter? {
+    let e = match which {
+        0 => Entry { name: "d", kind: Kind.Dir }
+        1 => Entry { name: "l", kind: Kind.Symlink }
+        2 => Entry { name: "" }
+        3 => Entry { name: "n\0ul" }
+        _ => Entry { name: "f", method: Method.Stored }
+    }
+    w.begin_entry(e) or none
+}
+
+struct Protocol {
+    open: bool = false
+    finished: bool = false
+    entries: i64 = 0
+}
+
+fn test_the_writer_protocol_follows_a_state_model(t: *testing.T) {
+    let _ = t.check_commands(500, 156, 14, random_call, fn(calls: Call[]) -> bool {
+        let w = writer()
+        var current: *EntryWriter? = none
+        var m = Protocol {}
+        var ended = false
+        for call in calls {
+            match call {
+                Begin(which) => {
+                    let got = begin_outcome(w, which)
+                    let allowed = which == 4 && !m.open && !m.finished
+                    match got {
+                        some(ew) => {
+                            if !allowed {
+                                return false
+                            }
+                            current = ew
+                            m.open = true
+                            ended = false
+                        }
+                        none => {
+                            if allowed {
+                                return false
+                            }
+                        }
+                    }
+                }
+                Write => {
+                    match current {
+                        some(ew) => {
+                            if write_outcome(ew, bytes("xy")) != (if ended { "Invalid" } else { "ok" }) {
+                                return false
+                            }
+                        }
+                        none => {}
+                    }
+                }
+                End => {
+                    match current {
+                        some(ew) => {
+                            if end_outcome(ew) != (if ended { "Invalid" } else { "ok" }) {
+                                return false
+                            }
+                            if !ended {
+                                m.entries += 1
+                            }
+                            ended = true
+                            m.open = false
+                        }
+                        none => {}
+                    }
+                }
+                Finish => {
+                    if finish_outcome(w) != (if m.open { "Invalid" } else { "ok" }) {
+                        return false
+                    }
+                    if !m.open {
+                        m.finished = true
+                    }
+                }
+                _ => {
+                    let got = add_outcome(w, call)
+                    let allowed = !m.open && !m.finished
+                    if (got == "ok") != allowed {
+                        return false
+                    }
+                    if allowed {
+                        m.entries += 1
+                    }
+                }
+            }
+        }
+        if m.open {
+            return true
+        }
+        w.finish() or { return false }
+        let a = open(w.output()) or { return false }
+        a.entries.len == m.entries
+    })
 }
 
 struct Budget {
@@ -310,23 +399,98 @@ fn limited(budget: *Budget) -> io.Stream {
     }
 }
 
-fn abandoned() -> str[] {
-    let budget = new(Budget { left: 100 })
-    let w = zip.stream_writer(limited(budget))
-    let ew = w.begin_entry(zip.Entry { name: "x", method: Stored }) catch {
-        e => return [error_name(e)]
-    }
-    let failed = write_outcome_of(ew, bytes(text.repeat("y", 200)))
-    [failed, write_outcome(ew), end_outcome(ew), add_outcome(w), finish_outcome(w)]
+fn test_a_failed_sink_write_abandons_the_entry_and_the_writer(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 40, 300), rand.between(mut r, 301, 2000)] }
+    let _ = t.check_property(200, 157, gen, fn(sizes: i64[]) -> bool {
+        let budget = new(Budget { left: sizes[0] })
+        let w = stream_writer(limited(budget))
+        let ew = w.begin_entry(Entry { name: "x", method: Method.Stored }) or { return true }
+        write_outcome(ew, io.buffer(sizes[1])) == "other" && write_outcome(ew, [u8(1)]) == "Invalid" && end_outcome(ew) == "Invalid" && add_outcome(w, Call.AddFile) == "Invalid" && finish_outcome(w) == "Invalid"
+    })
 }
 
-fn write_outcome_of(ew: *zip.EntryWriter, chunk: u8[]) -> str {
-    ew.write_entry(chunk) catch {
-        err => return error_name(err)
+fn test_opening_mutated_archives_never_panics_and_reads_check_their_crc(t: *testing.T) {
+    var r = rand.seeded(158)
+    var seeds: u8[][] = []
+    for _ in 0..8 {
+        var p = random_plan(mut r)
+        p.items = slices.filter(p.items, fn(i) {
+            match i {
+                Added(_, data) => data.len < 2000
+                Streamed(_, data, _) => data.len < 2000
+                _ => true
+            }
+        })
+        seeds.push(built(p))
     }
-    "ok"
+    let _ = t.check_bytes(3000, 159, 6000, seeds, fn(data: u8[]) -> bool {
+        let a = open_with(data, Limits { entry: 1 << 20, total: 1 << 22 }) or { return true }
+        for e in a.entries {
+            let body = read(a, e) or { continue }
+            if i64(hash.crc32(body)) != e.crc || body.len != e.size {
+                return false
+            }
+        }
+        true
+    })
 }
 
-fn test_a_failed_write_abandons_the_entry(t: *testing.T) {
-    t.equal_slice(abandoned(), ["other", "Invalid", "Invalid", "Invalid", "Invalid"])
+fn python_listing(path: str) -> str {
+    let script = "import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1])\nfor i in z.infolist():\n    print(i.filename, i.file_size, i.CRC, z.read(i).hex())\n"
+    let ran = process.run(process.Command { program: "python3", args: ["-I", "-c", script, path], stdout: process.Stdio.Piped }, []) or { return "python failed" }
+    str(ran.stdout)
+}
+
+fn hex_of(data: u8[]) -> str {
+    var out: u8[] = []
+    for b in data {
+        text.append_hex(mut out, i64(b), 2, false)
+    }
+    str(out)
+}
+
+struct Count {
+    n: i64 = 0
+}
+
+fn test_python_zipfile_reads_what_the_writer_wrote(t: *testing.T) {
+    if (process.find("python3") ?? "") == "" {
+        t.skip("python3 is not installed")
+    }
+    let dir = file.temp_dir("zip-python") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let round = new(Count {})
+    let _ = t.check_property(12, 160, random_plan, fn(p: Plan) -> bool {
+        round.n += 1
+        let path = "{dir}/a{round.n}.zip"
+        file.write_file(path, built(p)) or { return false }
+        var want = ""
+        for x in expected(p) {
+            want = "{want}{x.name} {x.data.len} {hash.crc32(x.data)} {hex_of(x.data)}\n"
+        }
+        python_listing(path) == want
+    })
+}
+
+fn test_extract_writes_each_entry_below_the_directory(t: *testing.T) {
+    let dir = file.temp_dir("zip-extract") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let round = new(Count {})
+    let _ = t.check_property(40, 161, random_plan, fn(p: Plan) -> bool {
+        round.n += 1
+        let root = "{dir}/x{round.n}"
+        extract(built(p), root) or { return false }
+        for x in expected(p) {
+            let path = "{root}/{x.name}"
+            let ok = match x.kind {
+                File => slices.equal(file.read_file(path) or [u8(0)], x.data) && ((file.stat(path) or { return false }).mode & 0o700) == (x.mode & 0o700)
+                Dir => file.is_dir(path)
+                Symlink => (file.readlink(path) or "?") == str(x.data)
+            }
+            if !ok {
+                return false
+            }
+        }
+        true
+    })
 }

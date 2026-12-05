@@ -3,9 +3,12 @@ import std/crypto/x509
 import std/file
 import std/io
 import std/net
+import std/rand
+import std/slices
 import std/ssh
 import std/ssh/key
 import std/testing
+import std/text
 
 fn error_name(e: Error) -> str {
     match e {
@@ -21,436 +24,1592 @@ fn error_name(e: Error) -> str {
     }
 }
 
-fn pattern(n: i64, seed: i64) -> u8[] {
-    var out = io.buffer(n)
-    var state = seed * 2654435761 + 12345
-    for i in 0..n {
-        state = (state * 6364136223846793005 + 1442695040888963407) & 0x7FFFFFFFFFFFFFFF
+fn serve_in(stream: io.Stream, root: str) {
+    serve(stream, root) or {}
+}
+
+fn random_payload(mut r: rand.Rng, longest: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, longest) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn large_payload(mut r: rand.Rng, size: i64) -> u8[] {
+    var out = io.buffer(size)
+    var state = rand.next(mut r)
+    for i in 0..size {
+        state = state * 6364136223846793005 + 1442695040888963407
         out[i] = u8((state >> 33) & 0xFF)
     }
     out
 }
 
-fn same(a: u8[], b: u8[]) -> bool {
-    str(a) == str(b)
+enum Node {
+    Folder
+    Bytes(id: i64)
+    Pointer(target: str)
 }
 
-fn serve_in(stream: io.Stream, root: str) {
-    serve(stream, root) or {}
+enum Look {
+    Absent
+    Blocked
+    Present(node: Node)
 }
 
-fn expect_failure(t: *testing.T, what: str, wanted: str, failed: str) {
-    testing.error_if(t, failed != wanted, "{what}: wanted {wanted}, got {failed}")
+struct Tree {
+    nodes: [str: Node]
+    contents: [i64: u8[]]
+    next: i64
 }
 
-fn open_failure(c: *Session, path: str, flags: OpenFlags) -> str {
-    using f = open_file(c, path, flags, Attrs {}) catch {
-        e => return error_name(e)
+struct Place {
+    path: str
+    failure: str
+}
+
+fn parts_of(path: str) -> str[] {
+    slices.filter(text.split(path, '/'), fn(p) { p != "" && p != "." })
+}
+
+fn parent_path(p: str) -> str {
+    let at = text.last_index_byte(p, '/')
+    if at < 0 { "" } else { p[..at] }
+}
+
+fn child_of(parent: str, name: str) -> str {
+    if parent == "" { name } else { "{parent}/{name}" }
+}
+
+fn look(t: *Tree, path: str) -> Look {
+    if path == "" {
+        return Look.Present(Node.Folder)
     }
-    ""
-}
-
-fn stat_failure(c: *Session, path: str) -> str {
-    let _ = stat(c, path) catch {
-        e => return error_name(e)
+    let parts = text.split(path, '/')
+    var prefix = ""
+    for i, part in parts {
+        prefix = child_of(prefix, part)
+        let node = t.nodes[prefix] ?? return Look.Absent
+        if i == parts.len - 1 {
+            return Look.Present(node)
+        }
+        match node {
+            Folder => {}
+            _ => return Look.Blocked
+        }
     }
-    ""
+    Look.Absent
 }
 
-fn read_failure(c: *Session, path: str) -> str {
-    let _ = read_file(c, path) catch {
-        e => return error_name(e)
+fn place(t: *Tree, path: str, follow: bool) -> Place {
+    var pending = parts_of(path)
+    var done: str[] = []
+    var hops = 0
+    var i = 0
+    for i < pending.len {
+        let part = pending[i]
+        i += 1
+        if part == ".." {
+            if done.len > 0 {
+                let _ = done.pop()
+            }
+            continue
+        }
+        if i == pending.len && !follow {
+            done.push(part)
+            continue
+        }
+        var candidate = slices.clone(done)
+        candidate.push(part)
+        match look(t, text.join(candidate, "/")) {
+            Absent => done.push(part)
+            Blocked => return Place { path: "", failure: "Failure" }
+            Present(node) => {
+                match node {
+                    Pointer(target) => {
+                        hops += 1
+                        if hops > 40 {
+                            return Place { path: "", failure: "Failure" }
+                        }
+                        if text.starts_with(target, "/") {
+                            done = []
+                        }
+                        pending = slices.concat(parts_of(target), pending[i..])
+                        i = 0
+                    }
+                    _ => done.push(part)
+                }
+            }
+        }
     }
-    ""
+    Place { path: text.join(done, "/"), failure: "" }
 }
 
-fn rmdir_failure(c: *Session, path: str) -> str {
-    rmdir(c, path) catch {
-        e => return error_name(e)
+fn parent_failure(t: *Tree, path: str) -> str {
+    match look(t, parent_path(path)) {
+        Present(node) => match node {
+            Folder => ""
+            _ => "Failure"
+        }
+        Absent => "NotFound"
+        Blocked => "Failure"
     }
-    ""
 }
 
-fn remove_failure(c: *Session, path: str) -> str {
-    remove(c, path) catch {
-        e => return error_name(e)
+fn is_folder(l: Look) -> bool {
+    match l {
+        Present(node) => match node {
+            Folder => true
+            _ => false
+        }
+        _ => false
     }
-    ""
 }
 
-fn rename_failure(c: *Session, from: str, to: str) -> str {
-    rename(c, from, to) catch {
-        e => return error_name(e)
+fn is_present(l: Look) -> bool {
+    match l {
+        Present(_) => true
+        _ => false
     }
-    ""
 }
 
-fn symlink_failure(c: *Session, target: str, link: str) -> str {
-    symlink(c, target, link) catch {
-        e => return error_name(e)
+fn has_children(t: *Tree, path: str) -> bool {
+    for k, _ in t.nodes {
+        if parent_path(k) == path && k != path {
+            return true
+        }
     }
-    ""
+    false
 }
 
-fn list_failure(c: *Session, path: str) -> str {
-    let _ = list(c, path) catch {
-        e => return error_name(e)
+fn create_file(t: *Tree, path: str, body: u8[]) {
+    t.next += 1
+    t.contents[t.next] = body
+    t.nodes[path] = Node.Bytes(t.next)
+}
+
+fn kind_line(t: *Tree, n: Node) -> str {
+    match n {
+        Folder => "dir"
+        Bytes(id) => "file {(t.contents[id] ?? []).len}"
+        Pointer(_) => "link"
     }
-    ""
 }
 
-fn write_failure(c: *Session, path: str) -> str {
-    write_file(c, path, bytes("overwritten"), 0o644) catch {
-        e => return error_name(e)
+fn written_at(before: u8[], offset: i64, body: u8[]) -> u8[] {
+    var out = slices.clone(before)
+    for out.len < offset + body.len {
+        out.push(0)
     }
-    ""
-}
-
-fn names_of(entries: Entry[]) -> str {
-    var out = ""
-    for e in entries {
-        out = "{out}{e.name},"
+    for i, b in body {
+        out[offset + i] = b
     }
     out
 }
 
-fn test_files_round_trip(t: *testing.T) {
-    let root = file.temp_dir("sftp-files") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    write_file(c, "hello.txt", bytes("hello world"), 0o640) or panic("write_file")
-    let back = read_file(c, "hello.txt") or panic("read_file")
-    testing.error_if(t, str(back) != "hello world", "read back {str(back)}")
-    let on_disk = file.read_text("{root}/hello.txt") or panic("disk")
-    testing.error_if(t, on_disk != "hello world", "server file holds {on_disk}")
-    let info = stat(c, "hello.txt") or panic("stat")
-    testing.error_if(t, info.size != 11, "size {info.size ?? -1}")
-    testing.error_if(t, !is_regular(info), "hello.txt must be a regular file")
-    file.remove_all(root) or panic("remove")
+fn resized(before: u8[], size: i64) -> u8[] {
+    if size <= before.len {
+        return slices.clone(before[..size])
+    }
+    written_at(before, size, [])
 }
 
-fn test_large_transfer_is_pipelined_and_exact(t: *testing.T) {
-    let root = file.temp_dir("sftp-large") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    let size = 5 * 1024 * 1024 + 123
-    let data = pattern(size, 7)
-    using out = open_file(c, "big.bin", OpenFlags { write: true, create: true, truncate: true }, Attrs { permissions: 0o644 }) or panic("open")
-    var at = 0
-    for at < size {
-        var end = at + 100000
-        if end > size {
-            end = size
+enum Use {
+    Put(path: str, body: u8[])
+    Append(path: str, body: u8[])
+    Exclusive(path: str)
+    Fetch(path: str)
+    MakeDir(path: str)
+    RemoveDir(path: str)
+    Delete(path: str)
+    Move(from: str, to: str, replace: bool)
+    Link(target: str, at: str)
+    HardLink(existing: str, at: str)
+    ReadLink(path: str)
+    Inspect(path: str, follow: bool)
+    Listing(path: str)
+    Canonical(path: str)
+    Resize(path: str, size: i64)
+}
+
+fn model_put(t: *Tree, path: str, body: u8[]) -> str {
+    let p = place(t, path, true)
+    if p.failure != "" {
+        return p.failure
+    }
+    match look(t, p.path) {
+        Present(node) => match node {
+            Bytes(id) => {
+                t.contents[id] = body
+                "ok"
+            }
+            _ => "Failure"
         }
-        write(out, data[at..end]) or panic("write")
-        at = end
-    }
-    close(out) or panic("close")
-    let stored = file.read_file("{root}/big.bin") or panic("disk read")
-    testing.error_if(t, stored.len != size, "stored {stored.len} bytes")
-    testing.error_if(t, !same(stored, data), "stored bytes differ")
-    using input = open_file(c, "big.bin", OpenFlags { read: true }, Attrs {}) or panic("open read")
-    var all: u8[] = []
-    let buf = io.buffer(70000)
-    for {
-        let n = read(input, buf) or panic("read")
-        if n == 0 {
-            break
+        Absent => {
+            let why = parent_failure(t, p.path)
+            if why != "" {
+                return why
+            }
+            create_file(t, p.path, body)
+            "ok"
         }
-        io.append(mut all, buf[..n])
+        Blocked => "Failure"
     }
-    testing.error_if(t, !same(all, data), "sequential read differs ({all.len} bytes)")
-    let window = io.buffer(5000)
-    let n = read_at(input, 3000000, window) or panic("read_at")
-    testing.error_if(t, !same(window[..n], data[3000000..3000000 + n]), "random read differs")
-    seek(input, 4000000) or panic("seek")
-    let tail = io.buffer(1000)
-    let m = read(input, tail) or panic("read after seek")
-    testing.error_if(t, !same(tail[..m], data[4000000..4000000 + m]), "read after seek differs")
-    file.remove_all(root) or panic("remove")
 }
 
-fn test_stream_view_copies_files(t: *testing.T) {
-    let root = file.temp_dir("sftp-stream") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    let data = pattern(300000, 3)
-    using out = open_file(c, "copy.bin", OpenFlags { write: true, create: true, truncate: true }, Attrs {}) or panic("open")
-    let sink = stream(out)
-    io.write_all(sink, data) or panic("write_all")
-    close(out) or panic("close")
-    using input = open_file(c, "copy.bin", OpenFlags { read: true }, Attrs {}) or panic("open read")
-    let source = io.reader(stream(input))
-    let got = io.read_exact(source, data.len) or panic("read_exact")
-    testing.error_if(t, !same(got, data), "stream copy differs")
-    file.remove_all(root) or panic("remove")
+fn model_append(t: *Tree, path: str, body: u8[]) -> str {
+    let p = place(t, path, true)
+    if p.failure != "" {
+        return p.failure
+    }
+    match look(t, p.path) {
+        Present(node) => match node {
+            Bytes(id) => {
+                t.contents[id] = slices.concat(t.contents[id] ?? [], body)
+                "ok"
+            }
+            _ => "Failure"
+        }
+        _ => "NotFound"
+    }
 }
 
-fn test_directories_and_names(t: *testing.T) {
-    let root = file.temp_dir("sftp-dirs") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    mkdir(c, "sub", 0o755) or panic("mkdir")
-    write_file(c, "sub/b.txt", bytes("b"), 0o644) or panic("b")
-    write_file(c, "sub/a.txt", bytes("a"), 0o644) or panic("a")
-    write_file(c, "sub/c.txt", bytes("c"), 0o644) or panic("c")
-    let listed = list(c, "sub") or panic("list")
-    testing.error_if(t, names_of(listed) != "a.txt,b.txt,c.txt,", "listing {names_of(listed)}")
-    for e in listed {
-        testing.error_if(t, !is_regular(e.attrs), "{e.name} must be regular")
+fn model_exclusive(t: *Tree, path: str) -> str {
+    let p = place(t, path, true)
+    if p.failure != "" {
+        return p.failure
     }
-    let top = list(c, ".") or panic("list root")
-    testing.error_if(t, names_of(top) != "sub,", "root listing {names_of(top)}")
-    testing.error_if(t, !is_dir(top[0].attrs), "sub must be a directory")
-    expect_failure(t, "rmdir of a full directory", "Failure", rmdir_failure(c, "sub"))
-    remove(c, "sub/a.txt") or panic("remove")
-    expect_failure(t, "stat of a removed file", "NotFound", stat_failure(c, "sub/a.txt"))
-    rename(c, "sub/b.txt", "sub/d.txt") or panic("rename")
-    expect_failure(t, "rename onto a file", "Failure", rename_failure(c, "sub/c.txt", "sub/d.txt"))
-    posix_rename(c, "sub/c.txt", "sub/d.txt") or panic("posix_rename")
-    let after = list(c, "sub") or panic("list")
-    testing.error_if(t, names_of(after) != "d.txt,", "listing {names_of(after)}")
-    let moved = read_file(c, "sub/d.txt") or panic("read")
-    testing.error_if(t, str(moved) != "c", "posix-rename kept {str(moved)}")
-    remove(c, "sub/d.txt") or panic("remove")
-    rmdir(c, "sub") or panic("rmdir")
-    mkdir(c, "plain", 0o755) or panic("mkdir plain")
-    expect_failure(t, "remove a directory", "Failure", remove_failure(c, "plain"))
-    expect_failure(t, "remove the root", "PermissionDenied", remove_failure(c, "."))
-    expect_failure(t, "stat a missing path", "NotFound", stat_failure(c, "nope"))
-    let canonical = real_path(c, "a/../b/./c") or panic("real_path")
-    testing.error_if(t, canonical != "/b/c", "real_path gave {canonical}")
-    let top_path = real_path(c, ".") or panic("real_path root")
-    testing.error_if(t, top_path != "/", "root real_path gave {top_path}")
-    file.remove_all(root) or panic("remove")
+    match look(t, p.path) {
+        Present(_) => "Failure"
+        Blocked => "Failure"
+        Absent => {
+            let why = parent_failure(t, p.path)
+            if why != "" {
+                return why
+            }
+            create_file(t, p.path, [])
+            "ok"
+        }
+    }
 }
 
-fn test_links_attributes_and_extensions(t: *testing.T) {
-    let root = file.temp_dir("sftp-links") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    for name in ["posix-rename@openssh.com", "statvfs@openssh.com", "fstatvfs@openssh.com", "hardlink@openssh.com", "fsync@openssh.com", "limits@openssh.com"] {
-        testing.error_if(t, !supports(c, name), "{name} must be announced")
+fn model_fetch(t: *Tree, path: str) -> str {
+    let p = place(t, path, true)
+    if p.failure != "" {
+        return p.failure
     }
-    testing.error_if(t, supports(c, "nonsense@example.com"), "unknown extension announced")
-    write_file(c, "target.txt", bytes("payload"), 0o644) or panic("write")
-    symlink(c, "target.txt", "link.txt") or panic("symlink")
-    let destination = read_link(c, "link.txt") or panic("read_link")
-    testing.error_if(t, destination != "target.txt", "link target {destination}")
-    let followed = stat(c, "link.txt") or panic("stat")
-    testing.error_if(t, !is_regular(followed), "stat follows the link")
-    let own = lstat(c, "link.txt") or panic("lstat")
-    testing.error_if(t, !is_symlink(own), "lstat reports the link")
-    let through = read_file(c, "link.txt") or panic("read through link")
-    testing.error_if(t, str(through) != "payload", "read through link: {str(through)}")
-    expect_failure(t, "symlink over a file", "Failure", symlink_failure(c, "x", "link.txt"))
-    hardlink(c, "target.txt", "hard.txt") or panic("hardlink")
-    let hard = read_file(c, "hard.txt") or panic("read hard")
-    testing.error_if(t, str(hard) != "payload", "hard link content {str(hard)}")
-    set_attrs(c, "target.txt", Attrs { permissions: 0o600, size: 3, accessed: 1000000000, modified: 1000000500 }) or panic("set_attrs")
-    let changed = stat(c, "target.txt") or panic("stat")
-    testing.error_if(t, changed.size != 3, "truncated to {changed.size ?? -1}")
-    testing.error_if(t, changed.modified != 1000000500, "mtime {changed.modified ?? -1}")
-    using f = open_file(c, "target.txt", OpenFlags { read: true, write: true }, Attrs {}) or panic("open")
-    let opened = fstat(f) or panic("fstat")
-    testing.error_if(t, opened.size != 3, "fstat size {opened.size ?? -1}")
-    write_at(f, 3, bytes("tail")) or panic("write_at")
-    sync(f) or panic("fsync")
-    set_file_attrs(f, Attrs { accessed: 1000000600, modified: 1000000700 }) or panic("fsetstat")
-    let grown = fstat(f) or panic("fstat")
-    testing.error_if(t, grown.size != 7, "fstat after write {grown.size ?? -1}")
-    testing.error_if(t, grown.modified != 1000000700, "fsetstat mtime {grown.modified ?? -1}")
-    let vfs = statvfs(c, ".") or panic("statvfs")
-    testing.error_if(t, vfs.blocks <= 0 || vfs.block_size <= 0, "statvfs blocks {vfs.blocks}")
-    let limit = limits(c) or panic("limits")
-    testing.error_if(t, limit.read_length <= 0 || limit.write_length <= 0 || limit.packet_length <= 0, "limits {limit.packet_length} {limit.read_length} {limit.write_length}")
-    file.remove_all(root) or panic("remove")
+    match look(t, p.path) {
+        Present(node) => match node {
+            Bytes(id) => "ok {text.encode_hex(t.contents[id] ?? [])}"
+            _ => "Failure"
+        }
+        _ => "NotFound"
+    }
 }
 
-fn test_open_flags(t: *testing.T) {
-    let root = file.temp_dir("sftp-flags") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    expect_failure(t, "open of a missing file", "NotFound", open_failure(c, "missing", OpenFlags { read: true }))
-    expect_failure(t, "read of a missing file", "NotFound", read_failure(c, "missing"))
-    expect_failure(t, "stat of a missing file", "NotFound", stat_failure(c, "missing"))
-    write_file(c, "f.txt", bytes("abcdef"), 0o644) or panic("write")
-    expect_failure(t, "exclusive create of an existing file", "Failure", open_failure(c, "f.txt", OpenFlags { write: true, create: true, exclusive: true }))
-    {
-        using f = open_file(c, "f.txt", OpenFlags { write: true, append: true }, Attrs {}) or panic("append")
-        write(f, bytes("XY")) or panic("append write")
-        close(f) or panic("close")
+fn model_make_dir(t: *Tree, path: str) -> str {
+    let p = place(t, path, false)
+    if p.failure != "" {
+        return p.failure
     }
-    let appended = read_file(c, "f.txt") or panic("read")
-    testing.error_if(t, str(appended) != "abcdefXY", "append gave {str(appended)}")
-    {
-        using f = open_file(c, "f.txt", OpenFlags { write: true, truncate: true }, Attrs {}) or panic("truncate")
-        close(f) or panic("close")
+    if p.path == "" {
+        return "PermissionDenied"
     }
-    let emptied = stat(c, "f.txt") or panic("stat")
-    testing.error_if(t, emptied.size != 0, "truncate left {emptied.size ?? -1}")
-    expect_failure(t, "read of a directory", "Failure", read_failure(c, "."))
-    file.remove_all(root) or panic("remove")
+    match look(t, p.path) {
+        Absent => {
+            let why = parent_failure(t, p.path)
+            if why != "" {
+                return why
+            }
+            t.nodes[p.path] = Node.Folder
+            "ok"
+        }
+        _ => "Failure"
+    }
 }
 
-fn test_server_stays_inside_its_root(t: *testing.T) {
-    let parent = file.temp_dir("sftp-jail") or panic("temp dir")
-    let root = "{parent}/root"
-    file.mkdir(root) or panic("mkdir root")
-    file.write_text("{parent}/secret.txt", "outside") or panic("secret")
-    file.mkdir("{parent}/outside") or panic("outside dir")
-    file.write_text("{parent}/outside/data.txt", "outside data") or panic("outside data")
-    file.write_text("{root}/inside.txt", "inside") or panic("inside")
-    file.symlink("../secret.txt", "{root}/relative_escape") or panic("link 1")
-    file.symlink("{parent}/secret.txt", "{root}/absolute_escape") or panic("link 2")
-    file.symlink("{parent}/outside", "{root}/directory_escape") or panic("link 3")
-    file.symlink("../../../../../../etc/passwd", "{root}/deep_escape") or panic("link 4")
-    file.symlink("inside.txt", "{root}/local_link") or panic("link 5")
-    file.symlink("loop_b", "{root}/loop_a") or panic("loop a")
-    file.symlink("loop_a", "{root}/loop_b") or panic("loop b")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    for path in ["../secret.txt", "/../secret.txt", "a/../../secret.txt", "relative_escape", "absolute_escape", "deep_escape", "directory_escape/data.txt", "../outside/data.txt"] {
-        expect_failure(t, "read of {path}", "NotFound", read_failure(c, path))
+fn model_remove_dir(t: *Tree, path: str) -> str {
+    let p = place(t, path, false)
+    if p.failure != "" {
+        return p.failure
     }
-    let local = read_file(c, "local_link") or panic("local link")
-    testing.error_if(t, str(local) != "inside", "link inside the root: {str(local)}")
-    let dotdot = read_file(c, "../../../inside.txt") or panic("dotdot")
-    testing.error_if(t, str(dotdot) != "inside", "dot-dot stops at the root: {str(dotdot)}")
-    expect_failure(t, "link loop", "Failure", read_failure(c, "loop_a"))
-    write_file(c, "../escaped.txt", bytes("kept inside"), 0o644) or panic("write dotdot")
-    testing.error_if(t, file.exists("{parent}/escaped.txt"), "a write through .. left the root")
-    testing.error_if(t, !file.exists("{root}/escaped.txt"), "the write must land inside the root")
-    expect_failure(t, "write through an absolute link", "NotFound", write_failure(c, "absolute_escape"))
-    let secret = file.read_text("{parent}/secret.txt") or panic("secret read")
-    testing.error_if(t, secret != "outside", "a symbolic link let a write reach outside: {secret}")
-    expect_failure(t, "listing through an escaping link", "NotFound", list_failure(c, "directory_escape"))
-    let canonical = real_path(c, "directory_escape/../x") or panic("real_path")
-    testing.error_if(t, canonical != "{link_target(parent)}/x", "an absolute link is read from the root: {canonical}")
-    expect_failure(t, "removing the root", "PermissionDenied", rmdir_failure(c, "/"))
-    expect_failure(t, "removing through an escaping link", "NotFound", remove_failure(c, "directory_escape/data.txt"))
-    testing.error_if(t, !file.exists("{parent}/outside/data.txt"), "remove through a link reached outside")
-    remove(c, "../secret.txt") or {}
-    testing.error_if(t, !file.exists("{parent}/secret.txt"), "remove through .. reached outside")
-    file.remove_all(parent) or panic("remove")
+    if p.path == "" {
+        return "PermissionDenied"
+    }
+    let l = look(t, p.path)
+    match l {
+        Absent => return "NotFound"
+        Blocked => return "Failure"
+        _ => {}
+    }
+    if !is_folder(l) || has_children(t, p.path) {
+        return "Failure"
+    }
+    t.nodes.delete(p.path)
+    "ok"
+}
+
+fn model_delete(t: *Tree, path: str) -> str {
+    let p = place(t, path, false)
+    if p.failure != "" {
+        return p.failure
+    }
+    if p.path == "" {
+        return "PermissionDenied"
+    }
+    let l = look(t, p.path)
+    match l {
+        Absent => "NotFound"
+        Blocked => "Failure"
+        Present(_) => {
+            if is_folder(l) {
+                return "Failure"
+            }
+            t.nodes.delete(p.path)
+            "ok"
+        }
+    }
+}
+
+fn same_file(a: Look, b: Look) -> bool {
+    match a {
+        Present(x) => match x {
+            Bytes(i) => match b {
+                Present(y) => match y {
+                    Bytes(j) => i == j
+                    _ => false
+                }
+                _ => false
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+fn model_move(t: *Tree, from: str, to: str, replace: bool) -> str {
+    let s = place(t, from, false)
+    if s.failure != "" {
+        return s.failure
+    }
+    let d = place(t, to, false)
+    if d.failure != "" {
+        return d.failure
+    }
+    if s.path == "" || d.path == "" {
+        return "PermissionDenied"
+    }
+    let dest = look(t, d.path)
+    if !replace && is_present(dest) {
+        return "Failure"
+    }
+    for why in [parent_failure(t, s.path), parent_failure(t, d.path)] {
+        if why != "" {
+            return why
+        }
+    }
+    let source = look(t, s.path)
+    if !is_present(source) {
+        return "NotFound"
+    }
+    if s.path == d.path || same_file(source, dest) {
+        return "ok"
+    }
+    if is_folder(source) {
+        if text.starts_with(d.path, "{s.path}/") {
+            return "Failure"
+        }
+        if is_present(dest) && (!is_folder(dest) || has_children(t, d.path)) {
+            return "Failure"
+        }
+    } else if is_folder(dest) {
+        return "Failure"
+    }
+    t.nodes.delete(d.path)
+    var moved: [str: Node] = [:]
+    for k, n in t.nodes {
+        if k == s.path || text.starts_with(k, "{s.path}/") {
+            moved["{d.path}{k[s.path.len..]}"] = n
+        } else {
+            moved[k] = n
+        }
+    }
+    t.nodes = moved
+    "ok"
+}
+
+fn model_link(t: *Tree, target: str, at: str) -> str {
+    let p = place(t, at, false)
+    if p.failure != "" {
+        return p.failure
+    }
+    if p.path == "" {
+        return "PermissionDenied"
+    }
+    match look(t, p.path) {
+        Absent => {
+            let why = parent_failure(t, p.path)
+            if why != "" {
+                return why
+            }
+            t.nodes[p.path] = Node.Pointer(target)
+            "ok"
+        }
+        _ => "Failure"
+    }
+}
+
+fn model_hard_link(t: *Tree, existing: str, at: str) -> str {
+    let s = place(t, existing, false)
+    if s.failure != "" {
+        return s.failure
+    }
+    let d = place(t, at, false)
+    if d.failure != "" {
+        return d.failure
+    }
+    if s.path == "" || d.path == "" {
+        return "PermissionDenied"
+    }
+    let source = look(t, s.path)
+    match source {
+        Absent => return "NotFound"
+        Blocked => return "Failure"
+        _ => {}
+    }
+    let why = parent_failure(t, d.path)
+    if why != "" {
+        return why
+    }
+    if is_present(look(t, d.path)) {
+        return "Failure"
+    }
+    match source {
+        Present(node) => match node {
+            Folder => "?"
+            _ => {
+                t.nodes[d.path] = node
+                "ok"
+            }
+        }
+        _ => "?"
+    }
+}
+
+fn model_read_link(t: *Tree, path: str) -> str {
+    let p = place(t, path, false)
+    if p.failure != "" {
+        return p.failure
+    }
+    match look(t, p.path) {
+        Absent => "NotFound"
+        Blocked => "Failure"
+        Present(node) => match node {
+            Pointer(target) => "ok {target}"
+            _ => "Failure"
+        }
+    }
+}
+
+fn model_inspect(t: *Tree, path: str, follow: bool) -> str {
+    let p = place(t, path, follow)
+    if p.failure != "" {
+        return p.failure
+    }
+    match look(t, p.path) {
+        Absent => "NotFound"
+        Blocked => "Failure"
+        Present(node) => "ok {kind_line(t, node)}"
+    }
+}
+
+fn model_listing(t: *Tree, path: str) -> str {
+    let p = place(t, path, true)
+    if p.failure != "" {
+        return p.failure
+    }
+    let l = look(t, p.path)
+    match l {
+        Absent => return "NotFound"
+        Blocked => return "Failure"
+        _ => {}
+    }
+    if !is_folder(l) {
+        return "Failure"
+    }
+    var lines: str[] = []
+    for k, n in t.nodes {
+        if k != p.path && parent_path(k) == p.path {
+            lines.push("{k[text.last_index_byte(k, '/') + 1..]} {kind_line(t, n)}")
+        }
+    }
+    slices.sort(mut lines)
+    "ok {text.join(lines, ",")}"
+}
+
+fn model_resize(t: *Tree, path: str, size: i64) -> str {
+    let p = place(t, path, true)
+    if p.failure != "" {
+        return p.failure
+    }
+    match look(t, p.path) {
+        Absent => "NotFound"
+        Blocked => "Failure"
+        Present(node) => match node {
+            Bytes(id) => {
+                t.contents[id] = resized(t.contents[id] ?? [], size)
+                "ok"
+            }
+            _ => "Failure"
+        }
+    }
+}
+
+fn model_step(t: *Tree, u: Use) -> str {
+    match u {
+        Put(path, body) => model_put(t, path, body)
+        Append(path, body) => model_append(t, path, body)
+        Exclusive(path) => model_exclusive(t, path)
+        Fetch(path) => model_fetch(t, path)
+        MakeDir(path) => model_make_dir(t, path)
+        RemoveDir(path) => model_remove_dir(t, path)
+        Delete(path) => model_delete(t, path)
+        Move(from, to, replace) => model_move(t, from, to, replace)
+        Link(target, at) => model_link(t, target, at)
+        HardLink(existing, at) => model_hard_link(t, existing, at)
+        ReadLink(path) => model_read_link(t, path)
+        Inspect(path, follow) => model_inspect(t, path, follow)
+        Listing(path) => model_listing(t, path)
+        Canonical(path) => {
+            let p = place(t, path, true)
+            if p.failure != "" { p.failure } else { "ok /{p.path}" }
+        }
+        Resize(path, size) => model_resize(t, path, size)
+    }
+}
+
+fn kind_of_attrs(a: Attrs) -> str {
+    if is_dir(a) {
+        return "dir"
+    }
+    if is_symlink(a) {
+        return "link"
+    }
+    if is_regular(a) {
+        return "file {a.size ?? -1}"
+    }
+    "other"
+}
+
+fn put_outcome(c: *Session, path: str, body: u8[], mode: i64) -> str {
+    write_file(c, path, body, mode) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn append_outcome(c: *Session, path: str, body: u8[]) -> str {
+    using f = open_file(c, path, OpenFlags { write: true, append: true }, Attrs {}) catch {
+        e => return error_name(e)
+    }
+    let _ = write(f, body) catch {
+        e => return error_name(e)
+    }
+    close(f) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn exclusive_outcome(c: *Session, path: str) -> str {
+    using f = open_file(c, path, OpenFlags { write: true, create: true, exclusive: true }, Attrs {}) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn fetch_outcome(c: *Session, path: str) -> str {
+    let got = read_file(c, path) catch {
+        e => return error_name(e)
+    }
+    "ok {text.encode_hex(got)}"
+}
+
+fn make_dir_outcome(c: *Session, path: str) -> str {
+    mkdir(c, path, 0o755) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn remove_dir_outcome(c: *Session, path: str) -> str {
+    rmdir(c, path) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn delete_outcome(c: *Session, path: str) -> str {
+    remove(c, path) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn move_outcome(c: *Session, from: str, to: str, replace: bool) -> str {
+    if replace {
+        posix_rename(c, from, to) catch {
+            e => return error_name(e)
+        }
+        return "ok"
+    }
+    rename(c, from, to) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn link_outcome(c: *Session, target: str, at: str) -> str {
+    symlink(c, target, at) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn hard_link_outcome(c: *Session, existing: str, at: str) -> str {
+    hardlink(c, existing, at) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn read_link_outcome(c: *Session, path: str) -> str {
+    let target = read_link(c, path) catch {
+        e => return error_name(e)
+    }
+    "ok {target}"
+}
+
+fn inspect_outcome(c: *Session, path: str, follow: bool) -> str {
+    if !follow {
+        let own = lstat(c, path) catch {
+            e => return error_name(e)
+        }
+        return "ok {kind_of_attrs(own)}"
+    }
+    let a = stat(c, path) catch {
+        e => return error_name(e)
+    }
+    "ok {kind_of_attrs(a)}"
+}
+
+fn listing_outcome(c: *Session, path: str) -> str {
+    let entries = list(c, path) catch {
+        e => return error_name(e)
+    }
+    let lines = slices.map(entries, fn(e) { "{e.name} {kind_of_attrs(e.attrs)}" })
+    "ok {text.join(lines, ",")}"
+}
+
+fn canonical_outcome(c: *Session, path: str) -> str {
+    let got = real_path(c, path) catch {
+        e => return error_name(e)
+    }
+    "ok {got}"
+}
+
+fn resize_outcome(c: *Session, path: str, size: i64) -> str {
+    set_attrs(c, path, Attrs { size }) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn real_step(c: *Session, u: Use) -> str {
+    match u {
+        Put(path, body) => put_outcome(c, path, body, 0o644)
+        Append(path, body) => append_outcome(c, path, body)
+        Exclusive(path) => exclusive_outcome(c, path)
+        Fetch(path) => fetch_outcome(c, path)
+        MakeDir(path) => make_dir_outcome(c, path)
+        RemoveDir(path) => remove_dir_outcome(c, path)
+        Delete(path) => delete_outcome(c, path)
+        Move(from, to, replace) => move_outcome(c, from, to, replace)
+        Link(target, at) => link_outcome(c, target, at)
+        HardLink(existing, at) => hard_link_outcome(c, existing, at)
+        ReadLink(path) => read_link_outcome(c, path)
+        Inspect(path, follow) => inspect_outcome(c, path, follow)
+        Listing(path) => listing_outcome(c, path)
+        Canonical(path) => canonical_outcome(c, path)
+        Resize(path, size) => resize_outcome(c, path, size)
+    }
+}
+
+fn outcomes_agree(expected: str, got: str) -> bool {
+    if expected == "?" {
+        return !text.starts_with(got, "ok")
+    }
+    expected == got
+}
+
+fn random_name(mut r: rand.Rng) -> str {
+    rand.pick(mut r, ["a", "b", "c"]) ?? "a"
+}
+
+fn random_place(mut r: rand.Rng, plain: bool) -> str {
+    var parts: str[] = []
+    for _ in 0..rand.between(mut r, 1, 3) {
+        let part = match rand.below(mut r, 12) {
+            0 => if plain { "a" } else { ".." }
+            1 => if plain { "b" } else { "." }
+            _ => random_name(mut r)
+        }
+        parts.push(part)
+    }
+    let lead = if plain { "" } else { rand.pick(mut r, ["", "", "/", "./", "../"]) ?? "" }
+    "{lead}{text.join(parts, "/")}"
+}
+
+fn random_target(mut r: rand.Rng, plain: bool) -> str {
+    if plain {
+        return random_place(mut r, true)
+    }
+    match rand.below(mut r, 12) {
+        0 => "@outside"
+        1 => "@outside/secret.txt"
+        2 => "/"
+        3 => "{random_name(mut r)}/../.."
+        _ => random_place(mut r, false)
+    }
+}
+
+fn random_use(mut r: rand.Rng, plain: bool) -> Use {
+    let p = random_place(mut r, plain)
+    let q = random_place(mut r, plain)
+    match rand.below(mut r, 26) {
+        < 5 => Use.Put(p, random_payload(mut r, 24))
+        5 => Use.Append(p, random_payload(mut r, 8))
+        6 => Use.Exclusive(p)
+        < 9 => Use.Fetch(p)
+        < 12 => Use.MakeDir(p)
+        12 => Use.RemoveDir(p)
+        13 => Use.Delete(p)
+        < 16 => Use.Move(p, q, rand.chance(mut r, 0.5))
+        < 18 => Use.Link(random_target(mut r, plain), p)
+        18 => Use.HardLink(p, q)
+        19 => Use.ReadLink(p)
+        < 22 => Use.Inspect(p, rand.chance(mut r, 0.5))
+        22 => Use.Listing(if rand.chance(mut r, 0.3) { "." } else { p })
+        23 => Use.Canonical(p)
+        _ => Use.Resize(p, rand.between(mut r, 0, 30))
+    }
+}
+
+fn outside_text(s: str, outside: str) -> str {
+    text.replace(s, "@outside", outside)
+}
+
+fn concrete(u: Use, outside: str) -> Use {
+    match u {
+        Link(target, at) => Use.Link(outside_text(target, outside), at)
+        _ => u
+    }
+}
+
+fn walked(root: str) -> str[] {
+    var seen: str[] = []
+    file.walk(root, fn(v: file.Visit) -> file.Step {
+        if v.path == root {
+            return Continue
+        }
+        let name = v.path[root.len + 1..]
+        if v.link {
+            seen.push("{name} -> {file.readlink(v.path) or "?"}")
+        } else if v.regular {
+            seen.push("{name} = {text.encode_hex(file.read_file(v.path) or [])}")
+        } else if v.dir {
+            seen.push("{name}/")
+        }
+        Continue
+    }) or panic("walk {root}")
+    slices.sort(mut seen)
+    seen
+}
+
+fn modelled(t: *Tree) -> str[] {
+    var seen: str[] = []
+    for k, n in t.nodes {
+        let line = match n {
+            Folder => "{k}/"
+            Bytes(id) => "{k} = {text.encode_hex(t.contents[id] ?? [])}"
+            Pointer(target) => "{k} -> {target}"
+        }
+        seen.push(line)
+    }
+    slices.sort(mut seen)
+    seen
+}
+
+fn new_tree() -> *Tree {
+    new(Tree { nodes: [:], contents: [:], next: 0 })
+}
+
+fn names_reply(u: Use) -> bool {
+    match u {
+        ReadLink(_) => true
+        Canonical(_) => true
+        _ => false
+    }
+}
+
+fn status_blind(u: Use, expected: str) -> str {
+    if names_reply(u) && !text.starts_with(expected, "ok") { "?" } else { expected }
+}
+
+fn resizes_nothing(u: Use, expected: str) -> bool {
+    match u {
+        Resize(_, _) => expected == "NotFound"
+        _ => false
+    }
+}
+
+fn tree_agrees(c: *Session, uses: Use[], outside: str, root: str) -> bool {
+    let t = new_tree()
+    for u in uses {
+        let step = concrete(u, outside)
+        let modelled_outcome = model_step(t, step)
+        if resizes_nothing(step, modelled_outcome) {
+            continue
+        }
+        let expected = status_blind(step, modelled_outcome)
+        if !outcomes_agree(expected, real_step(c, step)) {
+            return false
+        }
+    }
+    slices.equal(walked(root), modelled(t))
+}
+
+fn test_path_operations_follow_a_model_of_the_tree_under_the_root(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Use { random_use(mut r, false) }
+    let _ = t.check_commands(80, 601, 30, gen, fn(uses: Use[]) -> bool {
+        let parent = file.temp_dir("sftp-model") or panic("temp dir")
+        defer file.remove_all(parent) or {}
+        let root = "{parent}/root"
+        file.mkdir(root) or panic("mkdir root")
+        file.write_text("{parent}/secret.txt", "outside") or panic("secret")
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        tree_agrees(client.handle, uses, parent, root) && (file.read_text("{parent}/secret.txt") or "") == "outside" && slices.equal(file.list(parent) or [], ["root", "secret.txt"])
+    })
+}
+
+fn linked_folder_script(mut r: rand.Rng) -> Use[] {
+    let folder = random_name(mut r)
+    let inner = random_name(mut r)
+    let target = match rand.below(mut r, 5) {
+        0 => "/{folder}"
+        1 => folder
+        2 => "./{folder}/../{folder}"
+        3 => "@outside"
+        _ => random_target(mut r, false)
+    }
+    [
+        Use.MakeDir(folder)
+        Use.Put("{folder}/{inner}", random_payload(mut r, 12))
+        Use.Link(target, "link")
+        Use.Listing("link")
+        Use.Inspect("link", true)
+        Use.Fetch("link/{inner}")
+    ]
+}
+
+fn test_a_link_to_a_folder_lists_and_reads_what_the_model_resolves_it_to(t: *testing.T) {
+    let _ = t.check_property(60, 613, linked_folder_script, fn(uses: Use[]) -> bool {
+        let parent = file.temp_dir("sftp-linked") or panic("temp dir")
+        defer file.remove_all(parent) or {}
+        let root = "{parent}/root"
+        file.mkdir(root) or panic("mkdir root")
+        file.write_text("{parent}/secret.txt", "outside") or panic("secret")
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        tree_agrees(client.handle, uses, parent, root)
+    })
+}
+
+fn test_read_link_and_real_path_report_the_status_the_server_sent(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Use { random_use(mut r, false) }
+    let _ = t.check_commands(40, 609, 20, gen, fn(uses: Use[]) -> bool {
+        let root = file.temp_dir("sftp-names") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        let tr = new_tree()
+        for u in uses {
+            let expected = model_step(tr, u)
+            if resizes_nothing(u, expected) {
+                continue
+            }
+            let got = real_step(client.handle, u)
+            if names_reply(u) && expected != got {
+                return false
+            }
+        }
+        true
+    })
+}
+
+fn test_resizing_a_missing_path_fails_and_creates_nothing(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Use { random_use(mut r, false) }
+    let _ = t.check_commands(40, 610, 20, gen, fn(uses: Use[]) -> bool {
+        let root = file.temp_dir("sftp-resize") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        let tr = new_tree()
+        for u in uses {
+            let expected = status_blind(u, model_step(tr, u))
+            if !outcomes_agree(expected, real_step(client.handle, u)) {
+                return false
+            }
+        }
+        slices.equal(walked(root), modelled(tr))
+    })
+}
+
+enum Handling {
+    WriteRun(offset: i64, chunks: u8[][], via_stream: bool)
+    ReadRun(offset: i64, sizes: i64[], via_stream: bool)
+    WriteAt(offset: i64, body: u8[])
+    ReadAt(offset: i64, size: i64)
+    Size
+    Shrink(size: i64)
+    Sync
+}
+
+fn random_chunk(mut r: rand.Rng) -> u8[] {
+    if rand.chance(mut r, 0.15) {
+        return large_payload(mut r, rand.between(mut r, 60000, 300000))
+    }
+    random_payload(mut r, 3000)
+}
+
+fn random_handling(mut r: rand.Rng) -> Handling {
+    let offset = rand.between(mut r, 0, 4000)
+    match rand.below(mut r, 9) {
+        < 2 => {
+            var chunks: u8[][] = []
+            for _ in 0..rand.between(mut r, 1, 4) {
+                chunks.push(random_chunk(mut r))
+            }
+            Handling.WriteRun(offset, chunks, rand.chance(mut r, 0.4))
+        }
+        < 4 => {
+            var sizes: i64[] = []
+            for _ in 0..rand.between(mut r, 1, 6) {
+                sizes.push(rand.pick(mut r, [1, 100, 4096, 70000, 200000]) ?? 100)
+            }
+            Handling.ReadRun(if rand.chance(mut r, 0.5) { 0 } else { offset }, sizes, rand.chance(mut r, 0.4))
+        }
+        4 => Handling.WriteAt(offset, random_chunk(mut r))
+        5 => Handling.ReadAt(rand.between(mut r, 0, if rand.chance(mut r, 0.5) { 5000 } else { 400000 }), rand.pick(mut r, [1, 1, 2, 1000, 65536, 100000]) ?? 1000)
+        6 => Handling.Size
+        7 => Handling.Shrink(rand.between(mut r, 0, 5000))
+        _ => Handling.Sync
+    }
+}
+
+fn write_run_agrees(f: File, offset: i64, chunks: u8[][], via_stream: bool) -> bool {
+    seek(f, offset) or return false
+    for chunk in chunks {
+        if via_stream {
+            io.write_all(stream(f), chunk) or return false
+        } else {
+            let n = write(f, chunk) or return false
+            if n != chunk.len {
+                return false
+            }
+        }
+    }
+    flush(f) or return false
+    true
+}
+
+fn read_some(f: File, buf: u8[], via_stream: bool) -> i64 {
+    if via_stream {
+        return stream(f).read(buf) or -1
+    }
+    read(f, buf) or -1
+}
+
+fn read_run_agrees(f: File, offset: i64, sizes: i64[], via_stream: bool, model: u8[]) -> bool {
+    seek(f, offset) or return false
+    var got: u8[] = []
+    for size in sizes {
+        let buf = io.buffer(size)
+        let n = read_some(f, buf, via_stream)
+        if n < 0 {
+            return false
+        }
+        let left = if model.len > offset + got.len { model.len - offset - got.len } else { 0 }
+        if (n == 0) != (left == 0) || n > size {
+            return false
+        }
+        io.append(mut got, buf[..n])
+    }
+    if offset >= model.len {
+        return got.len == 0
+    }
+    offset + got.len <= model.len && slices.equal(got, model[offset..offset + got.len])
+}
+
+fn handled(f: File, h: Handling, model: u8[]) -> u8[]? {
+    match h {
+        WriteRun(offset, chunks, via_stream) => {
+            if !write_run_agrees(f, offset, chunks, via_stream) {
+                return none
+            }
+            var out = model
+            var at = offset
+            for chunk in chunks {
+                out = written_at(out, at, chunk)
+                at += chunk.len
+            }
+            some(out)
+        }
+        ReadRun(offset, sizes, via_stream) => if read_run_agrees(f, offset, sizes, via_stream, model) { some(model) } else { none }
+        WriteAt(offset, body) => {
+            write_at(f, offset, body) or return none
+            some(written_at(model, offset, body))
+        }
+        ReadAt(offset, size) => {
+            let buf = io.buffer(size)
+            let n = read_at(f, offset, buf) or return none
+            let available = if model.len > offset { model.len - offset } else { 0 }
+            let want = slices.min([size, 65536, available]) ?? 0
+            if n != want || n > 0 && !slices.equal(buf[..n], model[offset..offset + n]) {
+                return none
+            }
+            some(model)
+        }
+        Size => {
+            let a = fstat(f) or return none
+            if a.size != model.len {
+                return none
+            }
+            some(model)
+        }
+        Shrink(size) => {
+            set_file_attrs(f, Attrs { size }) or return none
+            some(resized(model, size))
+        }
+        Sync => {
+            sync(f) or return none
+            some(model)
+        }
+    }
+}
+
+fn test_an_open_file_reads_and_writes_as_a_byte_array_model_says(t: *testing.T) {
+    let _ = t.check_commands(24, 602, 12, random_handling, fn(hs: Handling[]) -> bool {
+        let root = file.temp_dir("sftp-handle") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        using f = open_file(client.handle, "f.bin", OpenFlags { read: true, write: true, create: true, truncate: true }, Attrs {}) or panic("open")
+        var model: u8[] = []
+        for h in hs {
+            model = handled(f, h, model) ?? return false
+        }
+        close(f) or return false
+        slices.equal(file.read_file("{root}/f.bin") or [], model)
+    })
+}
+
+struct Access {
+    body: u8[]
+    chunk: u8[]
+    offset: i64
+    reading: bool
+}
+
+fn random_access(mut r: rand.Rng) -> Access {
+    let body = random_payload(mut r, 3000)
+    Access { body, chunk: random_payload(mut r, 200), offset: rand.between(mut r, 0, body.len + 10), reading: rand.chance(mut r, 0.5) }
+}
+
+fn wrote_at(f: File, offset: i64, data: u8[]) -> bool {
+    write_at(f, offset, data) catch {
+        e => return false
+    }
+    true
+}
+
+fn one_way_agrees(c: *Session, root: str, a: Access) -> bool {
+    using f = open_file(c, "f", OpenFlags { read: a.reading, write: !a.reading }, Attrs {}) or return false
+    let buf = io.buffer(a.body.len + 10)
+    let read_n = read_at(f, 0, buf) or -1
+    let wrote = wrote_at(f, a.offset, a.chunk)
+    let untouched = slices.equal(file.read_file("{root}/f") or [], a.body)
+    if a.reading {
+        return read_n == a.body.len && slices.equal(buf[..a.body.len], a.body) && (!wrote || a.chunk.len == 0) && untouched
+    }
+    read_n < 0 && wrote
+}
+
+fn test_a_handle_opened_one_way_refuses_the_other_way(t: *testing.T) {
+    let _ = t.check_property(30, 616, random_access, fn(a: Access) -> bool {
+        let root = file.temp_dir("sftp-oneway") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        file.write_file("{root}/f", a.body) or panic("seed")
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        one_way_agrees(client.handle, root, a)
+    })
 }
 
 fn read_worker(c: *Session, path: str, wanted: u8[], report: chan[bool]) {
-    let data = read_file(c, path) catch {
+    let got = read_file(c, path) catch {
         e => {
             report <- false
             return
         }
     }
-    report <- same(data, wanted)
+    report <- slices.equal(got, wanted)
 }
 
-fn test_requests_from_many_threads_share_one_client(t: *testing.T) {
-    let root = file.temp_dir("sftp-threads") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    let report = chan[bool](16)
-    var expected: [str: u8[]] = [:]
-    for i in 0..8 {
-        let name = "file{i}.bin"
-        let data = pattern(200000 + i * 1000, i)
-        write_file(c, name, data, 0o644) or panic("write")
-        expected[name] = data
+fn test_many_threads_read_their_own_files_through_one_client(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> u8[][] {
+        var out: u8[][] = []
+        for _ in 0..rand.between(mut r, 1, 8) {
+            out.push(large_payload(mut r, rand.between(mut r, 0, 250000)))
+        }
+        out
     }
-    for name, data in expected {
-        spawn read_worker(c, name, data, report)
-    }
-    for i in 0..8 {
-        let ok = <-report
-        testing.error_if(t, (ok ?? false) != true, "a concurrent read returned the wrong data")
-    }
-    file.remove_all(root) or panic("remove")
+    let _ = t.check_property(4, 603, gen, fn(files: u8[][]) -> bool {
+        let root = file.temp_dir("sftp-threads") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        let c = client.handle
+        for i, body in files {
+            write_file(c, "file{i}.bin", body, 0o644) or return false
+        }
+        let report = chan[bool](files.len)
+        for i, body in files {
+            spawn read_worker(c, "file{i}.bin", body, report)
+        }
+        var all = true
+        for _ in 0..files.len {
+            all = all && ((<-report) ?? false)
+        }
+        all
+    })
 }
 
-fn test_server_going_away_fails_requests(t: *testing.T) {
-    let root = file.temp_dir("sftp-drop") or panic("temp dir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_in(net.stream(ends.second), root)
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    let c = client.handle
-    write_file(c, "x", bytes("x"), 0o644) or panic("write")
-    net.close_on(ends.second.handle)
-    let failure = read_failure(c, "x")
-    testing.error_if(t, failure == "", "a read after the server went away must fail")
-    expect_failure(t, "stat after the server went away", "Io", stat_failure(c, "x"))
-    let again = read_failure(c, "x")
-    testing.error_if(t, again == "", "a later request must fail too")
-    file.remove_all(root) or panic("remove")
+struct Gate {
+    shut: bool
 }
 
-fn connect_failure(stream: io.Stream) -> str {
+fn gated(inner: io.Stream, gate: *Gate) -> io.Stream {
+    io.Stream {
+        read: fn(buf: u8[]) -> i64 ! io.Error {
+            let n = inner.read(buf)?
+            if gate.shut { 0 } else { n }
+        }
+        write: inner.write
+        close: inner.close
+    }
+}
+
+struct Lapse {
+    chunks: u8[][]
+    lost: bool
+}
+
+fn random_lapse(mut r: rand.Rng) -> Lapse {
+    var chunks: u8[][] = []
+    for _ in 0..rand.between(mut r, 1, 7) {
+        chunks.push(random_payload(mut r, 2000))
+    }
+    Lapse { chunks, lost: rand.chance(mut r, 0.6) }
+}
+
+fn flush_outcome(f: File) -> str {
+    flush(f) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn test_a_flush_reports_writes_whose_replies_never_arrived(t: *testing.T) {
+    let _ = t.check_property(30, 614, random_lapse, fn(l: Lapse) -> bool {
+        let root = file.temp_dir("sftp-lapse") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        let gate = new(Gate { shut: false })
+        using client = connect(gated(net.stream(ends.first), gate)) or panic("connect")
+        using f = open_file(client.handle, "out", OpenFlags { write: true, create: true }, Attrs {}) or return false
+        gate.shut = l.lost
+        var sent: u8[] = []
+        for chunk in l.chunks {
+            if (write(f, chunk) or -1) != chunk.len {
+                return l.lost
+            }
+            io.append(mut sent, chunk)
+        }
+        let outcome = flush_outcome(f)
+        if l.lost {
+            return outcome != "ok"
+        }
+        outcome == "ok" && slices.equal(file.read_file("{root}/out") or [], sent)
+    })
+}
+
+fn put_text(mut out: u8[], s: str) {
+    io.put_be32(mut out, s.len)
+    io.append(mut out, bytes(s))
+}
+
+fn framed(payload: u8[]) -> u8[] {
+    var out: u8[] = []
+    io.put_be32(mut out, payload.len)
+    io.append(mut out, payload)
+    out
+}
+
+fn status_packet(id: i64, code: i64) -> u8[] {
+    var out: u8[] = [101]
+    io.put_be32(mut out, id)
+    io.put_be32(mut out, code)
+    put_text(mut out, "")
+    put_text(mut out, "")
+    out
+}
+
+fn names_packet(id: i64, names: str[]) -> u8[] {
+    var out: u8[] = [104]
+    io.put_be32(mut out, id)
+    io.put_be32(mut out, names.len)
+    for name in names {
+        put_text(mut out, name)
+        put_text(mut out, name)
+        io.put_be32(mut out, 0)
+    }
+    out
+}
+
+fn scripted_reply(packet: u8[], batches: str[][], served: *Count) -> u8[] {
+    if packet[0] == 1 {
+        return [2, 0, 0, 0, 3]
+    }
+    let id = io.be32(packet, 1)
+    match packet[0] {
+        11 => {
+            var out: u8[] = [102]
+            io.put_be32(mut out, id)
+            put_text(mut out, "h")
+            out
+        }
+        12 => {
+            if served.n >= batches.len {
+                return status_packet(id, 1)
+            }
+            served.n += 1
+            names_packet(id, batches[served.n - 1])
+        }
+        4 => status_packet(id, 0)
+        _ => status_packet(id, 4)
+    }
+}
+
+struct Count {
+    n: i64
+}
+
+fn serve_batches(stream: io.Stream, batches: str[][]) {
+    let r = io.reader(stream)
+    let served = new(Count { n: 0 })
+    for {
+        let head = io.read_exact(r, 4) or return
+        let packet = io.read_exact(r, io.be32(head, 0)) or return
+        io.write_all(stream, framed(scripted_reply(packet, batches, served))) or return
+    }
+}
+
+fn random_batches(mut r: rand.Rng) -> str[][] {
+    var out: str[][] = []
+    for _ in 0..rand.between(mut r, 0, 6) {
+        var batch: str[] = []
+        let dots_only = rand.chance(mut r, 0.3)
+        for _ in 0..rand.between(mut r, if dots_only { 1 } else { 0 }, 5) {
+            batch.push(if dots_only || rand.chance(mut r, 0.2) { rand.pick(mut r, [".", ".."]) ?? "." } else { "{random_name(mut r)}{rand.below(mut r, 100)}" })
+        }
+        out.push(batch)
+    }
+    out
+}
+
+fn test_listing_keeps_every_entry_but_the_dot_entries_however_the_server_batches_them(t: *testing.T) {
+    let _ = t.check_property(150, 615, random_batches, fn(batches: str[][]) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_batches(net.stream(ends.second), batches)
+        using client = connect(net.stream(ends.first)) or return false
+        let got = list(client.handle, "d") or return false
+        var wanted: str[] = []
+        for batch in batches {
+            for name in batch {
+                if name != "." && name != ".." {
+                    wanted.push(name)
+                }
+            }
+        }
+        slices.equal(slices.map(got, fn(e) { e.name }), wanted)
+    })
+}
+
+fn test_every_request_fails_once_the_server_has_gone_away(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Use { random_use(mut r, true) }
+    let _ = t.check_commands(20, 604, 8, gen, fn(uses: Use[]) -> bool {
+        let root = file.temp_dir("sftp-gone") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_in(net.stream(ends.second), root)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        let c = client.handle
+        write_file(c, "a", bytes("a"), 0o644) or return false
+        net.close_on(ends.second.handle)
+        let first = fetch_outcome(c, "a")
+        if text.starts_with(first, "ok") {
+            return false
+        }
+        for u in uses {
+            if real_step(c, u) != "Io" {
+                return false
+            }
+        }
+        inspect_outcome(c, "a", true) == "Io"
+    })
+}
+
+enum Frame {
+    Whole(kind: u8, body: u8[])
+    Unframed(declared: i64)
+    Cut(body: u8[], missing: i64)
+}
+
+fn random_frame(mut r: rand.Rng, first: bool) -> Frame {
+    let kind = if first && rand.chance(mut r, 0.8) { u8(1) } else { u8(rand.below(mut r, 256)) }
+    match rand.below(mut r, 10) {
+        0 => Frame.Unframed(rand.pick(mut r, [0, max_packet + 1, max_packet + rand.between(mut r, 2, 100000)]) ?? 0)
+        1 => Frame.Cut(random_payload(mut r, 20), rand.between(mut r, 1, 20))
+        _ => Frame.Whole(kind, random_payload(mut r, if rand.chance(mut r, 0.3) { 3 } else { 40 }))
+    }
+}
+
+fn random_frames(mut r: rand.Rng) -> Frame[] {
+    var out: Frame[] = []
+    for i in 0..rand.between(mut r, 0, 5) {
+        out.push(random_frame(mut r, i == 0))
+    }
+    out
+}
+
+fn frame_bytes(frames: Frame[]) -> u8[] {
+    var out: u8[] = []
+    for f in frames {
+        match f {
+            Whole(kind, body) => {
+                io.put_be32(mut out, body.len + 1)
+                out.push(kind)
+                io.append(mut out, body)
+            }
+            Unframed(declared) => io.put_be32(mut out, declared)
+            Cut(body, missing) => {
+                io.put_be32(mut out, body.len + missing)
+                io.append(mut out, body)
+                return out
+            }
+        }
+    }
+    out
+}
+
+fn expected_serving(data: u8[]) -> str {
+    var at = 0
+    var first = true
+    for data.len - at >= 4 {
+        let size = io.be32(data, at)
+        if size < 1 || size > 262144 {
+            return "Protocol"
+        }
+        if data.len - at - 4 < size {
+            return "ok"
+        }
+        let kind = data[at + 4]
+        if first && kind != 1 {
+            return "Protocol"
+        }
+        if !first && size < 5 {
+            return "BadMessage"
+        }
+        first = false
+        at += 4 + size
+    }
+    "ok"
+}
+
+fn serving_outcome(stream: io.Stream, root: str) -> str {
+    serve(stream, root) catch {
+        e => return error_name(e)
+    }
+    "ok"
+}
+
+fn test_the_server_ends_quietly_at_end_of_input_and_fails_on_bytes_that_are_not_sftp(t: *testing.T) {
+    let _ = t.check_property(200, 617, random_frames, fn(frames: Frame[]) -> bool {
+        let root = file.temp_dir("sftp-frames") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        using ends = net.socketpair() or panic("socketpair")
+        let data = frame_bytes(frames)
+        io.write_all(net.stream(ends.first), data) or panic("write")
+        net.shutdown_write_on(ends.first.handle) or panic("shutdown")
+        serving_outcome(net.stream(ends.second), root) == expected_serving(data)
+    })
+}
+
+struct Hello {
+    declared: i64
+    payload: u8[]
+    keep: i64
+}
+
+fn random_hello(mut r: rand.Rng) -> Hello {
+    var payload: u8[] = [if rand.chance(mut r, 0.85) { 2 } else { u8(rand.below(mut r, 256)) }]
+    io.put_be32(mut payload, rand.pick(mut r, [3, 3, 3, 4, 2, 1, 0]) ?? 3)
+    for _ in 0..rand.below(mut r, 3) {
+        let name = rand.pick(mut r, ["posix-rename@openssh.com", "x@example.com", "statvfs@openssh.com", ""]) ?? "x"
+        io.put_be32(mut payload, name.len)
+        io.append(mut payload, bytes(name))
+        io.put_be32(mut payload, 1)
+        payload.push('1')
+    }
+    let declared = match rand.below(mut r, 10) {
+        0 => rand.pick(mut r, [0, max_packet + 1, 2147483647]) ?? 0
+        1 => payload.len - rand.between(mut r, 1, 3)
+        _ => payload.len
+    }
+    let keep = if rand.chance(mut r, 0.15) { rand.between(mut r, 0, payload.len + 3) } else { payload.len + 4 }
+    Hello { declared, payload, keep }
+}
+
+fn hello_bytes(h: Hello) -> u8[] {
+    var out: u8[] = []
+    io.put_be32(mut out, h.declared)
+    io.append(mut out, h.payload)
+    slices.clone(out[..slices.min([h.keep, out.len]) ?? out.len])
+}
+
+struct Expected {
+    failure: str
+    names: str[]
+}
+
+fn expected_hello(data: u8[]) -> Expected {
+    let none_named: str[] = []
+    if data.len < 4 {
+        return Expected { failure: "Io", names: none_named }
+    }
+    let size = io.be32(data, 0)
+    if size < 1 || size > max_packet {
+        return Expected { failure: "Protocol", names: none_named }
+    }
+    if data.len < 4 + size {
+        return Expected { failure: "Io", names: none_named }
+    }
+    let p = data[4..4 + size]
+    if p[0] != 2 {
+        return Expected { failure: "Protocol", names: none_named }
+    }
+    if p.len < 5 {
+        return Expected { failure: "BadMessage", names: none_named }
+    }
+    if io.be32(p, 1) < 3 {
+        return Expected { failure: "Unsupported", names: none_named }
+    }
+    var names: str[] = []
+    var at = 5
+    for at < p.len {
+        var pair: str[] = []
+        for _ in 0..2 {
+            if at + 4 > p.len || at + 4 + io.be32(p, at) > p.len {
+                return Expected { failure: "BadMessage", names: none_named }
+            }
+            let n = io.be32(p, at)
+            pair.push(str(p[at + 4..at + 4 + n]))
+            at += 4 + n
+        }
+        names.push(pair[0])
+    }
+    Expected { failure: "", names }
+}
+
+fn hello_outcome(stream: io.Stream, names: str[]) -> str {
     using client = connect(stream) catch {
         e => return error_name(e)
+    }
+    for name in ["posix-rename@openssh.com", "x@example.com", "statvfs@openssh.com", "", "hardlink@openssh.com"] {
+        if supports(client.handle, name) != slices.contains(names, name) {
+            return "wrong extensions"
+        }
     }
     ""
 }
 
-fn test_malformed_version_is_refused(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let hostile = net.stream(ends.second)
-    io.write_all(hostile, [0, 0, 0, 5, 2, 0, 0, 0, 2]) or panic("write")
-    let failure = connect_failure(net.stream(ends.first))
-    testing.error_if(t, failure != "Unsupported", "an old server must be refused, got {failure}")
+fn test_connect_takes_only_a_well_formed_version_three_reply(t: *testing.T) {
+    let _ = t.check_property(200, 605, random_hello, fn(h: Hello) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        let data = hello_bytes(h)
+        io.write_all(net.stream(ends.second), data) or panic("write")
+        net.shutdown_write(ends.second) or panic("shutdown")
+        let want = expected_hello(data)
+        hello_outcome(net.stream(ends.first), want.names) == want.failure
+    })
 }
 
-fn test_oversized_packet_is_refused(t: *testing.T) {
+fn test_the_server_announces_exactly_its_documented_extensions_and_sane_limits(t: *testing.T) {
+    let documented = ["posix-rename@openssh.com", "statvfs@openssh.com", "fstatvfs@openssh.com", "hardlink@openssh.com", "fsync@openssh.com", "limits@openssh.com"]
+    let root = file.temp_dir("sftp-extensions") or panic("temp dir")
+    defer file.remove_all(root) or {}
+    file.mkdir("{root}/d") or panic("mkdir")
     using ends = net.socketpair() or panic("socketpair")
-    let hostile = net.stream(ends.second)
-    io.write_all(hostile, [0x7f, 0xff, 0xff, 0xff, 2]) or panic("write")
-    let failure = connect_failure(net.stream(ends.first))
-    testing.error_if(t, failure != "Protocol", "an oversized packet must be refused, got {failure}")
-}
-
-fn test_subsystem_over_ssh(t: *testing.T) {
-    let root = file.temp_dir("sftp-ssh") or panic("temp dir")
-    file.write_text("{root}/hello.txt", "over ssh") or panic("seed")
-    let host = key.signer(x509.PrivateKey.Ed25519(crypto.random(32))) or panic("host key")
-    let server_config = ssh.ServerConfig {
-        host_keys: [host]
-        auth: ssh.ServerAuth { methods: ["password"], password: fn(user, password) { user == "alice" && password == "secret" } }
-        channels: handler(root)
-    }
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_ssh(net.stream(ends.second), server_config)
-    let client_config = ssh.ClientConfig {
-        user: "alice"
-        verify_host_key: ssh.accept_any_host_key()
-        auth: [ssh.AuthMethod.Password("secret")]
-    }
-    using conn = ssh.client(net.stream(ends.first), client_config) or panic("ssh client")
-    using client = open(conn) or panic("open sftp")
+    spawn serve_in(net.stream(ends.second), root)
+    using client = connect(net.stream(ends.first)) or panic("connect")
     let c = client.handle
-    let data = read_file(c, "hello.txt") or panic("read")
-    testing.error_if(t, str(data) != "over ssh", "read {str(data)}")
-    let big = pattern(2 * 1024 * 1024, 5)
-    write_file(c, "up.bin", big, 0o644) or panic("write")
-    let stored = file.read_file("{root}/up.bin") or panic("disk")
-    testing.error_if(t, !same(stored, big), "upload differs")
-    let back = read_file(c, "up.bin") or panic("download")
-    testing.error_if(t, !same(back, big), "download differs")
-    expect_failure(t, "escape through ssh", "NotFound", read_failure(c, "../../etc/passwd"))
-    file.remove_all(root) or panic("remove")
+    let gen = fn(mut r: rand.Rng) -> str {
+        if rand.chance(mut r, 0.5) {
+            return rand.pick(mut r, documented) ?? ""
+        }
+        let base = rand.pick(mut r, documented) ?? ""
+        rand.pick(mut r, ["{base}x", base[1..], "nonsense@example.com", text.upper(base), ""]) ?? ""
+    }
+    let _ = t.check_property(60, 606, gen, fn(name: str) -> bool { supports(c, name) == slices.contains(documented, name) })
+    let found = limits(c) or panic("limits")
+    testing.error_if(t, found.read_length <= 0 || found.write_length <= 0 || found.read_length > found.packet_length || found.write_length > found.packet_length || found.open_handles <= 0, "limits {found.packet_length} {found.read_length} {found.write_length} {found.open_handles}")
+    let disk = file.disk_usage(root) or panic("disk usage")
+    for path in [".", "d", "/d/..", "missing/.."] {
+        let vfs = statvfs(c, path) or panic("statvfs {path}")
+        let counted = vfs.blocks * vfs.fragment_size
+        testing.error_if(t, counted > disk.total || disk.total - counted >= vfs.fragment_size || vfs.files != disk.files, "statvfs of {path} reports {vfs.blocks} blocks of {vfs.fragment_size} bytes, the disk holds {disk.total}")
+    }
 }
 
 fn serve_ssh(stream: io.Stream, config: ssh.ServerConfig) {
@@ -474,40 +1633,95 @@ fn tunnel_refused(conn: ssh.Connection) -> bool {
     false
 }
 
-fn test_other_channels_and_subsystems_are_refused(t: *testing.T) {
-    let root = file.temp_dir("sftp-refuse") or panic("temp dir")
+struct Shipped {
+    body: u8[]
+    escape: str
+    subsystem: str
+}
+
+fn ssh_pair_config(root: str) -> ssh.ServerConfig {
     let host = key.signer(x509.PrivateKey.Ed25519(crypto.random(32))) or panic("host key")
-    let server_config = ssh.ServerConfig {
+    ssh.ServerConfig {
         host_keys: [host]
-        auth: ssh.ServerAuth { methods: ["password"], password: fn(user, password) { true } }
+        auth: ssh.ServerAuth { methods: ["password"], password: fn(user, password) { user == "alice" && password == "secret" } }
         channels: handler(root)
     }
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_ssh(net.stream(ends.second), server_config)
-    let client_config = ssh.ClientConfig {
-        user: "alice"
-        verify_host_key: ssh.accept_any_host_key()
-        auth: [ssh.AuthMethod.Password("x")]
+}
+
+fn shipped_agrees(conn: ssh.Connection, root: str, s: Shipped) -> bool {
+    using client = open(conn) or return false
+    let c = client.handle
+    write_file(c, "up.bin", s.body, 0o644) or return false
+    let stored = file.read_file("{root}/up.bin") or return false
+    let back = read_file(c, "up.bin") or return false
+    slices.equal(stored, s.body) && slices.equal(back, s.body) && fetch_outcome(c, s.escape) == "NotFound"
+}
+
+fn test_sftp_over_ssh_moves_files_stays_in_the_root_and_refuses_other_channels(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Shipped {
+        let depth = rand.between(mut r, 1, 6)
+        Shipped {
+            body: large_payload(mut r, rand.pick(mut r, [0, 1, 70000, 400000]) ?? 1)
+            escape: "{text.repeat("../", depth)}{rand.pick(mut r, ["secret.txt", "etc/passwd"]) ?? "x"}"
+            subsystem: rand.pick(mut r, ["shell", "sftp2", "SFTP", "", "sftp "]) ?? "shell"
+        }
     }
-    using conn = ssh.client(net.stream(ends.first), client_config) or panic("ssh client")
-    testing.error_if(t, !subsystem_refused(conn, "shell"), "an unknown subsystem must be refused")
-    testing.error_if(t, !tunnel_refused(conn), "direct-tcpip must be refused by the sftp handler")
-    file.remove_all(root) or panic("remove")
+    let _ = t.check_property(4, 607, gen, fn(s: Shipped) -> bool {
+        let parent = file.temp_dir("sftp-ssh") or panic("temp dir")
+        defer file.remove_all(parent) or {}
+        let root = "{parent}/root"
+        file.mkdir(root) or panic("mkdir")
+        file.write_text("{parent}/secret.txt", "outside") or panic("secret")
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_ssh(net.stream(ends.second), ssh_pair_config(root))
+        let client_config = ssh.ClientConfig {
+            user: "alice"
+            verify_host_key: ssh.accept_any_host_key()
+            auth: [ssh.AuthMethod.Password("secret")]
+        }
+        using conn = ssh.client(net.stream(ends.first), client_config) or return false
+        shipped_agrees(conn, root, s) && subsystem_refused(conn, s.subsystem) && tunnel_refused(conn)
+    })
 }
 
 fn serve_from_in(stream: io.Stream, root: str, start: str) {
     serve_from(stream, root, start) or {}
 }
 
-fn test_relative_paths_start_in_the_start_directory(t: *testing.T) {
-    let root = file.temp_dir("sftp-start") or panic("temp dir")
-    defer file.remove_all(root) or {}
-    file.mkdir("{root}/home") or panic("mkdir")
-    using ends = net.socketpair() or panic("socketpair")
-    spawn serve_from_in(net.stream(ends.second), root, "/home")
-    using client = connect(net.stream(ends.first)) or panic("connect")
-    write_file(client.handle, "note.txt", bytes("hi"), 0o600) or panic("write_file")
-    testing.error_if(t, (file.read_text("{root}/home/note.txt") or "") != "hi", "a relative path did not land in the start directory")
-    write_file(client.handle, "/top.txt", bytes("top"), 0o600) or panic("write_file")
-    testing.error_if(t, (file.read_text("{root}/top.txt") or "") != "top", "an absolute path did not stay relative to the root")
+struct Started {
+    start: str
+    path: str
+}
+
+fn landing(start: str, path: str) -> str {
+    let full = if text.starts_with(path, "/") { path } else { "{start}/{path}" }
+    var done: str[] = []
+    for part in parts_of(full) {
+        if part == ".." {
+            let _ = done.pop()
+        } else {
+            done.push(part)
+        }
+    }
+    text.join(done, "/")
+}
+
+fn test_relative_paths_start_in_the_start_directory_and_absolute_ones_at_the_root(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Started {
+        let start = rand.pick(mut r, ["/", "/home", "/home/u", "home/v"]) ?? "/"
+        let path = rand.pick(mut r, ["note.txt", "/top.txt", "../up.txt", "../../../high.txt", "./here.txt", "/home/abs.txt"]) ?? "note.txt"
+        Started { start, path }
+    }
+    let _ = t.check_property(30, 608, gen, fn(s: Started) -> bool {
+        let root = file.temp_dir("sftp-start") or panic("temp dir")
+        defer file.remove_all(root) or {}
+        for d in ["home/u", "home/v"] {
+            file.mkdir_all("{root}/{d}") or panic("mkdir")
+        }
+        using ends = net.socketpair() or panic("socketpair")
+        spawn serve_from_in(net.stream(ends.second), root, s.start)
+        using client = connect(net.stream(ends.first)) or panic("connect")
+        write_file(client.handle, s.path, bytes(s.path), 0o600) or return false
+        (file.read_text("{root}/{landing(s.start, s.path)}") or "") == s.path
+    })
 }

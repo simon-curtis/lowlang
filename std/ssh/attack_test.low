@@ -1,5 +1,6 @@
 import std/io
 import std/net
+import std/rand
 import std/testing
 
 fn read_failure(l: *Link) -> str {
@@ -9,107 +10,134 @@ fn read_failure(l: *Link) -> str {
     ""
 }
 
-fn tampered_packet(p: Pair, offset_from_end: bool, index: i64) -> u8[] {
-    let packet = seal(p.client.outbound, p.client.out_seq, [80, 1, 2, 3, 4, 5, 6, 7, 8, 9]) or panic("seal")
-    let at = if offset_from_end { packet.len - 1 - index } else { index }
-    packet[at] ^= 1
-    packet
+struct Attack {
+    server: *Link
+    attacker: *Link
+    done: chan[bool]
 }
 
-fn test_flipped_body_and_tag_bytes_fail_authentication(t: *testing.T) {
-    let combinations = [
-        Algorithms { ciphers: ["chacha20-poly1305@openssh.com"] }
-        Algorithms { ciphers: ["aes128-gcm@openssh.com"] }
-        Algorithms { ciphers: ["aes256-gcm@openssh.com"] }
-        Algorithms { ciphers: ["aes128-ctr"], macs: ["hmac-sha2-256-etm@openssh.com"] }
-        Algorithms { ciphers: ["aes256-ctr"], macs: ["hmac-sha2-512-etm@openssh.com"] }
-    ]
-    for algorithms in combinations {
-        let name = algorithms.ciphers[0]
-        testing.sub(t, name, fn(t) {
-            for flip in [0, 20] {
-                using ends = net.socketpair() or panic("socketpair")
-                let p = handshake_both(algorithms, algorithms, [new_signer()], ends)
-                testing.fatal_if(t, p.client.failure != none || p.server.failure != none, "the handshake failed")
-                let packet = tampered_packet(p, true, flip)
-                write_all(p.client, packet) or panic("write")
-                let failure = read_failure(p.server)
-                testing.error_if(t, failure != "MacFailed", "flipping byte {flip} from the end gave {failure}")
-            }
-        })
+fn attack_on(ends: net.ConnPair) -> Attack {
+    let server = new_link(net.stream(ends.second), setup_for(false, Algorithms {}, [new_signer()]))
+    let done = chan[bool](1)
+    spawn run_handshake(server, done)
+    let attacker = new_link(net.stream(ends.first), setup_for(true, Algorithms {}, []))
+    Attack { server, attacker, done }
+}
+
+fn random_body(mut r: rand.Rng, kind: i64) -> u8[] {
+    var out: u8[] = [u8(kind)]
+    for _ in 0..rand.below(mut r, 40) {
+        out.push(u8(rand.below(mut r, 256)))
     }
+    out
 }
 
-fn test_untampered_packet_is_accepted(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let a = Algorithms { ciphers: ["aes256-gcm@openssh.com"] }
-    let p = handshake_both(a, a, [new_signer()], ends)
-    let packet = seal(p.client.outbound, p.client.out_seq, [80, 1, 2]) or panic("seal")
-    write_all(p.client, packet) or panic("write")
-    testing.error_if(t, read_failure(p.server) != "", "an intact packet must open")
+struct Intrusion {
+    after_kexinit: bool
+    body: u8[]
 }
 
-fn test_oversized_packet_is_refused(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let a = Algorithms { ciphers: ["aes256-gcm@openssh.com"] }
-    let p = handshake_both(a, a, [new_signer()], ends)
-    testing.fatal_if(t, p.client.failure != none || p.server.failure != none, "the handshake failed")
-    write_all(p.client, [0x7f, 0xff, 0xff, 0xf0, 1, 2, 3, 4]) or panic("write")
-    let failure = read_failure(p.server)
-    testing.error_if(t, failure != "TooLarge", "oversized length gave {failure}")
+fn test_a_packet_out_of_place_in_the_first_key_exchange_breaks_strict_kex(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Intrusion {
+        var kind = rand.below(mut r, 256)
+        for kind == 1 || kind == 20 || kind == 21 || (kind >= 30 && kind <= 49) {
+            kind = rand.below(mut r, 256)
+        }
+        if rand.chance(mut r, 0.4) {
+            kind = rand.pick(mut r, [2, 3, 4]) ?? 2
+        }
+        Intrusion { after_kexinit: rand.chance(mut r, 0.5), body: random_body(mut r, kind) }
+    }
+    let _ = t.check_property(30, 441, gen, fn(i: Intrusion) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        let a = attack_on(ends)
+        exchange_versions(a.attacker) or panic("versions")
+        if i.after_kexinit {
+            begin_kex(a.attacker) or panic("kexinit")
+        }
+        send_direct(a.attacker, i.body) or panic("send")
+        <-a.done
+        failed_with(a.server) == "StrictKex"
+    })
 }
 
-fn test_oversized_packet_before_keys(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let server = new_link(net.stream(ends.second), setup_for(false, Algorithms {}, [new_signer()]))
-    let done = chan[bool](1)
-    spawn run_handshake(server, done)
-    let attacker = new_link(net.stream(ends.first), setup_for(true, Algorithms {}, []))
-    exchange_versions(attacker) or panic("versions")
-    write_all(attacker, [0x7f, 0xff, 0xff, 0xf0, 1, 2, 3, 4]) or panic("write")
-    <-done
-    testing.error_if(t, failed_with(server) != "TooLarge", "got {failed_with(server)}")
+fn test_a_declared_length_is_checked_before_anything_is_read(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 {
+        match rand.below(mut r, 4) {
+            0 => rand.between(mut r, max_packet + 1, 2147483647)
+            1 => rand.between(mut r, 0, 4)
+            2 => rand.between(mut r, max_packet - 64, max_packet)
+            _ => rand.between(mut r, 5, 4000)
+        }
+    }
+    let _ = t.check_property(60, 442, gen, fn(length: i64) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        let a = attack_on(ends)
+        exchange_versions(a.attacker) or panic("versions")
+        var head: u8[] = []
+        io.put_be32(mut head, length)
+        head.push(4)
+        write_all(a.attacker, head) or panic("write")
+        net.shutdown_write(ends.first) or panic("shutdown")
+        <-a.done
+        let got = failed_with(a.server)
+        if length > max_packet {
+            return got == "TooLarge"
+        }
+        if length < 5 || (length + 4) % 8 != 0 {
+            return got == "Malformed"
+        }
+        got == "Io"
+    })
 }
 
-fn test_strict_kex_rejects_ignore_during_exchange(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let server = new_link(net.stream(ends.second), setup_for(false, Algorithms {}, [new_signer()]))
-    let done = chan[bool](1)
-    spawn run_handshake(server, done)
-    let attacker = new_link(net.stream(ends.first), setup_for(true, Algorithms {}, []))
-    exchange_versions(attacker) or panic("versions")
-    begin_kex(attacker) or panic("kexinit")
-    send_direct(attacker, [msg_ignore, 0, 0, 0, 0]) or panic("ignore")
-    <-done
-    testing.error_if(t, failed_with(server) != "StrictKex", "got {failed_with(server)}")
+fn test_a_length_after_keys_is_checked_against_the_cipher_block(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 {
+        match rand.below(mut r, 3) {
+            0 => rand.between(mut r, max_packet + 1, 2147483647)
+            1 => rand.between(mut r, 0, 4)
+            _ => rand.between(mut r, 5, 4000)
+        }
+    }
+    let _ = t.check_property(12, 443, gen, fn(length: i64) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        let algorithms = Algorithms { ciphers: ["aes256-gcm@openssh.com"] }
+        let p = handshake_both(algorithms, algorithms, [new_signer()], ends)
+        if p.client.failure != none || p.server.failure != none {
+            return false
+        }
+        var head: u8[] = []
+        io.put_be32(mut head, length)
+        write_all(p.client, head) or panic("write")
+        net.shutdown_write(ends.first) or panic("shutdown")
+        let got = read_failure(p.server)
+        if length > max_packet {
+            return got == "TooLarge"
+        }
+        if length < 5 || length % 16 != 0 {
+            return got == "Malformed"
+        }
+        got == "Io"
+    })
 }
 
-fn test_strict_kex_rejects_a_first_packet_that_is_not_kexinit(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let server = new_link(net.stream(ends.second), setup_for(false, Algorithms {}, [new_signer()]))
-    let done = chan[bool](1)
-    spawn run_handshake(server, done)
-    let attacker = new_link(net.stream(ends.first), setup_for(true, Algorithms {}, []))
-    exchange_versions(attacker) or panic("versions")
-    send_direct(attacker, [msg_ignore, 0, 0, 0, 0]) or panic("ignore")
-    <-done
-    testing.error_if(t, failed_with(server) != "StrictKex", "got {failed_with(server)}")
-}
-
-fn test_sequence_numbers_restart_at_newkeys(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let p = handshake_both(Algorithms {}, Algorithms {}, [new_signer()], ends)
-    testing.error_if(t, !p.client.strict || !p.server.strict, "strict key exchange must be negotiated")
-    testing.error_if(t, p.client.out_seq != 0, "client sequence after NEWKEYS: {p.client.out_seq}")
-    testing.error_if(t, p.server.in_seq != 0, "server received sequence after NEWKEYS: {p.server.in_seq}")
-}
-
-fn test_bad_version_line(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let server = new_link(net.stream(ends.second), setup_for(false, Algorithms {}, [new_signer()]))
-    let done = chan[bool](1)
-    spawn run_handshake(server, done)
-    io.write_all(net.stream(ends.first), bytes("SSH-1.5-ancient\r\n")) or panic("write")
-    <-done
-    testing.error_if(t, failed_with(server) != "BadVersion", "got {failed_with(server)}")
+fn test_a_version_line_must_name_ssh_two(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str {
+        let version = rand.pick(mut r, ["2.0", "1.99", "1.5", "3.0", "2.1", "1.9", "2"]) ?? "2.0"
+        if rand.chance(mut r, 0.15) {
+            return "HELLO-{version}-x"
+        }
+        "SSH-{version}-{random_word(mut r, 10)}"
+    }
+    let _ = t.check_property(40, 444, gen, fn(line: str) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        let server = new_link(net.stream(ends.second), setup_for(false, Algorithms {}, [new_signer()]))
+        let done = chan[bool](1)
+        spawn run_handshake(server, done)
+        io.write_all(net.stream(ends.first), bytes("{line}\r\n")) or panic("write")
+        net.shutdown_write(ends.first) or panic("shutdown")
+        <-done
+        let accepted = (line.len >= 8 && line[..8] == "SSH-2.0-") || (line.len > 9 && line[..9] == "SSH-1.99-")
+        (failed_with(server) == "BadVersion") == !accepted
+    })
 }

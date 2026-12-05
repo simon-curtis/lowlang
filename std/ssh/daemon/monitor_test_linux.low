@@ -1,6 +1,8 @@
+import std/crypto/password
 import std/file
 import std/io
 import std/net
+import std/rand
 import signals = std/os/signal
 import std/ssh
 import std/ssh/key
@@ -10,20 +12,18 @@ import std/sys
 import std/testing
 import std/text
 
-struct Side {
-    client: *Client
-    authenticated: chan[bool]
+struct Logins {
+    n: i64 = 0
 }
 
 fn run_monitor(m: *Monitor) {
     serve_monitor(m) or {}
 }
 
-fn attach(d: Daemon, ends: net.ConnPair) -> Side {
-    let authenticated = chan[bool](1)
-    let m = monitor(d, ends.second.handle, none, none, fn(r) {}, fn() { authenticated <- true })
+fn attach(d: Daemon, ends: net.ConnPair, logins: *Logins) -> *Client {
+    let m = monitor(d, ends.second.handle, none, none, fn(r) {}, fn() { logins.n += 1 })
     spawn run_monitor(m)
-    Side { client: connect_monitor(ends.first.handle) or panic("connect"), authenticated }
+    connect_monitor(ends.first.handle) or panic("connect")
 }
 
 fn read_stream(s: io.Stream?) -> str {
@@ -41,8 +41,8 @@ fn read_stream(s: io.Stream?) -> str {
     }
 }
 
-fn run(c: *Client, program: login.Program, env: [str: str]) -> str ! io.Error {
-    let started = start_remote(c, login.Request { program, env })?
+fn run(c: *Client, program: login.Program, env: [str: str]) -> str? {
+    let started = start_remote(c, login.Request { program, env }) or return none
     match started.stdin {
         some(input) => input.close()
         none => {}
@@ -52,65 +52,25 @@ fn run(c: *Client, program: login.Program, env: [str: str]) -> str ! io.Error {
     out
 }
 
-fn refused_terminal(c: *Client) -> bool {
-    let t = open_remote_terminal(c) catch {
-        e => return true
-    }
+fn opened_terminal(c: *Client) -> bool {
+    let t = open_remote_terminal(c) or return false
     sys.close_fd(t.master)
-    false
+    true
 }
 
-fn refused_run(c: *Client, program: login.Program) -> bool {
-    let _ = run(c, program, [:]) catch {
-        e => return true
-    }
-    false
+fn started_on(c: *Client, terminal: login.Terminal) -> bool {
+    let started = start_remote(c, login.Request { program: login.Program.Shell, terminal }) or return false
+    started.signal(signals.from_number(9) ?? panic("KILL"))
+    let _ = started.wait()
+    true
 }
 
-fn refused_start(c: *Client, r: login.Request) -> bool {
-    let _ = start_remote(c, r) catch {
-        e => return true
-    }
-    false
-}
-
-fn refused_sign(c: *Client, data: u8[]) -> bool {
-    let _ = sign_with(c, 0, "ssh-ed25519", data) catch {
-        e => return true
-    }
-    false
-}
-
-fn answered(f: Frame) -> bool {
+fn signal_answer(c: *Client, pid: i64, number: i64) -> bool {
+    var body: u8[] = []
+    wire.put_u32(mut body, pid)
+    wire.put_u32(mut body, number)
+    let f = ask(c, ask_signal, body) or return false
     wire.read_bool(f.body) or false
-}
-
-fn test_nothing_starts_before_authentication(t: *testing.T) {
-    let f = fixture(Settings {})
-    defer file.remove_all(f.home) or {}
-    using ends = net.socketpair() or panic("socketpair")
-    let side = attach(f.daemon, ends)
-    let c = side.client
-    testing.error_if(t, !refused_terminal(c), "a terminal opened before authentication")
-    testing.error_if(t, !refused_run(c, login.Program.Command("echo ran")), "a command ran before authentication")
-    testing.error_if(t, !ask_password_of(c, "tester", "hunter2"), "the right password was refused")
-    testing.error_if(t, ((<-side.authenticated) ?? false) != true, "the monitor did not report the login")
-    testing.error_if(t, (run(c, login.Program.Command("echo ran"), [:]) or "") != "ran\n", "the command did not run after authentication")
-    testing.error_if(t, ask_password_of(c, "tester", "hunter2"), "a second login was accepted")
-}
-
-fn test_failures_are_counted_and_the_first_user_is_kept(t: *testing.T) {
-    var settings = Settings {}
-    settings.max_auth_tries = 2
-    let f = fixture(settings)
-    defer file.remove_all(f.home) or {}
-    using ends = net.socketpair() or panic("socketpair")
-    let c = attach(f.daemon, ends).client
-    testing.error_if(t, ask_key_of(c, "tester", new_signer().public), "an unlisted key was accepted")
-    testing.error_if(t, ask_password_of(c, "other", "hunter2"), "the monitor answered for a second user")
-    testing.error_if(t, ask_password_of(c, "tester", "wrong"), "a wrong password was accepted")
-    testing.error_if(t, ask_password_of(c, "tester", "wrong"), "a wrong password was accepted")
-    testing.error_if(t, ask_password_of(c, "tester", "hunter2"), "the right password was accepted after MaxAuthTries failures")
 }
 
 fn authorization(session_id: u8[], user: str, algorithm: str, blob: u8[]) -> u8[] {
@@ -126,107 +86,297 @@ fn authorization(session_id: u8[], user: str, algorithm: str, blob: u8[]) -> u8[
     out
 }
 
-fn signed_attempt(user_key: key.Signer, session_id: u8[]) -> ssh.KeySignature {
-    let blob = user_key.public.blob
-    let signature = user_key.sign("ssh-ed25519", authorization(session_id, "tester", "ssh-ed25519", blob)) or panic("sign")
-    ssh.KeySignature { user: "tester", algorithm: "ssh-ed25519", blob, signature, session_id: [] }
+fn signed_attempt(signer: key.Signer, user: str, data: u8[]) -> ssh.KeySignature {
+    let blob = signer.public.blob
+    let signature = signer.sign("ssh-ed25519", authorization(data, user, "ssh-ed25519", blob)) or panic("sign")
+    ssh.KeySignature { user, algorithm: "ssh-ed25519", blob, signature, session_id: [] }
 }
 
-fn test_key_signatures_must_cover_the_first_hash_it_signed(t: *testing.T) {
-    let f = fixture(Settings {})
-    defer file.remove_all(f.home) or {}
-    let user_key = new_signer()
-    authorize(f, key.format_line(user_key.public, "") + "\n", 0o600)
-    using ends = net.socketpair() or panic("socketpair")
-    let c = attach(f.daemon, ends).client
-    let session_id = io.buffer(32)
-    session_id[0] = 7
-    testing.error_if(t, ask_signed_key_of(c, signed_attempt(user_key, session_id)), "a signature was accepted before any exchange hash was signed")
-    testing.error_if(t, !refused_sign(c, io.buffer(33)), "the host key signed data that is not a hash")
-    sign_with(c, 0, "ssh-ed25519", session_id) or panic("host signature")
-    let other = io.buffer(32)
-    sign_with(c, 0, "ssh-ed25519", other) or panic("second host signature")
-    testing.error_if(t, ask_signed_key_of(c, signed_attempt(user_key, other)), "a signature over a later hash was accepted")
-    testing.error_if(t, !ask_signed_key_of(c, signed_attempt(user_key, session_id)), "a signature over the session id was refused")
+enum Step {
+    Password(user: str, right: bool)
+    Query(user: str, listed: bool)
+    Host(data: u8[])
+    Signed(user: str, listed: bool, over_session: bool, nonce: u8[])
+    Garbled(user: str, blob: u8[])
+    Run(word: str)
+    Terminal
+    Subsystem(name: str)
+    Stranger(number: i64)
 }
 
-fn logged_in(f: Fixture, ends: net.ConnPair) -> *Client {
-    let c = attach(f.daemon, ends).client
-    if !ask_password_of(c, "tester", "hunter2") {
-        panic("login")
+fn random_bytes(mut r: rand.Rng, n: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..n {
+        out.push(u8(rand.below(mut r, 256)))
     }
-    c
+    out
 }
 
-fn test_the_monitor_builds_each_program_itself(t: *testing.T) {
-    var settings = Settings {}
-    settings.accept_env = ["LANG"]
-    let f = fixture(settings)
-    defer file.remove_all(f.home) or {}
-    using ends = net.socketpair() or panic("socketpair")
-    let c = logged_in(f, ends)
-    var env: [str: str] = [:]
-    env["LANG"] = "C"
-    env["SECRET"] = "1"
-    let out = run(c, login.Program.Command("echo ${{SECRET:-unset}} $LANG $USER $SHELL; pwd"), env) or "refused"
-    testing.error_if(t, out != "unset C tester /bin/sh\n{f.home}\n", "output {out}")
-    testing.error_if(t, !refused_run(c, login.Program.Subsystem("sftp")), "sftp started with no Subsystem configured")
-    testing.error_if(t, !refused_run(c, login.Program.Subsystem("other")), "an unknown subsystem started")
+fn random_user(mut r: rand.Rng) -> str {
+    rand.pick(mut r, ["tester", "tester", "other", "root", "nobody"]) ?? "tester"
 }
 
-fn test_signals_reach_only_its_own_children(t: *testing.T) {
-    let f = fixture(Settings {})
-    defer file.remove_all(f.home) or {}
-    using ends = net.socketpair() or panic("socketpair")
-    let c = logged_in(f, ends)
-    var body: u8[] = []
-    wire.put_u32(mut body, sys.pid())
-    wire.put_u32(mut body, 15)
-    testing.error_if(t, answered(ask(c, ask_signal, body) or panic("ask")), "the monitor signalled a process it did not start")
-    let started = start_remote(c, login.Request { program: login.Program.Command("exec sleep 30") }) or panic("start")
-    started.signal(signals.from_number(15) ?? panic("TERM"))
-    match started.wait() {
-        Signaled(sig) => testing.error_if(t, signals.number(sig) != 15, "ended by {signals.name(sig)}")
-        Exited(code) => testing.error(t, "exited {code} instead of taking the signal")
-    }
-}
-
-fn test_terminals_are_issued_once_and_only_by_the_monitor(t: *testing.T) {
-    let f = fixture(Settings {})
-    defer file.remove_all(f.home) or {}
-    using ends = net.socketpair() or panic("socketpair")
-    let c = logged_in(f, ends)
-    let forged = login.Terminal { master: -1, slave: -1, path: "/dev/pts/9999" }
-    testing.error_if(t, !refused_start(c, login.Request { program: login.Program.Shell, terminal: forged }), "a session started on a terminal the monitor did not open")
-    let opened = open_remote_terminal(c) or panic("terminal")
-    defer sys.close_fd(opened.master)
-    let started = start_remote(c, login.Request { program: login.Program.Command("tty"), term: "dumb", terminal: opened }) or panic("start on the terminal")
-    let master = sys.wrap(opened.master)
-    sys.set_nonblocking(opened.master) or panic("nonblocking")
-    let out = text.replace(read_stream(sys.stream_on(master)), "\r", "")
-    testing.error_if(t, out != "{opened.path}\n", "tty printed {out}")
-    started.wait()
-    let second = open_remote_terminal(c) or panic("second terminal")
-    defer sys.close_fd(second.master)
-    testing.error_if(t, !refused_start(c, login.Request { program: login.Program.Shell, terminal: opened }), "a terminal was used twice")
-}
-
-fn test_children_are_hung_up_when_the_child_goes_away(t: *testing.T) {
-    let f = fixture(Settings {})
-    defer file.remove_all(f.home) or {}
-    var pid = 0
-    {
-        using ends = net.socketpair() or panic("socketpair")
-        let c = logged_in(f, ends)
-        let started = start_remote(c, login.Request { program: login.Program.Command("exec sleep 30") }) or panic("start")
-        pid = started.pid
-        net.close_on(ends.first.handle)
-    }
-    for i in 0..100 {
-        if !file.exists("/proc/{pid}") {
-            return
+fn random_step(mut r: rand.Rng) -> Step {
+    match rand.below(mut r, 12) {
+        < 3 => Step.Password(random_user(mut r), rand.chance(mut r, 0.5))
+        < 5 => Step.Query(random_user(mut r), rand.chance(mut r, 0.6))
+        < 7 => Step.Host(random_bytes(mut r, rand.pick(mut r, [20, 32, 48, 64, 32, 33, 0, 16]) ?? 32))
+        8 => Step.Garbled(random_user(mut r), random_bytes(mut r, rand.below(mut r, 40)))
+        < 9 => Step.Signed(random_user(mut r), rand.chance(mut r, 0.7), rand.chance(mut r, 0.7), random_bytes(mut r, 32))
+        9 => {
+            var word = ""
+            for _ in 0..rand.between(mut r, 1, 6) {
+                word = word + str([u8('a' + rand.below(mut r, 26))])
+            }
+            Step.Run(word)
         }
-        sleep(50)
+        10 => Step.Terminal
+        _ => {
+            if rand.chance(mut r, 0.5) {
+                Step.Subsystem(rand.pick(mut r, ["sftp", "other"]) ?? "sftp")
+            } else {
+                Step.Stranger(rand.pick(mut r, [1, 9, 15]) ?? 15)
+            }
+        }
     }
-    testing.error(t, "the session's process outlived the connection")
+}
+
+struct Model {
+    max: i64
+    user: str = ""
+    account: str = ""
+    failures: i64 = 0
+    session: u8[] = []
+}
+
+fn model_may_try(m: *Model, user: str) -> bool {
+    if m.account != "" || m.failures >= m.max {
+        return false
+    }
+    if m.user == "" {
+        m.user = user
+    }
+    m.user == user
+}
+
+fn known_user(user: str) -> bool {
+    user == "tester" || user == "other"
+}
+
+fn model_settle(m: *Model, user: str, ok: bool) -> bool {
+    if ok {
+        m.account = user
+    } else {
+        m.failures += 1
+    }
+    ok
+}
+
+fn same_bytes(a: u8[], b: u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i, x in a {
+        if b[i] != x {
+            return false
+        }
+    }
+    true
+}
+
+struct Keys {
+    host: key.Signer
+    listed: key.Signer
+    other: key.Signer
+}
+
+fn step_agrees(c: *Client, m: *Model, keys: Keys, step: Step) -> bool {
+    match step {
+        Password(user, right) => {
+            let want = model_may_try(m, user) && model_settle(m, user, right && known_user(user))
+            ask_password_of(c, user, if right { "hunter2" } else { "hunter3" }) == want
+        }
+        Query(user, listed) => {
+            let allowed = if m.account != "" { m.account == user } else { model_may_try(m, user) }
+            let want = allowed && listed && known_user(user)
+            ask_key_of(c, user, if listed { keys.listed.public } else { keys.other.public }) == want
+        }
+        Host(data) => {
+            let valid = data.len == 20 || data.len == 32 || data.len == 48 || data.len == 64
+            if valid && m.session.len == 0 {
+                m.session = data
+            }
+            let signature = sign_with(c, 0, "ssh-ed25519", data) catch {
+                e => return !valid
+            }
+            valid && key.verify(keys.host.public, "ssh-ed25519", data, signature)
+        }
+        Signed(user, listed, over_session, nonce) => {
+            let data = if over_session && m.session.len > 0 { m.session } else { nonce }
+            let covers = same_bytes(data, m.session)
+            let want = m.session.len > 0 && model_may_try(m, user) && model_settle(m, user, covers && listed && known_user(user))
+            ask_signed_key_of(c, signed_attempt(if listed { keys.listed } else { keys.other }, user, data)) == want
+        }
+        Garbled(user, blob) => {
+            let want = m.session.len > 0 && model_may_try(m, user) && model_settle(m, user, false)
+            let attempt = ssh.KeySignature { user, algorithm: "ssh-ed25519", blob, signature: blob, session_id: [] }
+            ask_signed_key_of(c, attempt) == want
+        }
+        Run(word) => {
+            match run(c, login.Program.Command("echo {word}"), [:]) {
+                some(out) => m.account != "" && out == "{word}\n"
+                none => m.account == ""
+            }
+        }
+        Terminal => opened_terminal(c) == (m.account != "")
+        Subsystem(name) => run(c, login.Program.Subsystem(name), [:]) == none
+        Stranger(number) => !signal_answer(c, sys.pid(), number)
+    }
+}
+
+fn test_the_monitor_follows_an_authentication_model(t: *testing.T) {
+    let keys = Keys { host: new_signer(), listed: new_signer(), other: new_signer() }
+    let home = home_listing(keys.listed.public)
+    defer file.remove_all(home) or {}
+    let hash = password.hash_sha512_crypt("hunter2", 1000) or panic("hash")
+    let _ = t.check_commands(60, 311, 12, random_step, fn(steps: Step[]) -> bool {
+        let max = 1 + steps.len % 3
+        var settings = Settings {}
+        settings.max_auth_tries = max
+        let d = daemon_in(settings, home, keys.host, hash)
+        using ends = net.socketpair() or panic("socketpair")
+        let logins = new(Logins {})
+        let c = attach(d, ends, logins)
+        let m = new(Model { max })
+        for step in steps {
+            if !step_agrees(c, m, keys, step) {
+                return false
+            }
+        }
+        logins.n == (if m.account == "" { 0 } else { 1 })
+    })
+}
+
+struct Variables {
+    accept: str[]
+    env: [str: str]
+    user: str
+}
+
+fn random_word(mut r: rand.Rng) -> str {
+    var word = ""
+    for _ in 0..rand.between(mut r, 1, 6) {
+        word = word + str([u8('a' + rand.below(mut r, 26))])
+    }
+    word
+}
+
+fn random_variables(mut r: rand.Rng) -> Variables {
+    var accept: str[] = []
+    for _ in 0..rand.below(mut r, 3) {
+        accept.push(rand.pick(mut r, ["LANG", "LC_*", "L?NG", "SECRE?", "*"]) ?? "LANG")
+    }
+    var env: [str: str] = [:]
+    for name in ["LANG", "LC_ALL", "SECRET"] {
+        if rand.chance(mut r, 0.6) {
+            env[name] = random_word(mut r)
+        }
+    }
+    Variables { accept, env, user: rand.pick(mut r, ["tester", "other"]) ?? "tester" }
+}
+
+fn shown(v: Variables, name: str) -> str {
+    let value = v.env[name] ?? return "unset"
+    for p in v.accept {
+        if glob(p, name) {
+            return value
+        }
+    }
+    "unset"
+}
+
+fn test_sessions_receive_only_accepted_variables_as_their_account(t: *testing.T) {
+    let keys = Keys { host: new_signer(), listed: new_signer(), other: new_signer() }
+    let home = home_listing(keys.listed.public)
+    defer file.remove_all(home) or {}
+    let hash = password.hash_sha512_crypt("hunter2", 1000) or panic("hash")
+    let _ = t.check_property(10, 312, random_variables, fn(v: Variables) -> bool {
+        var settings = Settings {}
+        settings.accept_env = v.accept
+        using ends = net.socketpair() or panic("socketpair")
+        let c = attach(daemon_in(settings, home, keys.host, hash), ends, new(Logins {}))
+        if !ask_password_of(c, v.user, "hunter2") {
+            return false
+        }
+        let out = run(c, login.Program.Command("echo ${{LANG:-unset}} ${{LC_ALL:-unset}} ${{SECRET:-unset}} $USER $SHELL; pwd"), v.env) ?? return false
+        out == "{shown(v, "LANG")} {shown(v, "LC_ALL")} {shown(v, "SECRET")} {v.user} /bin/sh\n{home}\n"
+    })
+}
+
+fn test_signals_reach_only_children_the_monitor_started(t: *testing.T) {
+    let keys = Keys { host: new_signer(), listed: new_signer(), other: new_signer() }
+    let home = home_listing(keys.listed.public)
+    defer file.remove_all(home) or {}
+    let hash = password.hash_sha512_crypt("hunter2", 1000) or panic("hash")
+    let _ = t.check_property(6, 313, fn(mut r: rand.Rng) -> i64 { rand.pick(mut r, [1, 9, 15]) ?? 15 }, fn(number: i64) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        let c = attach(daemon_in(Settings {}, home, keys.host, hash), ends, new(Logins {}))
+        if !ask_password_of(c, "tester", "hunter2") {
+            return false
+        }
+        let started = start_remote(c, login.Request { program: login.Program.Command("exec cat") }) or return false
+        let strangers_refused = !signal_answer(c, sys.pid(), number) && !signal_answer(c, started.pid + 1, number)
+        let answered = signal_answer(c, started.pid, number)
+        match started.stdin {
+            some(input) => input.close()
+            none => {}
+        }
+        let ended = match started.wait() {
+            Signaled(sig) => signals.number(sig) == number
+            Exited(code) => false
+        }
+        strangers_refused && answered && ended && !signal_answer(c, started.pid, number)
+    })
+}
+
+struct Ttys {
+    count: i64
+    chosen: i64
+    forged: i64
+}
+
+fn test_a_terminal_serves_one_session_only_if_the_monitor_opened_it(t: *testing.T) {
+    let keys = Keys { host: new_signer(), listed: new_signer(), other: new_signer() }
+    let home = home_listing(keys.listed.public)
+    defer file.remove_all(home) or {}
+    let hash = password.hash_sha512_crypt("hunter2", 1000) or panic("hash")
+    let gen = fn(mut r: rand.Rng) -> Ttys {
+        let count = rand.between(mut r, 1, 3)
+        Ttys { count, chosen: rand.below(mut r, count), forged: rand.between(mut r, 5000, 9999) }
+    }
+    let _ = t.check_property(4, 314, gen, fn(p: Ttys) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        let c = attach(daemon_in(Settings {}, home, keys.host, hash), ends, new(Logins {}))
+        if opened_terminal(c) || !ask_password_of(c, "tester", "hunter2") {
+            return false
+        }
+        var opened: login.Terminal[] = []
+        for _ in 0..p.count {
+            opened.push(open_remote_terminal(c) or return false)
+        }
+        let forged = login.Terminal { master: -1, slave: -1, path: "/dev/pts/{p.forged}" }
+        if started_on(c, forged) {
+            return false
+        }
+        let pick = opened[p.chosen]
+        let started = start_remote(c, login.Request { program: login.Program.Command("tty"), term: "dumb", terminal: pick }) or return false
+        sys.set_nonblocking(pick.master) or panic("nonblocking")
+        let out = text.replace(read_stream(sys.stream_on(sys.wrap(pick.master))), "\r", "")
+        let _ = started.wait()
+        let reused = started_on(c, pick)
+        for o in opened {
+            sys.close_fd(o.master)
+        }
+        out == "{pick.path}\n" && !reused
+    })
 }

@@ -3,11 +3,11 @@ import std/dbus
 import std/file
 import std/io
 import std/process
+import std/rand
+import std/slices
 import std/sync
 import std/testing
 import std/text
-import std/time
-import std/time/duration
 
 struct Daemon {
     address: str
@@ -20,6 +20,8 @@ struct Fake {
     arrived: chan[bool]
     reply: chan[bool]
     tokens: str[]
+    scheme: i64 = 0
+    depth: i64 = 1
 }
 
 fn bus_config(dir: str) -> str {
@@ -97,15 +99,9 @@ fn connect_to(t: *testing.T, d: Daemon) -> *dbus.ConnectionHandle {
     dbus.detach(mut c)
 }
 
-fn respond_after(connection: *dbus.ConnectionHandle, path: str, code: i64, results: [str: dbus.Value]) {
-    time.sleep_for(duration.milliseconds(20))
+fn respond(connection: *dbus.ConnectionHandle, path: str, code: i64, results: [str: dbus.Value]) {
     let signal = dbus.signal(path, "org.freedesktop.portal.Request", "Response", [dbus.Value.UInt32(u32(code)), dbus.dict(results)])
     dbus.send_on(connection, signal) or 0
-}
-
-fn arrive_after_the_reply(fake: *Fake) {
-    time.sleep_for(duration.milliseconds(100))
-    fake.arrived <- true
 }
 
 fn answer_open(fake: *Fake, service: *dbus.Service, c: dbus.Call) -> dbus.Value[] ! dbus.Error {
@@ -124,14 +120,14 @@ fn answer_open(fake: *Fake, service: *dbus.Service, c: dbus.Call) -> dbus.Value[
         } }],
         signals: [dbus.SignalSpec { name: "Response", signature: "ua{{sv}}" }],
     }
-    dbus.export(service, path, close)?
-    let title = dbus.string_of(m.body[1])?
+    dbus.export(service, path, close) or {}
+    let title = text.split(dbus.string_of(m.body[1])?, '|')
     let nothing: [str: dbus.Value] = [:]
-    match title {
-        "accept" => { spawn respond_after(c.connection, path, 0, ["uris": dbus.strings(["file:///tmp/a.png", "file:///tmp/b.png"])]) }
-        "dismiss" => { spawn respond_after(c.connection, path, 1, nothing) }
-        "fail" => { spawn respond_after(c.connection, path, 2, nothing) }
-        "hang" => { spawn arrive_after_the_reply(fake) }
+    match title[0] {
+        "accept" => { spawn respond(c.connection, path, 0, ["uris": dbus.strings(text.split(title[1], ','))]) }
+        "dismiss" => { spawn respond(c.connection, path, 1, nothing) }
+        "fail" => { spawn respond(c.connection, path, text.parse_int(title[1]) or 2, nothing) }
+        "hang" => { fake.arrived <- true }
         "hold" => {
             fake.arrived <- true
             <-fake.reply
@@ -141,13 +137,17 @@ fn answer_open(fake: *Fake, service: *dbus.Service, c: dbus.Call) -> dbus.Value[
     [dbus.Value.ObjectPath(path)]
 }
 
-fn answer_read(c: dbus.Call) -> dbus.Value[] ! dbus.Error {
+fn answer_read(fake: *Fake, c: dbus.Call) -> dbus.Value[] ! dbus.Error {
     let namespace = dbus.string_of(c.message.body[0])?
     let key = dbus.string_of(c.message.body[1])?
     if namespace != "org.freedesktop.appearance" || key != "color-scheme" {
         fail dbus.Error.Remote("org.freedesktop.portal.Error.NotFound", "the fake portal has no setting {namespace} {key}")
     }
-    [dbus.variant(dbus.variant(dbus.Value.UInt32(1)))]
+    var v = dbus.Value.UInt32(u32(fake.scheme))
+    for _ in 0..fake.depth {
+        v = dbus.variant(v)
+    }
+    [v]
 }
 
 fn serve_portal(t: *testing.T, d: Daemon, fake: *Fake) -> *dbus.ConnectionHandle {
@@ -171,68 +171,74 @@ fn serve_portal(t: *testing.T, d: Daemon, fake: *Fake) -> *dbus.ConnectionHandle
     }
     let settings = dbus.InterfaceSpec {
         name: "org.freedesktop.portal.Settings",
-        methods: [dbus.MethodSpec { name: "Read", in_signature: "ss", out_signature: "v", handler: answer_read }],
+        methods: [dbus.MethodSpec { name: "Read", in_signature: "ss", out_signature: "v", handler: fn(c: dbus.Call) -> dbus.Value[] ! dbus.Error { answer_read(fake, c)? } }],
     }
     dbus.export(service, "/org/freedesktop/portal/desktop", settings) catch {
+        e => t.fatal("export: {e}")
+    }
+    let uris = dbus.InterfaceSpec {
+        name: "org.freedesktop.portal.OpenURI",
+        methods: [dbus.MethodSpec { name: "OpenURI", in_signature: "ssa{{sv}}", out_signature: "o", handler: fn(c: dbus.Call) -> dbus.Value[] ! dbus.Error { answer_uri(fake, c)? } }],
+    }
+    dbus.export(service, "/org/freedesktop/portal/desktop", uris) catch {
         e => t.fatal("export: {e}")
     }
     h
 }
 
-fn with_fake_portal(t: *testing.T, body: fn(*testing.T, Portal, *Fake)) {
+fn answer_uri(fake: *Fake, c: dbus.Call) -> dbus.Value[] ! dbus.Error {
+    let m = c.message
+    let options = dbus.dict_of(m.body[2])?
+    let token = dbus.string_of(options["handle_token"] ?? dbus.Value.String(""))?
+    sync.lock(fake.lock)
+    fake.tokens.push(token)
+    sync.unlock(fake.lock)
+    let path = request_path(m.sender, token)
+    let uri = dbus.string_of(m.body[1])?
+    let nothing: [str: dbus.Value] = [:]
+    spawn respond(c.connection, path, text.parse_int(uri[uri.len - 1..]) or 2, nothing)
+    [dbus.Value.ObjectPath(path)]
+}
+
+fn with_fake_portal(t: *testing.T, body: fn(*testing.T, *dbus.ConnectionHandle, *Fake)) {
     with_daemon(t, fn(t, d) {
         let fake = new(Fake { lock: sync.mutex(), closed: chan[bool](1), arrived: chan[bool](1), reply: chan[bool](1), tokens: [] })
         let server = serve_portal(t, d, fake)
         let client = connect_to(t, d)
-        using p = over(client)
-        body(t, p, fake)
+        body(t, client, fake)
         dbus.shutdown_on(client)
         dbus.shutdown_on(server)
     })
 }
 
-fn chosen(t: *testing.T, p: Portal, title: str) -> Selection? {
-    open_file(p, FileDialog { title }) catch {
-        e => {
-            t.fatal("open_file {title}: {e}")
-            return none
-        }
-    }
+enum Ask {
+    Accept(str[])
+    Dismiss
+    Fail(i64)
+    Hang
+    Hold
+    Scheme(i64, i64)
+    Uri(i64, str)
+    Chosen(str)
 }
 
-fn test_a_chosen_file_arrives_in_the_response_signal(t: *testing.T) {
-    with_fake_portal(t, fn(t, p, fake) {
-        let selection = chosen(t, p, "accept") ?? Selection { uris: [], filter: none }
-        testing.equal_slice(t, selection.uris, ["file:///tmp/a.png", "file:///tmp/b.png"])
-        testing.equal(t, fake.tokens.len, 1)
-    })
-}
-
-fn test_each_request_takes_its_own_handle_token(t: *testing.T) {
-    with_fake_portal(t, fn(t, p, fake) {
-        chosen(t, p, "accept")
-        chosen(t, p, "accept")
-        testing.equal(t, fake.tokens.len, 2)
-        testing.not_equal(t, fake.tokens[0], fake.tokens[1])
-    })
-}
-
-fn test_a_dismissed_dialog_gives_none(t: *testing.T) {
-    with_fake_portal(t, fn(t, p, fake) {
-        testing.is_true(t, chosen(t, p, "dismiss") == none)
-    })
-}
-
-fn test_a_failed_request_is_a_remote_error(t: *testing.T) {
-    with_fake_portal(t, fn(t, p, fake) {
-        open_file(p, FileDialog { title: "fail" }) catch {
-            e => {
-                testing.equal(t, e, dbus.Error.Remote("org.freedesktop.portal.Error.Failed", "the request ended with response code 2"))
-                return
+fn random_ask(mut r: rand.Rng) -> Ask {
+    match rand.below(mut r, 8) {
+        0 => {
+            var uris: str[] = []
+            for i in 0..rand.between(mut r, 1, 3) {
+                uris.push("file:///tmp/{i}-{rand.between(mut r, 0, 999)}.png")
             }
+            Ask.Accept(uris)
         }
-        t.error("a failed request succeeded")
-    })
+        1 => Ask.Dismiss
+        2 => Ask.Fail(rand.between(mut r, 2, 9))
+        3 => Ask.Hang
+        4 => Ask.Hold
+        5 => Ask.Scheme(rand.between(mut r, 0, 4), rand.between(mut r, 1, 3))
+        6 => Ask.Uri(rand.between(mut r, 0, 3), if rand.chance(mut r, 0.5) { "" } else { "pick{rand.between(mut r, 0, 9999)}" })
+        _ => Ask.Chosen(if rand.chance(mut r, 0.3) { "q" } else { "own{rand.between(mut r, 0, 9999)}" })
+    }
 }
 
 fn cancel_on_arrival(fake: *Fake, token: *cancel.Token) {
@@ -240,43 +246,98 @@ fn cancel_on_arrival(fake: *Fake, token: *cancel.Token) {
     cancel.cancel(token)
 }
 
-fn cancelled_request_closes(t: *testing.T, title: str) {
-    with_fake_portal(t, fn(t, p, fake) {
-        let token = cancel.token()
-        spawn cancel_on_arrival(fake, token)
-        open_file(p, FileDialog { title, cancel: some(token) }) catch {
-            e => {
-                testing.equal(t, e, dbus.Error.Cancelled)
-                let closed: bool? = select {
-                    c = <-fake.closed => c
-                    after(5000) => none
-                }
-                testing.error_if(t, closed == none, "the portal saw no Close within 5 seconds of the cancel")
-                fake.reply <- true
-                return
-            }
-        }
+fn open_error(p: Portal, d: FileDialog) -> dbus.Error? {
+    let _ = open_file(p, d) catch { e => return e }
+    none
+}
+
+fn cancelled_and_closed(p: Portal, fake: *Fake, title: str, hold: bool) -> bool {
+    let token = cancel.token()
+    spawn cancel_on_arrival(fake, token)
+    let outcome = open_error(p, FileDialog { title, cancel: token })
+    let closed = (<-fake.closed) ?? false
+    if hold {
         fake.reply <- true
-        t.error("a cancelled request succeeded")
-    })
+    }
+    outcome == dbus.Error.Cancelled && closed
 }
 
-fn test_cancelling_a_waiting_request_closes_it(t: *testing.T) {
-    cancelled_request_closes(t, "hang")
-}
-
-fn test_cancelling_before_the_portal_returns_the_handle_closes_the_request(t: *testing.T) {
-    cancelled_request_closes(t, "hold")
-}
-
-fn test_the_session_portal_reports_a_colour_scheme(t: *testing.T) {
-    with_fake_portal(t, fn(t, p, fake) {
-        let scheme = color_scheme(p) catch {
-            e => {
-                t.fatal("color_scheme: {e}")
-                return
+fn answered(p: Portal, fake: *Fake, ask: Ask) -> bool {
+    match ask {
+        Accept(uris) => {
+            let s = open_file(p, FileDialog { title: "accept|{text.join(uris, ",")}" }) or { return false }
+            match s {
+                some(chosen) => slices.equal(chosen.uris, uris)
+                none => false
             }
         }
-        testing.equal(t, scheme, ColorScheme.Dark)
+        Dismiss => {
+            let s = open_file(p, FileDialog { title: "dismiss" }) or { return false }
+            match s {
+                some(_) => false
+                none => true
+            }
+        }
+        Fail(code) => {
+            let _ = open_file(p, FileDialog { title: "fail|{code}" }) catch { e => return e == dbus.Error.Remote("org.freedesktop.portal.Error.Failed", "the request ended with response code {code}") }
+            false
+        }
+        Hang => cancelled_and_closed(p, fake, "hang", false)
+        Hold => cancelled_and_closed(p, fake, "hold", true)
+        Uri(code, token) => {
+            let opened = open_uri(p, "https://example.org/{code}", UriRequest { ask: code % 2 == 0, token }) catch { e => return code >= 2 && e == dbus.Error.Remote("org.freedesktop.portal.Error.Failed", "the request ended with response code {code}") }
+            code < 2 && opened == (code == 0) && (token == "" || fake.tokens[fake.tokens.len - 1] == token)
+        }
+        Chosen(token) => {
+            let s = open_file(p, FileDialog { title: "accept|file:///c", token }) or { return false }
+            fake.tokens[fake.tokens.len - 1] == token && has_selection(s)
+        }
+        Scheme(n, depth) => {
+            fake.scheme = n
+            fake.depth = depth
+            let got = color_scheme(p) or { return false }
+            got == (match n {
+                1 => ColorScheme.Dark
+                2 => ColorScheme.Light
+                _ => ColorScheme.NoPreference
+            })
+        }
+    }
+}
+
+fn test_requests_to_a_fake_portal_end_as_it_answers_with_distinct_tokens(t: *testing.T) {
+    with_fake_portal(t, fn(t, client, fake) {
+        let _ = t.check_commands(20, 141, 8, random_ask, fn(asks: Ask[]) -> bool {
+            using p = over(client)
+            let before = fake.tokens.len
+            var requests = 0
+            var chosen: str[] = []
+            for ask in asks {
+                if !answered(p, fake, ask) {
+                    return false
+                }
+                match ask {
+                    Scheme(_, _) => {}
+                    Chosen(_) => { chosen.push(fake.tokens[fake.tokens.len - 1]) }
+                    Uri(_, token) => {
+                        if token != "" {
+                            chosen.push(token)
+                        } else {
+                            requests += 1
+                        }
+                    }
+                    _ => { requests += 1 }
+                }
+            }
+            let mine = slices.filter(fake.tokens[before..], fn(tok) { !slices.contains(chosen, tok) })
+            mine.len == requests && slices.unique(mine).len == mine.len
+        })
     })
+}
+
+fn has_selection(s: Selection?) -> bool {
+    match s {
+        some(_) => true
+        none => false
+    }
 }

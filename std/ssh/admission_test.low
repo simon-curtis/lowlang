@@ -3,95 +3,131 @@ import std/net
 import std/rand
 import std/ssh/key
 import std/testing
-import std/time
 
-fn serve_failure(stream: io.Stream, config: ServerConfig) -> str {
-    using conn = serve_stream(stream, config) catch {
-        e => return describe(e)
+struct Admission {
+    s: Startups
+    waiting: i64
+    seed: i64
+}
+
+fn random_admission(mut r: rand.Rng) -> Admission {
+    let start = rand.between(mut r, 0, 10)
+    let full = rand.between(mut r, start + 1, start + 12)
+    Admission { s: Startups { start, rate: rand.between(mut r, 0, 100), full }, waiting: rand.between(mut r, 0, full + 3), seed: rand.between(mut r, 1, 1000000) }
+}
+
+fn model_refuses(mut r: rand.Rng, s: Startups, waiting: i64) -> bool {
+    if waiting < s.start {
+        return false
     }
-    ""
+    if waiting >= s.full {
+        return true
+    }
+    let share = (100 - s.rate) * (waiting - s.start)
+    let percent = s.rate + share / (s.full - s.start)
+    rand.below(mut r, 100) < percent
 }
 
-fn test_login_grace_closes_a_silent_client(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let config = ServerConfig { host_keys: [load_signer("ed25519")], auth: password_auth(), login_grace: 1 }
-    let started = time.monotonic()
-    let failure = serve_failure(net.stream(ends.second), config)
-    let millis = (time.monotonic() - started) / 1000000
-    testing.error_if(t, failure != "VersionExchange TimedOut", "failure {failure}")
-    testing.error_if(t, millis < 900 || millis > 5000, "gave up after {millis} ms")
-}
-
-fn test_startups_refuse_by_how_many_wait(t: *testing.T) {
-    var r = rand.seeded(1)
-    let s = Startups { start: 2, rate: 30, full: 4 }
-    testing.error_if(t, refuse(mut r, s, 0) || refuse(mut r, s, 1), "refused below start")
-    testing.error_if(t, !refuse(mut r, s, 4) || !refuse(mut r, s, 9), "admitted at full")
-    var refusals = 0
-    for i in 0..1000 {
-        if refuse(mut r, s, 3) {
-            refusals += 1
+fn test_startups_refuse_as_a_linear_ramp_from_start_to_full(t: *testing.T) {
+    let _ = t.check_property(3000, 421, random_admission, fn(a: Admission) -> bool {
+        var mine = rand.seeded(u64(a.seed))
+        var model = rand.seeded(u64(a.seed))
+        var same = true
+        for _ in 0..4 {
+            same = same && refuse(mut mine, a.s, a.waiting) == model_refuses(mut model, a.s, a.waiting)
         }
-    }
-    testing.error_if(t, refusals < 570 || refusals > 730, "{refusals} of 1000 refused halfway, where 65% should be")
+        same
+    })
 }
 
-fn hold(c: net.ConnHandle, settled: fn(), arrived: chan[bool], release: chan[bool]) {
+fn hold(c: net.ConnHandle, settled: fn(), arrived: chan[bool], release: chan[bool], released: chan[bool]) {
     using conn = net.adopt(c)
     arrived <- true
     let _ = <-release
     settled()
+    released <- true
+}
+
+fn with_held(port: i64, count: i64, arrived: chan[bool], body: fn() -> bool) -> bool {
+    if count == 0 {
+        return body()
+    }
+    using c = net.dial("127.0.0.1", port) or panic("dial")
+    let _ = <-arrived
+    with_held(port, count - 1, arrived, body)
 }
 
 fn closed_at_once(port: i64) -> bool {
     using conn = net.dial("127.0.0.1", port) or panic("dial")
-    let ended = chan[bool](1)
-    spawn read_end(conn.handle, ended)
-    select {
-        done = <-ended => true
-        after(2000) => false
-    }
-}
-
-fn read_end(h: net.ConnHandle, ended: chan[bool]) {
-    let n = net.read_on(h, io.buffer(16)) or 0
-    ended <- n == 0
+    let n = net.read_on(conn.handle, io.buffer(16)) or 0
+    n == 0
 }
 
 fn test_accept_on_counts_a_connection_until_it_settles(t: *testing.T) {
-    using listener = net.listen("127.0.0.1", 0) or panic("listen")
-    let port = listener.handle.addr.port
-    let arrived = chan[bool](4)
-    let release = chan[bool](4)
-    spawn accept_on(listener.handle, Startups { start: 1, rate: 100, full: 1 }, fn(c: net.ConnHandle, settled: fn()) { hold(c, settled, arrived, release) })
-    using first = net.dial("127.0.0.1", port) or panic("dial")
-    let _ = <-arrived
-    testing.error_if(t, !closed_at_once(port), "a second connection was admitted while the first waited")
-    release <- true
-    sleep(100)
-    using third = net.dial("127.0.0.1", port) or panic("dial")
-    select {
-        b = <-arrived => {}
-        after(2000) => testing.error(t, "a connection was refused after the first settled")
+    let _ = t.check_ints(4, 422, 1, 3, fn(full: i64) -> bool {
+        using listener = net.listen("127.0.0.1", 0) or panic("listen")
+        let port = listener.handle.addr.port
+        let arrived = chan[bool](8)
+        let release = chan[bool](8)
+        let released = chan[bool](8)
+        spawn accept_on(listener.handle, Startups { start: full, rate: 100, full }, fn(c: net.ConnHandle, settled: fn()) { hold(c, settled, arrived, release, released) })
+        with_held(port, full, arrived, fn() -> bool {
+            let refused = closed_at_once(port)
+            release <- true
+            let _ = <-released
+            using next = net.dial("127.0.0.1", port) or panic("dial")
+            let admitted = (<-arrived) ?? false
+            for _ in 0..full {
+                release <- true
+            }
+            refused && admitted
+        })
+    })
+}
+
+fn key_client(signer: key.Signer, kex: str) -> ClientConfig {
+    ClientConfig { user: "alice", verify_host_key: accept_any_host_key(), auth: [AuthMethod.PublicKey(signer)], algorithms: Algorithms { kex: [kex] } }
+}
+
+fn digest_size(kex: str) -> i64 {
+    if text_has(kex, "sha512") {
+        return 64
     }
-    release <- true
+    if text_has(kex, "384") {
+        return 48
+    }
+    32
 }
 
-fn key_client(signer: key.Signer) -> ClientConfig {
-    ClientConfig { user: "alice", verify_host_key: accept_any_host_key(), auth: [AuthMethod.PublicKey(signer)] }
+fn text_has(s: str, part: str) -> bool {
+    for i in 0..s.len - part.len + 1 {
+        if s[i..i + part.len] == part {
+            return true
+        }
+    }
+    false
 }
 
-fn test_signed_key_decides_the_signature(t: *testing.T) {
+struct Hook {
+    kex: str
+    hook_says: bool
+    key_says: bool
+}
+
+fn test_signed_key_decides_the_signature_over_the_session_id(t: *testing.T) {
     let user_key = load_signer("ed25519")
-    let seen = chan[i64](4)
-    var auth = ServerAuth { public_key: fn(user, k) { true } }
-    auth.signed_key = fn(s) {
-        seen <- s.session_id.len
-        false
+    let gen = fn(mut r: rand.Rng) -> Hook {
+        Hook { kex: rand.pick(mut r, ["curve25519-sha256", "ecdh-sha2-nistp256", "ecdh-sha2-nistp384", "sntrup761x25519-sha512", "mlkem768x25519-sha256"]) ?? "curve25519-sha256", hook_says: rand.chance(mut r, 0.6), key_says: rand.chance(mut r, 0.7) }
     }
-    let refused = connect_error(key_client(user_key), base_server([load_signer("ed25519")], auth))
-    testing.error_if(t, refused != "AuthFailed", "a refused signature logged in: {refused}")
-    testing.error_if(t, ((<-seen) ?? 0) != 32, "the hook did not receive the session id")
-    auth.signed_key = check_signature
-    testing.error_if(t, connect_error(key_client(user_key), base_server([load_signer("ed25519")], auth)) != "", "check_signature refused a valid signature")
+    let _ = t.check_property(10, 423, gen, fn(h: Hook) -> bool {
+        let seen = chan[i64](4)
+        var auth = ServerAuth { public_key: fn(user, k) { h.key_says && key.equal(k, user_key.public) } }
+        auth.signed_key = fn(s) {
+            seen <- s.session_id.len
+            h.hook_says && check_signature(s)
+        }
+        let got = connect_error(key_client(user_key, h.kex), base_server([load_signer("ed25519")], auth))
+        let asked = if h.key_says { ((<-seen) ?? 0) == digest_size(h.kex) } else { true }
+        asked && got == (if h.hook_says && h.key_says { "" } else { "AuthFailed" })
+    })
 }

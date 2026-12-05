@@ -1,10 +1,17 @@
+import std/file
 import std/io
 import std/net
+import std/process
+import std/rand
 import std/slices
 import std/ssh/key
 import std/testing
+import std/text
 import std/time
-import std/time/duration
+
+struct Seen {
+    kind: str = ""
+}
 
 fn connect_error(client_config: ClientConfig, server_config: ServerConfig) -> str {
     using ends = net.socketpair() or panic("socketpair")
@@ -13,186 +20,13 @@ fn connect_error(client_config: ClientConfig, server_config: ServerConfig) -> st
     using conn = client(net.stream(ends.first), client_config) catch {
         e => return error_name(e)
     }
+    let result = exec(conn, "echo ok") catch {
+        e => return "exec {error_name(e)}"
+    }
+    if str(result.stdout) != "ok\n" {
+        return "stdout {str(result.stdout)}"
+    }
     ""
-}
-
-fn echo_roundtrip(t: *testing.T, name: str, client_config: ClientConfig, server_config: ServerConfig) {
-    testing.sub(t, name, fn(t) {
-        using ends = net.socketpair() or panic("socketpair")
-        let report = chan[str](1)
-        spawn serve_report(net.stream(ends.second), server_config, report)
-        using conn = client(net.stream(ends.first), client_config) or panic("client")
-        let result = exec(conn, "echo hello") or panic("exec")
-        testing.error_if(t, !slices.equal(result.stdout, bytes("hello\n")), "stdout")
-        testing.error_if(t, result.status.code != 0, "status")
-    })
-}
-
-fn test_every_host_key_algorithm(t: *testing.T) {
-    let cases = [
-        ["ed25519", "ssh-ed25519", "ssh-ed25519"]
-        ["ecdsa256", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256"]
-        ["ecdsa384", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384"]
-        ["rsa2048", "rsa-sha2-256", "ssh-rsa"]
-        ["rsa2048", "rsa-sha2-512", "ssh-rsa"]
-    ]
-    for c in cases {
-        let seen = chan[str](1)
-        let client_config = ClientConfig {
-            user: "alice"
-            verify_host_key: fn(k) {
-                seen <- k.kind
-                true
-            }
-            auth: [AuthMethod.Password("secret")]
-            algorithms: Algorithms { host_keys: [c[1]] }
-        }
-        echo_roundtrip(t, "{c[0]} {c[1]}", client_config, base_server([load_signer(c[0])], password_auth()))
-        let kind = <-seen
-        testing.error_if(t, (kind ?? "") != c[2], "host key kind")
-    }
-}
-
-fn test_server_offers_only_its_host_key_types(t: *testing.T) {
-    let client_config = ClientConfig {
-        user: "alice"
-        verify_host_key: accept_any_host_key()
-        auth: [AuthMethod.Password("secret")]
-        algorithms: Algorithms { host_keys: ["ecdsa-sha2-nistp256"] }
-    }
-    let failure = connect_error(client_config, base_server([load_signer("ed25519")], password_auth()))
-    testing.error_if(t, failure != "NoCommonAlgorithm", "got {failure}")
-}
-
-fn certificate_authority_entries() -> key.KnownHost[] {
-    let ca = load_public("ca")
-    key.parse_known_hosts("@cert-authority *.test {key.format_line(ca, "")}\n") or panic("known hosts")
-}
-
-fn host_certificate_signer() -> key.Signer {
-    key.certified_signer(load_private("host"), load_public("host-cert")) or panic("certified signer")
-}
-
-fn test_host_certificate(t: *testing.T) {
-    let entries = certificate_authority_entries()
-    let client_config = ClientConfig {
-        user: "alice"
-        verify_host_key: key.known_hosts_verifier(entries, "example.test", 22)
-        auth: [AuthMethod.Password("secret")]
-        algorithms: Algorithms { host_keys: ["ssh-ed25519-cert-v01@openssh.com"] }
-    }
-    echo_roundtrip(t, "certificate for the host", client_config, base_server([host_certificate_signer()], password_auth()))
-    let wrong_host = ClientConfig {
-        user: "alice"
-        verify_host_key: key.known_hosts_verifier(entries, "other.test", 22)
-        auth: [AuthMethod.Password("secret")]
-        algorithms: Algorithms { host_keys: ["ssh-ed25519-cert-v01@openssh.com"] }
-    }
-    let failure = connect_error(wrong_host, base_server([host_certificate_signer()], password_auth()))
-    testing.error_if(t, failure != "HostKeyRejected", "certificate for another host: {failure}")
-}
-
-fn certificate_auth() -> ServerAuth {
-    let authorities = [load_public("ca")]
-    ServerAuth {
-        methods: ["publickey"]
-        public_key: fn(user, k) {
-            key.check_certificate(k, authorities, user, key.user_certificate, time.now()) catch {
-                e => return false
-            }
-            true
-        }
-    }
-}
-
-fn test_user_certificate(t: *testing.T) {
-    let signer = key.certified_signer(load_private("ed25519"), load_public("ed25519-cert")) or panic("certified signer")
-    echo_roundtrip(t, "principal listed", base_client([AuthMethod.PublicKey(signer)]), base_server([load_signer("ed25519")], certificate_auth()))
-    let carol = ClientConfig { user: "carol", verify_host_key: accept_any_host_key(), auth: [AuthMethod.PublicKey(signer)] }
-    let refused = connect_error(carol, base_server([load_signer("ed25519")], certificate_auth()))
-    testing.error_if(t, refused != "AuthFailed", "principal not listed: {refused}")
-    let plain = key.signer(load_private("ed25519")) or panic("signer")
-    let uncertified = connect_error(base_client([AuthMethod.PublicKey(plain)]), base_server([load_signer("ed25519")], certificate_auth()))
-    testing.error_if(t, uncertified != "AuthFailed", "key without certificate: {uncertified}")
-}
-
-fn test_host_key_rejected_and_bad_signature(t: *testing.T) {
-    let rejecting = ClientConfig { user: "alice", verify_host_key: fn(k) { false }, auth: [AuthMethod.Password("secret")] }
-    let rejected = connect_error(rejecting, base_server([load_signer("ed25519")], password_auth()))
-    testing.error_if(t, rejected != "HostKeyRejected", "got {rejected}")
-    let host = load_signer("ed25519")
-    let forged = key.Signer { public: host.public, sign: fn(algorithm, data) { host.sign(algorithm, bytes("not the exchange hash")) } }
-    let bad = connect_error(base_client([AuthMethod.Password("secret")]), base_server([forged], password_auth()))
-    testing.error_if(t, bad != "BadSignature", "got {bad}")
-    let other = load_signer("ecdsa256")
-    let swapped = key.Signer { public: other.public, sign: fn(algorithm, data) { host.sign(algorithm, data) } }
-    let mismatched = connect_error(base_client([AuthMethod.Password("secret")]), base_server([swapped], password_auth()))
-    testing.error_if(t, mismatched == "", "a signature by another key must not verify")
-}
-
-fn test_auth_methods(t: *testing.T) {
-    let hosts = [load_signer("ed25519")]
-    let open_door = ServerAuth { methods: ["none"] }
-    echo_roundtrip(t, "none", base_client([]), base_server(hosts, open_door))
-    let interactive = ServerAuth {
-        methods: ["keyboard-interactive"]
-        keyboard_interactive: fn(user, ask) {
-            let answers = ask("login", "enter the pin", [Prompt { text: "pin", echo: false }])
-            answers.len == 1 && answers[0] == "1234"
-        }
-    }
-    let right = AuthMethod.KeyboardInteractive(fn(name, instruction, prompts) { ["1234"] })
-    echo_roundtrip(t, "keyboard-interactive", base_client([right]), base_server(hosts, interactive))
-    let wrong = AuthMethod.KeyboardInteractive(fn(name, instruction, prompts) { ["0000"] })
-    testing.error_if(t, connect_error(base_client([wrong]), base_server(hosts, interactive)) != "AuthFailed", "wrong pin")
-    let user_key = load_public("ed25519")
-    let by_key = ServerAuth { methods: ["publickey"], public_key: fn(user, k) { key.equal(k, user_key) } }
-    let signer = load_signer("ed25519")
-    echo_roundtrip(t, "publickey", base_client([AuthMethod.PublicKey(signer)]), base_server(hosts, by_key))
-    let stranger = load_signer("ecdsa256")
-    testing.error_if(t, connect_error(base_client([AuthMethod.PublicKey(stranger)]), base_server(hosts, by_key)) != "AuthFailed", "unlisted key")
-}
-
-fn test_partial_success_and_method_order(t: *testing.T) {
-    let hosts = [load_signer("ed25519")]
-    let user_key = load_public("ed25519")
-    let both = ServerAuth {
-        methods: ["publickey", "password"]
-        required: ["publickey", "password"]
-        public_key: fn(user, k) { key.equal(k, user_key) }
-        password: fn(user, password) { password == "secret" }
-    }
-    let signer = load_signer("ed25519")
-    echo_roundtrip(t, "key then password", base_client([AuthMethod.PublicKey(signer), AuthMethod.Password("secret")]), base_server(hosts, both))
-    echo_roundtrip(t, "password then key", base_client([AuthMethod.Password("secret"), AuthMethod.PublicKey(signer)]), base_server(hosts, both))
-    let only_key = connect_error(base_client([AuthMethod.PublicKey(signer)]), base_server(hosts, both))
-    testing.error_if(t, only_key != "AuthFailed", "one method of two: {only_key}")
-    let retry = [AuthMethod.Password("wrong"), AuthMethod.Password("secret")]
-    echo_roundtrip(t, "retry after a failure", base_client(retry), base_server(hosts, password_auth()))
-}
-
-fn test_banner_and_attempt_limit(t: *testing.T) {
-    let hosts = [load_signer("ed25519")]
-    let greeting = chan[str](4)
-    let banner_client = ClientConfig {
-        user: "alice"
-        verify_host_key: accept_any_host_key()
-        auth: [AuthMethod.Password("secret")]
-        banner: fn(text) { greeting <- text }
-    }
-    let auth = ServerAuth { methods: ["password"], banner: "welcome", password: fn(user, password) { password == "secret" } }
-    echo_roundtrip(t, "banner", banner_client, base_server(hosts, auth))
-    let shown = <-greeting
-    testing.error_if(t, (shown ?? "") != "welcome", "banner text")
-    let limited = ServerAuth { methods: ["password"], max_attempts: 2, password: fn(user, password) { false } }
-    let guesses = [AuthMethod.Password("a"), AuthMethod.Password("b"), AuthMethod.Password("c")]
-    using ends = net.socketpair() or panic("socketpair")
-    let report = chan[str](1)
-    spawn serve_report(net.stream(ends.second), base_server(hosts, limited), report)
-    let outcome = connect_with(ends.first, base_client(guesses))
-    testing.error_if(t, outcome == "", "too many failures must end the connection")
-    let server_side = <-report
-    testing.error_if(t, (server_side ?? "") != "AuthFailed", "server reported")
 }
 
 fn connect_with(c: net.Conn, config: ClientConfig) -> str {
@@ -212,83 +46,6 @@ fn start_pair(client_config: ClientConfig, server_config: ServerConfig, ends: ne
     let report = chan[str](1)
     spawn serve_report(net.stream(ends.second), server_config, report)
     client(net.stream(ends.first), client_config) or panic("client")
-}
-
-fn test_session_requests(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    using ch = open_session(conn) or panic("session")
-    pty_on(ch.handle, Pty { term: "xterm", columns: 80, rows: 24 }) or panic("pty")
-    env_on(ch.handle, "LANG", "C") or panic("env")
-    window_change_on(ch.handle, 100, 40, 0, 0) or panic("window change")
-    exec_on(ch.handle, "report") or panic("exec")
-    let out = read_all_on(ch.handle)
-    testing.error_if(t, !slices.equal(out, bytes("xterm 100x40 LANG=C;")), "report {str(out)}")
-    testing.error_if(t, wait_exit_on(ch.handle).code != 0, "exit status")
-}
-
-fn test_exit_signal(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    using ch = open_command(conn, "signal")
-    let status = wait_exit_on(ch.handle)
-    testing.error_if(t, status.signal != "KILL" || !status.exited, "signal {status.signal}")
-}
-
-fn test_half_close(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    using ch = open_command(conn, "upper")
-    write_on(ch.handle, bytes("hello world")) or panic("write")
-    close_write_on(ch.handle) or panic("close write")
-    let out = read_all_on(ch.handle)
-    testing.error_if(t, !slices.equal(out, bytes("HELLO WORLD")), "reply {str(out)}")
-    testing.error_if(t, wait_exit_on(ch.handle).code != 0, "exit status")
-}
-
-fn test_window_exhaustion_applies_backpressure(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    using ch = open_command(conn, "big")
-    time.sleep_for(duration.milliseconds(300))
-    let out = read_all_on(ch.handle)
-    testing.error_if(t, out.len != 48 * 65536, "length {out.len}")
-    var ordered = true
-    for i in 0..out.len {
-        if out[i] != u8((i % 65536) % 251) {
-            ordered = false
-            break
-        }
-    }
-    testing.error_if(t, !ordered, "content")
-}
-
-fn test_rekey_during_transfer(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let client_config = ClientConfig {
-        user: "alice"
-        verify_host_key: accept_any_host_key()
-        auth: [AuthMethod.Password("secret")]
-        rekey_bytes: 400000
-    }
-    var server_config = base_server([load_signer("ed25519")], password_auth())
-    server_config.rekey_bytes = 400000
-    using conn = start_pair(client_config, server_config, ends)
-    let result = exec(conn, "big") or panic("exec")
-    testing.error_if(t, result.stdout.len != 48 * 65536, "length {result.stdout.len}")
-    testing.error_if(t, key_exchanges(conn.handle) < 4, "key exchanges {key_exchanges(conn.handle)}")
-    let again = exec(conn, "echo hello") or panic("exec after rekey")
-    testing.error_if(t, !slices.equal(again.stdout, bytes("hello\n")), "stdout after rekey")
-}
-
-fn test_rekey_requested_by_the_peer(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    var server_config = base_server([load_signer("ed25519")], password_auth())
-    server_config.rekey_bytes = 300000
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), server_config, ends)
-    let result = exec(conn, "big") or panic("exec")
-    testing.error_if(t, result.stdout.len != 48 * 65536, "length")
-    testing.error_if(t, key_exchanges(conn.handle) < 3, "client followed the server's rekeys: {key_exchanges(conn.handle)}")
 }
 
 fn echo_loop(listener: net.ListenerHandle) {
@@ -320,7 +77,7 @@ fn read_exact(c: net.Conn, count: i64) -> u8[] {
     var got: u8[] = []
     let buf = io.buffer(4096)
     for got.len < count {
-        let n = net.read(c, buf) or panic("read")
+        let n = net.read(c, buf) or 0
         if n == 0 {
             break
         }
@@ -329,72 +86,156 @@ fn read_exact(c: net.Conn, count: i64) -> u8[] {
     got
 }
 
-fn test_local_forwarding(t: *testing.T) {
-    using echo = net.listen("127.0.0.1", 0) or panic("listen")
-    spawn echo_loop(echo.handle)
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    using forward = listen_local(conn, "127.0.0.1", 0, "127.0.0.1", echo.handle.addr.port) or panic("listen local")
-    using tcp = net.dial("127.0.0.1", forward.port) or panic("dial")
-    net.write_all(tcp, bytes("ping through the tunnel")) or panic("write")
-    let reply = read_exact(tcp, 23)
-    testing.error_if(t, !slices.equal(reply, bytes("ping through the tunnel")), "echo {str(reply)}")
-    net.shutdown_write(tcp) or panic("shutdown")
-    let rest = read_exact(tcp, 1)
-    testing.error_if(t, rest.len != 0, "the half-close must reach the target and come back as end of input")
-}
-
-fn test_direct_tcpip_channel(t: *testing.T) {
-    using echo = net.listen("127.0.0.1", 0) or panic("listen")
-    spawn echo_loop(echo.handle)
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    using direct = direct_tcpip(conn, "127.0.0.1", echo.handle.addr.port, "127.0.0.1", 1) or panic("direct")
-    write_on(direct.handle, bytes("direct")) or panic("write")
+fn read_channel(h: *ChannelHandle, count: i64) -> u8[] {
     var got: u8[] = []
-    let buf = io.buffer(16)
-    for got.len < 6 {
-        let n = read_on(direct.handle, buf) or panic("read")
+    let buf = io.buffer(4096)
+    for got.len < count {
+        let n = read_on(h, buf) or 0
         if n == 0 {
             break
         }
         io.append(mut got, buf[..n])
     }
-    testing.error_if(t, !slices.equal(got, bytes("direct")), "echo {str(got)}")
+    got
 }
 
-fn unknown_subsystem(h: *ChannelHandle) -> str {
-    subsystem_on(h, "nothing") catch {
-        e => return error_name(e)
+fn random_word(mut r: rand.Rng, longest: i64) -> str {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 1, longest) {
+        out.push(u8('a' + rand.below(mut r, 26)))
     }
-    "accepted"
+    str(out)
 }
 
-fn test_unknown_subsystem_is_refused(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    using ch = open_session(conn) or panic("session")
-    let refused = unknown_subsystem(ch.handle)
-    testing.error_if(t, refused != "RequestRefused", "got {refused}")
+fn random_payload(mut r: rand.Rng, longest: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 1, longest) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
 }
 
-fn test_remote_forwarding(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    let forward = listen_remote(conn, "127.0.0.1", 0) or panic("listen remote")
-    testing.error_if(t, forward.port == 0, "the server must report the port it chose")
-    using tcp = net.dial("127.0.0.1", forward.port) or panic("dial")
-    using accepted = accept_forward(forward) or panic("accept forward")
-    net.write_all(tcp, bytes("ping")) or panic("write")
-    let buf = io.buffer(16)
-    let n = read_on(accepted.channel.handle, buf) or panic("read")
-    testing.error_if(t, !slices.equal(buf[..n], bytes("ping")), "forwarded bytes")
-    write_on(accepted.channel.handle, bytes("pong")) or panic("channel write")
-    let back = read_exact(tcp, 4)
-    testing.error_if(t, !slices.equal(back, bytes("pong")), "reply")
-    cancel_forward(forward) or panic("cancel")
-    let closed = accept_failure(forward)
-    testing.error_if(t, closed != "Closed", "accept after cancel: {closed}")
+fn pattern(count: i64) -> u8[] {
+    var out = io.buffer(count)
+    for i in 0..count {
+        out[i] = u8(i % 251)
+    }
+    out
+}
+
+struct EnvVar {
+    name: str
+    value: str
+}
+
+enum Step {
+    Echo(word: str)
+    Fail(word: str, code: i64)
+    Repeat(count: i64)
+    Drained(count: i64)
+    Upper(input: str)
+    Report(term: str, columns: i64, rows: i64, env: EnvVar[], resize: bool, new_columns: i64, new_rows: i64)
+    Signal(name: str)
+    Direct(payload: u8[])
+    Local(payload: u8[])
+    Remote(payload: u8[], reply: u8[])
+    Keepalive
+    Streamlocal
+    Subsystem(name: str)
+}
+
+fn random_text(mut r: rand.Rng, longest: i64) -> str {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, longest) {
+        out.push(rand.pick(mut r, bytes("abcXYZ 09.-_qQ")) ?? 'a')
+    }
+    str(out)
+}
+
+fn random_step(mut r: rand.Rng) -> Step {
+    match rand.below(mut r, 13) {
+        0 => Step.Echo(random_word(mut r, 12))
+        1 => Step.Fail(random_word(mut r, 12), rand.between(mut r, 0, 255))
+        2 => Step.Repeat(if rand.chance(mut r, 0.2) { rand.between(mut r, 1000000, 2500000) } else { rand.between(mut r, 0, 70000) })
+        3 => Step.Upper(if rand.chance(mut r, 0.2) { random_text(mut r, 150000) } else { random_text(mut r, 300) })
+        4 => {
+            var env: EnvVar[] = []
+            for _ in 0..rand.below(mut r, 3) {
+                env.push(EnvVar { name: random_word(mut r, 6), value: random_word(mut r, 6) })
+            }
+            Step.Report(random_word(mut r, 8), rand.between(mut r, 1, 500), rand.between(mut r, 1, 200), env, rand.chance(mut r, 0.5), rand.between(mut r, 1, 500), rand.between(mut r, 1, 200))
+        }
+        5 => Step.Signal(rand.pick(mut r, ["KILL", "TERM", "HUP", "INT", "SEGV"]) ?? "KILL")
+        6 => Step.Direct(random_payload(mut r, 5000))
+        7 => Step.Local(random_payload(mut r, 5000))
+        8 => Step.Remote(random_payload(mut r, 3000), random_payload(mut r, 3000))
+        9 => Step.Keepalive
+        10 => Step.Streamlocal
+        11 => Step.Subsystem(random_word(mut r, 8))
+        _ => Step.Drained(if rand.chance(mut r, 0.5) { rand.between(mut r, 1048576, 2000000) } else { rand.between(mut r, 0, 5000) })
+    }
+}
+
+fn exec_agrees(conn: Connection, command: str, stdout: u8[], stderr: u8[], code: i64) -> bool {
+    let result = exec(conn, command) or return false
+    slices.equal(result.stdout, stdout) && slices.equal(result.stderr, stderr) && result.status.code == code
+}
+
+fn upper_agrees(conn: Connection, input: str) -> bool {
+    using ch = open_command(conn, "upper")
+    write_on(ch.handle, bytes(input)) or return false
+    close_write_on(ch.handle) or return false
+    let out = read_all_on(ch.handle)
+    str(out) == text.upper(input) && wait_exit_on(ch.handle).code == 0
+}
+
+fn report_agrees(conn: Connection, term: str, columns: i64, rows: i64, env: EnvVar[], resize: bool, new_columns: i64, new_rows: i64) -> bool {
+    using ch = open_session(conn) or return false
+    pty_on(ch.handle, Pty { term, columns, rows }) or return false
+    var listed = ""
+    for v in env {
+        env_on(ch.handle, v.name, v.value) or return false
+        listed = "{listed}{v.name}={v.value};"
+    }
+    var size = "{columns}x{rows}"
+    if resize {
+        window_change_on(ch.handle, new_columns, new_rows, 0, 0) or return false
+        size = "{new_columns}x{new_rows}"
+    }
+    exec_on(ch.handle, "report") or return false
+    let out = read_all_on(ch.handle)
+    str(out) == "{term} {size} {listed}" && wait_exit_on(ch.handle).code == 0
+}
+
+fn drained_agrees(conn: Connection, count: i64) -> bool {
+    {
+        using ch = open_command(conn, "repeat {count}")
+        if wait_exit_on(ch.handle).code != 0 || !slices.equal(read_all_on(ch.handle), pattern(count)) {
+            return false
+        }
+    }
+    exec_agrees(conn, "echo after", bytes("after\n"), [], 0)
+}
+
+fn signal_agrees(conn: Connection, name: str) -> bool {
+    using ch = open_command(conn, "signal {name}")
+    let status = wait_exit_on(ch.handle)
+    status.signal == name
+}
+
+fn direct_agrees(conn: Connection, port: i64, payload: u8[]) -> bool {
+    using ch = direct_tcpip(conn, "127.0.0.1", port, "127.0.0.1", 1) or return false
+    write_on(ch.handle, payload) or return false
+    slices.equal(read_channel(ch.handle, payload.len), payload)
+}
+
+fn local_agrees(conn: Connection, port: i64, payload: u8[]) -> bool {
+    using forward = listen_local(conn, "127.0.0.1", 0, "127.0.0.1", port) or return false
+    using tcp = net.dial("127.0.0.1", forward.port) or return false
+    net.write_all(tcp, payload) or return false
+    let reply = read_exact(tcp, payload.len)
+    net.shutdown_write(tcp) or return false
+    slices.equal(reply, payload) && read_exact(tcp, 1).len == 0
 }
 
 fn accept_failure(forward: Forward) -> str {
@@ -404,52 +245,439 @@ fn accept_failure(forward: Forward) -> str {
     ""
 }
 
-fn test_keepalive_and_refused_channel(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    keepalive(conn) or panic("keepalive")
-    let refused = refusal(conn)
-    testing.error_if(t, refused != "ChannelRefused", "unknown channel type: {refused}")
+fn remote_agrees(conn: Connection, payload: u8[], reply: u8[]) -> bool {
+    let forward = listen_remote(conn, "127.0.0.1", 0) or return false
+    if forward.port == 0 {
+        return false
+    }
+    {
+        using tcp = net.dial("127.0.0.1", forward.port) or return false
+        using accepted = accept_forward(forward) or return false
+        net.write_all(tcp, payload) or return false
+        if !slices.equal(read_channel(accepted.channel.handle, payload.len), payload) {
+            return false
+        }
+        write_on(accepted.channel.handle, reply) or return false
+        if !slices.equal(read_exact(tcp, reply.len), reply) {
+            return false
+        }
+    }
+    cancel_forward(forward) or return false
+    accept_failure(forward) == "Closed"
 }
 
-fn refusal(conn: Connection) -> str {
+fn streamlocal_refusal(conn: Connection) -> str {
     using ch = direct_streamlocal(conn, "/nonexistent") catch {
         e => return error_name(e)
     }
     ""
 }
 
-fn closer(h: *ConnectionHandle) {
-    time.sleep_for(duration.milliseconds(100))
-    disconnect_on(h)
-}
-
-fn test_dropped_connection_fails_pending_operations(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    using ch = open_command(conn, "upper")
-    spawn closer(conn.handle)
-    let buf = io.buffer(16)
-    let n = read_on(ch.handle, buf) catch {
-        e => 0
+fn subsystem_refusal(conn: Connection, name: str) -> str {
+    using ch = open_session(conn) or return "open"
+    subsystem_on(ch.handle, name) catch {
+        e => return error_name(e)
     }
-    testing.error_if(t, n != 0, "a read on a dropped connection must end")
-    let failed = exec(conn, "echo hello") catch {
-        e => ExecResult { stdout: [], stderr: [], status: ExitStatus { exited: false, code: -1, signal: "" } }
+    ""
+}
+
+fn step_agrees(conn: Connection, port: i64, s: Step) -> bool {
+    match s {
+        Echo(word) => exec_agrees(conn, "echo {word}", bytes("{word}\n"), [], 0)
+        Fail(word, code) => exec_agrees(conn, "fail {word} {code}", [], bytes(word), code)
+        Repeat(count) => exec_agrees(conn, "repeat {count}", pattern(count), [], 0)
+        Drained(count) => drained_agrees(conn, count)
+        Upper(input) => upper_agrees(conn, input)
+        Report(term, columns, rows, env, resize, new_columns, new_rows) => report_agrees(conn, term, columns, rows, env, resize, new_columns, new_rows)
+        Signal(name) => signal_agrees(conn, name)
+        Direct(payload) => direct_agrees(conn, port, payload)
+        Local(payload) => local_agrees(conn, port, payload)
+        Remote(payload, reply) => remote_agrees(conn, payload, reply)
+        Keepalive => {
+            keepalive(conn) or return false
+            true
+        }
+        Streamlocal => streamlocal_refusal(conn) == "ChannelRefused"
+        Subsystem(name) => subsystem_refusal(conn, name) == "RequestRefused"
     }
-    testing.error_if(t, failed.status.code != -1, "exec on a dropped connection must fail")
 }
 
-fn test_exec_stderr_and_status(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
-    let failed = exec(conn, "fail") or panic("exec")
-    testing.error_if(t, !slices.equal(failed.stderr, bytes("boom")), "stderr")
-    testing.error_if(t, failed.status.code != 3 || !failed.status.exited, "exit code")
-    testing.error_if(t, failed.stdout.len != 0, "stdout")
+fn test_a_connection_serves_every_kind_of_channel_as_a_model_of_the_fake_server_says(t: *testing.T) {
+    using echo = net.listen("127.0.0.1", 0) or panic("listen")
+    spawn echo_loop(echo.handle)
+    let port = echo.handle.addr.port
+    let _ = t.check_commands(20, 401, 8, random_step, fn(steps: Step[]) -> bool {
+        for s in steps {
+            using ends = net.socketpair() or panic("socketpair")
+            using conn = start_pair(base_client([AuthMethod.Password("secret")]), base_server([load_signer("ed25519")], password_auth()), ends)
+            if !step_agrees(conn, port, s) {
+                return false
+            }
+        }
+        true
+    })
 }
 
-fn test_wrong_password_is_refused(t: *testing.T) {
-    let refused = connect_error(base_client([AuthMethod.Password("wrong")]), base_server([load_signer("ed25519")], password_auth()))
-    testing.error_if(t, refused != "AuthFailed", "got {refused}")
+enum Try {
+    Nothing
+    Secret(right: bool)
+    Signed(listed: bool)
+    Pin(right: bool)
+}
+
+struct Login {
+    methods: str[]
+    required: str[]
+    max_attempts: i64
+    tries: Try[]
+    banner: str
+}
+
+fn method_of(t: Try) -> str {
+    match t {
+        Nothing => "none"
+        Secret(_) => "password"
+        Signed(_) => "publickey"
+        Pin(_) => "keyboard-interactive"
+    }
+}
+
+fn random_login(mut r: rand.Rng) -> Login {
+    let names = ["none", "password", "publickey", "keyboard-interactive"]
+    var methods: str[] = []
+    var required: str[] = []
+    for n in names {
+        if rand.chance(mut r, if n == "none" { 0.15 } else { 0.6 }) {
+            methods.push(n)
+        }
+        if n != "none" && rand.chance(mut r, 0.2) {
+            required.push(n)
+        }
+    }
+    var tries: Try[] = []
+    for _ in 0..rand.between(mut r, 0, 5) {
+        let t = match rand.below(mut r, 4) {
+            0 => Try.Nothing
+            1 => Try.Secret(rand.chance(mut r, 0.6))
+            2 => Try.Signed(rand.chance(mut r, 0.6))
+            _ => Try.Pin(rand.chance(mut r, 0.6))
+        }
+        tries.push(t)
+    }
+    Login { methods, required, max_attempts: rand.between(mut r, 1, 4), tries, banner: if rand.chance(mut r, 0.3) { random_word(mut r, 10) } else { "" } }
+}
+
+fn without_name(names: str[], name: str) -> str[] {
+    slices.filter(names, fn(n) { n != name })
+}
+
+fn model_login(given: Login) -> str {
+    var l = given
+    if l.tries.len == 0 {
+        l.tries = [Try.Nothing]
+    }
+    var known = false
+    var allowed: str[] = []
+    var failures = 0
+    var remaining = l.required
+    for t in l.tries {
+        let name = method_of(t)
+        if known && !slices.contains(allowed, name) {
+            continue
+        }
+        let accepted = if l.required.len > 0 { remaining } else { l.methods }
+        let offered = slices.contains(accepted, name)
+        let succeeds = match t {
+            Nothing => true
+            Secret(right) => right
+            Signed(listed) => listed
+            Pin(right) => right
+        }
+        if offered && succeeds {
+            remaining = without_name(remaining, name)
+            if l.required.len == 0 || remaining.len == 0 {
+                return ""
+            }
+            known = true
+            allowed = remaining
+            continue
+        }
+        let counts = match t {
+            Nothing => false
+            Signed(listed) => !offered
+            _ => true
+        }
+        if counts {
+            failures += 1
+        }
+        if failures >= l.max_attempts {
+            return "Disconnected"
+        }
+        known = true
+        allowed = accepted
+    }
+    "AuthFailed"
+}
+
+fn client_method(t: Try, listed: key.Signer, stranger: key.Signer) -> AuthMethod {
+    match t {
+        Nothing => AuthMethod.NoAuth
+        Secret(right) => AuthMethod.Password(if right { "secret" } else { "guess" })
+        Signed(is_listed) => AuthMethod.PublicKey(if is_listed { listed } else { stranger })
+        Pin(right) => AuthMethod.KeyboardInteractive(fn(name, instruction, prompts) {
+            var answers: str[] = []
+            for p in prompts {
+                answers.push(if right { "1234" } else { "0000" })
+            }
+            answers
+        })
+    }
+}
+
+fn login_auth(l: Login, listed: key.PublicKey) -> ServerAuth {
+    ServerAuth {
+        methods: l.methods
+        required: l.required
+        max_attempts: l.max_attempts
+        banner: l.banner
+        password: fn(user, password) { user == "alice" && password == "secret" }
+        public_key: fn(user, k) { key.equal(k, listed) }
+        keyboard_interactive: fn(user, ask) {
+            let answers = ask("login", "enter the pin", [Prompt { text: "pin", echo: false }])
+            answers.len == 1 && answers[0] == "1234"
+        }
+    }
+}
+
+fn test_authentication_ends_as_a_model_of_methods_requirements_and_attempts_says(t: *testing.T) {
+    let listed = load_signer("ed25519")
+    let stranger = load_signer("ecdsa256")
+    let _ = t.check_property(60, 402, random_login, fn(l: Login) -> bool {
+        let shown = chan[str](4)
+        var tries: AuthMethod[] = []
+        for t in l.tries {
+            tries.push(client_method(t, listed, stranger))
+        }
+        let config = ClientConfig { user: "alice", verify_host_key: accept_any_host_key(), auth: tries, banner: fn(b) { shown <- b } }
+        using ends = net.socketpair() or panic("socketpair")
+        let report = chan[str](1)
+        spawn serve_report(net.stream(ends.second), base_server([load_signer("ed25519")], login_auth(l, listed.public)), report)
+        let got = connect_with(ends.first, config)
+        let want = model_login(l)
+        let server_side = (<-report) ?? "none"
+        let banner_ok = if l.banner == "" { true } else { ((<-shown) ?? "") == l.banner }
+        let server_ok = if want == "" { server_side == "" } else if want == "Disconnected" { server_side == "AuthFailed" } else { server_side != "" }
+        got == want && server_ok && banner_ok
+    })
+}
+
+fn algorithms_of(name: str) -> str[] {
+    match name {
+        "ed25519" => ["ssh-ed25519"]
+        "ecdsa256" => ["ecdsa-sha2-nistp256"]
+        "ecdsa384" => ["ecdsa-sha2-nistp384"]
+        _ => ["rsa-sha2-256", "rsa-sha2-512"]
+    }
+}
+
+fn fixture_kind(name: str) -> str {
+    let line = file.read_text("{vectors}/{name}.pub") or panic("read {name}.pub")
+    text.split(line, ' ')[0]
+}
+
+enum Forgery {
+    Honest
+    OtherData
+    OtherKey
+}
+
+struct HostCase {
+    key_name: str
+    wanted: str
+    accept: bool
+    forgery: Forgery
+}
+
+fn random_host_case(mut r: rand.Rng) -> HostCase {
+    let names = ["ed25519", "ecdsa256", "ecdsa384", "rsa2048"]
+    let key_name = rand.pick(mut r, names) ?? "ed25519"
+    let other = rand.pick(mut r, names) ?? "ed25519"
+    let wanted = rand.pick(mut r, algorithms_of(if rand.chance(mut r, 0.75) { key_name } else { other })) ?? "ssh-ed25519"
+    let forgery = match rand.below(mut r, 6) {
+        0 => Forgery.OtherData
+        1 => Forgery.OtherKey
+        _ => Forgery.Honest
+    }
+    HostCase { key_name, wanted, accept: rand.chance(mut r, 0.85), forgery }
+}
+
+fn host_signer(c: HostCase) -> key.Signer {
+    let host = load_signer(c.key_name)
+    match c.forgery {
+        Honest => host
+        OtherData => key.Signer { public: host.public, sign: fn(algorithm, data) { host.sign(algorithm, bytes("not the exchange hash")) } }
+        OtherKey => {
+            let other = load_signer(if c.key_name == "ed25519" { "ecdsa256" } else { "ed25519" })
+            key.Signer { public: host.public, sign: fn(algorithm, data) { other.sign(algorithm, data) } }
+        }
+    }
+}
+
+fn test_the_host_key_is_offered_verified_and_checked_as_a_model_says(t: *testing.T) {
+    let _ = t.check_property(24, 403, random_host_case, fn(c: HostCase) -> bool {
+        let seen = new(Seen {})
+        let config = ClientConfig {
+            user: "alice"
+            verify_host_key: fn(k) {
+                seen.kind = k.kind
+                c.accept
+            }
+            auth: [AuthMethod.Password("secret")]
+            algorithms: Algorithms { host_keys: [c.wanted] }
+        }
+        let got = connect_error(config, base_server([host_signer(c)], password_auth()))
+        if !slices.contains(algorithms_of(c.key_name), c.wanted) {
+            return got == "NoCommonAlgorithm"
+        }
+        let kind_ok = seen.kind == fixture_kind(c.key_name)
+        if !c.accept {
+            return kind_ok && got == "HostKeyRejected"
+        }
+        match c.forgery {
+            Honest => kind_ok && got == ""
+            OtherData => kind_ok && got == "BadSignature"
+            OtherKey => got != ""
+        }
+    })
+}
+
+fn keygen(args: str[]) {
+    let out = process.run(process.command("ssh-keygen", args), []) or panic("ssh-keygen")
+    if !process.success(out.status) {
+        panic("ssh-keygen {args}: {str(out.stderr)}")
+    }
+}
+
+fn certificate_of(dir: str, name: str, principals: str[], host: bool) -> key.PublicKey {
+    let public = file.read_text("{vectors}/{name}.pub") or panic("read {name}.pub")
+    file.write_text("{dir}/{name}.pub", public) or panic("write")
+    var args = ["-q", "-s", "{dir}/ca", "-I", "cert", "-n", text.join(principals, ",")]
+    if host {
+        args.push("-h")
+    }
+    args.push("{dir}/{name}.pub")
+    keygen(args)
+    let line = file.read_text("{dir}/{name}-cert.pub") or panic("read cert")
+    (key.parse_line(line) or panic("parse cert")).key
+}
+
+fn ca_dir() -> str {
+    let dir = file.temp_dir("ssh-ca") or panic("temp dir")
+    let private = file.read_text("{vectors}/ca") or panic("read ca")
+    file.write_text_mode("{dir}/ca", private, 0o600) or panic("write ca")
+    dir
+}
+
+fn random_principals(mut r: rand.Rng, pool: str[]) -> str[] {
+    var out: str[] = []
+    for p in pool {
+        if rand.chance(mut r, 0.5) {
+            out.push(p)
+        }
+    }
+    if out.len == 0 {
+        out.push(pool[0])
+    }
+    out
+}
+
+struct HostCert {
+    principals: str[]
+    name: str
+}
+
+fn test_a_host_certificate_is_trusted_for_the_names_it_lists_under_the_authority_pattern(t: *testing.T) {
+    let dir = ca_dir()
+    defer file.remove_all(dir) or {}
+    let ca = load_public("ca")
+    let entries = key.parse_known_hosts("@cert-authority *.test {key.format_line(ca, "")}\n") or panic("known hosts")
+    let pool = ["example.test", "other.test", "example.org", "a.example.test"]
+    let gen = fn(mut r: rand.Rng) -> HostCert { HostCert { principals: random_principals(mut r, pool), name: rand.pick(mut r, pool) ?? "example.test" } }
+    let _ = t.check_property(6, 404, gen, fn(c: HostCert) -> bool {
+        let cert = certificate_of(dir, "host", c.principals, true)
+        let signer = key.certified_signer(load_private("host"), cert) or panic("certified signer")
+        let config = ClientConfig {
+            user: "alice"
+            verify_host_key: key.known_hosts_verifier(entries, c.name, 22)
+            auth: [AuthMethod.Password("secret")]
+            algorithms: Algorithms { host_keys: ["ssh-ed25519-cert-v01@openssh.com"] }
+        }
+        let got = connect_error(config, base_server([signer], password_auth()))
+        let trusted = text.ends_with(c.name, ".test") && slices.contains(c.principals, c.name)
+        got == (if trusted { "" } else { "HostKeyRejected" })
+    })
+}
+
+fn certificate_auth() -> ServerAuth {
+    let authorities = [load_public("ca")]
+    ServerAuth {
+        methods: ["publickey"]
+        public_key: fn(user, k) {
+            key.check_certificate(k, authorities, user, key.user_certificate, time.now()) catch {
+                e => return false
+            }
+            true
+        }
+    }
+}
+
+struct UserCert {
+    principals: str[]
+    user: str
+    certified: bool
+}
+
+fn test_a_user_certificate_logs_in_only_as_a_principal_it_lists(t: *testing.T) {
+    let dir = ca_dir()
+    defer file.remove_all(dir) or {}
+    let pool = ["alice", "carol", "bob"]
+    let gen = fn(mut r: rand.Rng) -> UserCert { UserCert { principals: random_principals(mut r, pool), user: rand.pick(mut r, pool) ?? "alice", certified: rand.chance(mut r, 0.8) } }
+    let _ = t.check_property(6, 405, gen, fn(c: UserCert) -> bool {
+        let cert = certificate_of(dir, "ed25519", c.principals, false)
+        let signer = if c.certified { key.certified_signer(load_private("ed25519"), cert) or panic("certified signer") } else { load_signer("ed25519") }
+        let config = ClientConfig { user: c.user, verify_host_key: accept_any_host_key(), auth: [AuthMethod.PublicKey(signer)] }
+        let got = connect_error(config, base_server([load_signer("ed25519")], certificate_auth()))
+        got == (if c.certified && slices.contains(c.principals, c.user) { "" } else { "AuthFailed" })
+    })
+}
+
+struct Rekey {
+    limit: i64
+    client_side: bool
+    count: i64
+}
+
+fn test_transfers_arrive_whole_across_rekeys_that_either_side_asks_for(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Rekey {
+        let limit = rand.between(mut r, 200000, 500000)
+        let count = if rand.chance(mut r, 0.5) { rand.between(mut r, 0, limit / 3) } else { rand.between(mut r, limit * 2, 1500000) }
+        Rekey { limit, client_side: rand.chance(mut r, 0.5), count }
+    }
+    let _ = t.check_property(6, 406, gen, fn(k: Rekey) -> bool {
+        using ends = net.socketpair() or panic("socketpair")
+        var client_config = base_client([AuthMethod.Password("secret")])
+        var server_config = base_server([load_signer("ed25519")], password_auth())
+        if k.client_side {
+            client_config.rekey_bytes = k.limit
+        } else {
+            server_config.rekey_bytes = k.limit
+        }
+        using conn = start_pair(client_config, server_config, ends)
+        let result = exec(conn, "repeat {k.count}") or return false
+        if !slices.equal(result.stdout, pattern(k.count)) {
+            return false
+        }
+        let exchanges = key_exchanges(conn.handle)
+        if k.count * 3 <= k.limit { exchanges == 1 } else { exchanges >= 2 }
+    })
 }

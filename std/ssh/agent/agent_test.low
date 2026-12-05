@@ -5,11 +5,13 @@ import std/io
 import std/net
 import std/os
 import std/process
+import std/rand
+import std/slices
 import std/ssh
 import std/ssh/key
+import std/ssh/wire
 import std/testing
-import std/time
-import std/time/duration
+import std/text
 
 const vectors = "testdata/ssh"
 
@@ -19,22 +21,46 @@ fn load_public(name: str) -> key.PublicKey {
     parsed.key
 }
 
-fn agent_environment(socket: str) -> [str: str] {
-    ["SSH_AUTH_SOCK": socket, "PATH": os.env("PATH") ?? "/usr/bin:/bin"]
+fn agent_environment(socket: str, pid: str) -> [str: str] {
+    ["SSH_AUTH_SOCK": socket, "SSH_AGENT_PID": pid, "PATH": os.env("PATH") ?? "/usr/bin:/bin"]
 }
 
-fn wait_for_socket(path: str) -> bool {
-    for attempt in 0..100 {
-        if file.exists(path) {
-            return true
+fn quiet(program: str, args: str[], env: [str: str]) -> process.Output? {
+    let command = process.Command { program, args, env, stdin: process.Stdio.Null }
+    let out = process.run(command, []) or return none
+    if process.success(out.status) { out } else { none }
+}
+
+struct RealAgent {
+    dir: str
+    socket: str
+    pid: str
+}
+
+fn start_agent() -> RealAgent {
+    let dir = file.temp_dir("ssh-agent-test") or panic("temp dir")
+    let socket = "{dir}/agent.sock"
+    let out = quiet("ssh-agent", ["-s", "-a", socket], agent_environment(socket, "")) ?? panic("ssh-agent")
+    var pid = ""
+    for part in text.split(str(out.stdout), ';') {
+        let field = text.trim(part)
+        if text.starts_with(field, "SSH_AGENT_PID=") {
+            pid = field[14..]
         }
-        time.sleep_for(duration.milliseconds(20))
     }
-    false
+    RealAgent { dir, socket, pid }
+}
+
+fn stop_agent(a: RealAgent) {
+    let _ = quiet("ssh-agent", ["-k"], agent_environment(a.socket, a.pid))
+    file.remove_all(a.dir) or {}
 }
 
 fn private_copy(dir: str, name: str) -> str {
     let path = "{dir}/{name}"
+    if file.exists(path) {
+        return path
+    }
     file.write_file_mode(path, file.read_file("{vectors}/{name}") or panic("read {name}"), 0o600) or panic("write {name}")
     let certificate = "{vectors}/{name}-cert.pub"
     if file.exists(certificate) {
@@ -43,71 +69,131 @@ fn private_copy(dir: str, name: str) -> str {
     path
 }
 
-fn add_key(socket: str, dir: str, name: str) -> bool {
-    let command = process.Command {
-        program: "ssh-add"
-        args: [private_copy(dir, name)]
-        env: agent_environment(socket)
-        stdin: process.Stdio.Null
-        stdout: process.Stdio.Null
-        stderr: process.Stdio.Null
-    }
-    let out = process.run(command, []) catch {
-        e => return false
-    }
-    process.success(out.status)
+fn fixture_names() -> str[] {
+    ["ed25519", "ecdsa256", "ecdsa384", "rsa2048"]
 }
 
-fn test_signs_through_a_real_ssh_agent(t: *testing.T) {
+fn algorithms_for(name: str) -> str[] {
+    match name {
+        "ed25519" => ["ssh-ed25519"]
+        "ecdsa256" => ["ecdsa-sha2-nistp256"]
+        "ecdsa384" => ["ecdsa-sha2-nistp384"]
+        _ => ["rsa-sha2-256", "rsa-sha2-512"]
+    }
+}
+
+fn keys_of(name: str) -> key.PublicKey[] {
+    var out = [load_public(name)]
+    if file.exists("{vectors}/{name}-cert.pub") {
+        out.push(load_public("{name}-cert"))
+    }
+    out
+}
+
+enum Use {
+    Add(name: str)
+    Remove(name: str)
+    List
+    Sign(name: str, certificate: bool, algorithm: str, data: u8[])
+    Stranger(data: u8[])
+}
+
+fn random_data(mut r: rand.Rng) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, 200) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn random_use(mut r: rand.Rng) -> Use {
+    let name = rand.pick(mut r, fixture_names()) ?? "ed25519"
+    match rand.below(mut r, 6) {
+        0 => Use.Add(name)
+        1 => Use.Remove(name)
+        2 => Use.List
+        3 => Use.Stranger(random_data(mut r))
+        _ => Use.Sign(name, rand.chance(mut r, 0.3), rand.pick(mut r, algorithms_for(name)) ?? "ssh-ed25519", random_data(mut r))
+    }
+}
+
+fn lists_exactly(held: Identity[], want: key.PublicKey[]) -> bool {
+    if held.len != want.len {
+        return false
+    }
+    for k in want {
+        if !slices.any(held, fn(i) { key.equal(i.key, k) }) {
+            return false
+        }
+    }
+    true
+}
+
+fn use_agrees(a: RealAgent, agent: Agent, held: *Held, u: Use) -> bool {
+    let env = agent_environment(a.socket, a.pid)
+    match u {
+        Add(name) => {
+            if quiet("ssh-add", [private_copy(a.dir, name)], env) == none {
+                return false
+            }
+            if !slices.contains(held.names, name) {
+                held.names.push(name)
+            }
+            true
+        }
+        Remove(name) => {
+            let removed = quiet("ssh-add", ["-d", private_copy(a.dir, name)], env) != none
+            let had = slices.contains(held.names, name)
+            held.names = slices.filter(held.names, fn(n) { n != name })
+            removed == had
+        }
+        List => {
+            var want: key.PublicKey[] = []
+            for name in held.names {
+                for k in keys_of(name) {
+                    want.push(k)
+                }
+            }
+            lists_exactly(identities(agent) or return false, want)
+        }
+        Sign(name, certificate, algorithm, data) => {
+            let ks = keys_of(name)
+            let k = if certificate && ks.len > 1 { ks[1] } else { ks[0] }
+            let blob = sign(agent, k, algorithm, data) catch {
+                e => return !slices.contains(held.names, name) && e == Refused
+            }
+            slices.contains(held.names, name) && key.verify(k, algorithm, data, blob)
+        }
+        Stranger(data) => {
+            let _ = sign(agent, load_public("ca"), "ssh-ed25519", data) catch {
+                e => return e == Refused
+            }
+            false
+        }
+    }
+}
+
+struct Held {
+    names: str[]
+}
+
+fn test_a_real_ssh_agent_lists_and_signs_with_the_keys_ssh_add_gave_it(t: *testing.T) {
     if process.find("ssh-agent") == none || process.find("ssh-add") == none {
         testing.skip(t, "ssh-agent and ssh-add are not installed")
     }
-    let dir = file.temp_dir("ssh-agent-test") or panic("temp dir")
-    let socket = "{dir}/agent.sock"
-    let daemon = process.Command {
-        program: "ssh-agent"
-        args: ["-D", "-a", socket]
-        env: agent_environment(socket)
-        stdin: process.Stdio.Null
-        stdout: process.Stdio.Null
-        stderr: process.Stdio.Null
-        group: true
-    }
-    using child = process.start(daemon) or panic("start ssh-agent")
-    testing.fatal_if(t, !wait_for_socket(socket), "ssh-agent never opened {socket}")
-    for name in ["ed25519", "ecdsa256", "rsa2048"] {
-        testing.fatal_if(t, !add_key(socket, dir, name), "ssh-add {name} failed")
-    }
-    using agent = connect(socket) or panic("connect")
-    let held = identities(agent) or panic("identities")
-    testing.error_if(t, held.len != 5, "ssh-add loads the three keys and the two certificates beside them, got {held.len}")
-    let expected = ["ed25519", "ecdsa256", "rsa2048", "ed25519-cert", "rsa2048-cert"]
-    for name in expected {
-        let want = load_public(name)
-        var found = false
-        for identity in held {
-            if key.equal(identity.key, want) {
-                found = true
+    let real = start_agent()
+    defer stop_agent(real)
+    let _ = t.check_commands(5, 471, 10, random_use, fn(uses: Use[]) -> bool {
+        let _ = quiet("ssh-add", ["-D"], agent_environment(real.socket, real.pid))
+        using agent = connect(real.socket) or return false
+        let held = new(Held { names: [] })
+        for u in uses {
+            if !use_agrees(real, agent, held, u) {
+                return false
             }
         }
-        testing.error_if(t, !found, "{name} is not listed")
-    }
-    let data = bytes("data to sign")
-    let algorithms = [["ed25519", "ssh-ed25519"], ["ecdsa256", "ecdsa-sha2-nistp256"], ["rsa2048", "rsa-sha2-256"], ["rsa2048", "rsa-sha2-512"]]
-    for c in algorithms {
-        let public = load_public(c[0])
-        let blob = sign(agent, public, c[1], data) or panic("sign {c[1]}")
-        testing.error_if(t, !key.verify(public, c[1], data, blob), "{c[1]} signature does not verify")
-    }
-    let certified = load_public("ed25519-cert")
-    let cert_blob = sign(agent, certified, "ssh-ed25519", data) or panic("sign with a certificate")
-    testing.error_if(t, !key.verify(certified, "ssh-ed25519", data, cert_blob), "certificate signature")
-    let stranger = load_public("ca")
-    let refused = sign(agent, stranger, "ssh-ed25519", data) catch {
-        e => bytes("refused")
-    }
-    testing.error_if(t, str(refused) != "refused", "an unknown key must be refused")
-    file.remove_all(dir) or panic("remove")
+        true
+    })
 }
 
 fn serve_authenticated(stream: io.Stream, config: ssh.ServerConfig, report: chan[bool]) {
@@ -121,43 +207,298 @@ fn serve_authenticated(stream: io.Stream, config: ssh.ServerConfig, report: chan
     ssh.wait_on(conn.handle)
 }
 
-fn test_agent_signer_authenticates(t: *testing.T) {
+fn test_signers_from_a_real_agent_log_in_with_the_keys_it_holds(t: *testing.T) {
     if process.find("ssh-agent") == none || process.find("ssh-add") == none {
         testing.skip(t, "ssh-agent and ssh-add are not installed")
     }
-    let dir = file.temp_dir("ssh-agent-auth") or panic("temp dir")
-    let socket = "{dir}/agent.sock"
-    let daemon = process.Command {
-        program: "ssh-agent"
-        args: ["-D", "-a", socket]
-        env: agent_environment(socket)
-        stdin: process.Stdio.Null
-        stdout: process.Stdio.Null
-        stderr: process.Stdio.Null
-        group: true
+    let real = start_agent()
+    defer stop_agent(real)
+    let gen = fn(mut r: rand.Rng) -> str { rand.pick(mut r, fixture_names()) ?? "ed25519" }
+    let _ = t.check_property(4, 472, gen, fn(name: str) -> bool {
+        let env = agent_environment(real.socket, real.pid)
+        let _ = quiet("ssh-add", ["-D"], env)
+        if quiet("ssh-add", [private_copy(real.dir, name)], env) == none {
+            return false
+        }
+        using agent = connect(real.socket) or return false
+        let held = signers(agent) or return false
+        let authorized = load_public(name)
+        let host = key.signer(x509.PrivateKey.Ed25519(crypto.random(32))) or panic("host key")
+        let server_config = ssh.ServerConfig {
+            host_keys: [host]
+            auth: ssh.ServerAuth { methods: ["publickey"], public_key: fn(user, k) { key.equal(k, authorized) } }
+        }
+        using ends = net.socketpair() or panic("socketpair")
+        let report = chan[bool](1)
+        spawn serve_authenticated(net.stream(ends.second), server_config, report)
+        let client_config = ssh.ClientConfig { user: "alice", verify_host_key: ssh.accept_any_host_key(), auth: slices.map(held, fn(s) { ssh.AuthMethod.PublicKey(s) }) }
+        using conn = ssh.client(net.stream(ends.first), client_config) or return false
+        held.len == keys_of(name).len && ((<-report) ?? false)
+    })
+}
+
+enum Shape {
+    Good
+    Failure
+    WrongType
+    BadSize(size: i64)
+    Truncated
+    Excess(count: i64)
+    Trailing
+    WrongName
+}
+
+enum Ask {
+    List(keys: i64[], comments: str[], junk: i64, shape: Shape)
+    Sign(index: i64, algorithm: str, data: u8[], signature: u8[], shape: Shape)
+}
+
+fn pool() -> key.PublicKey[] {
+    slices.map(["ed25519", "ecdsa256", "ecdsa384", "rsa2048", "ed25519-cert", "rsa2048-cert", "ca", "host"], fn(n) { load_public(n) })
+}
+
+fn random_shape(mut r: rand.Rng, listing: bool) -> Shape {
+    match rand.below(mut r, 14) {
+        0 => Shape.Failure
+        1 => Shape.WrongType
+        2 => Shape.BadSize(rand.pick(mut r, [0, max_message + 1, 2147483647]) ?? 0)
+        3 => Shape.Truncated
+        4 => if listing { Shape.Excess(rand.pick(mut r, [1024, 1025]) ?? 1025) } else { Shape.WrongName }
+        5 => Shape.Trailing
+        _ => Shape.Good
     }
-    using child = process.start(daemon) or panic("start ssh-agent")
-    testing.fatal_if(t, !wait_for_socket(socket), "ssh-agent never opened {socket}")
-    testing.fatal_if(t, !add_key(socket, dir, "ecdsa256"), "ssh-add ecdsa256 failed")
-    using agent = connect(socket) or panic("connect")
-    let held = signers(agent) or panic("signers")
-    testing.fatal_if(t, held.len != 1, "the agent holds {held.len} keys")
-    let authorized = load_public("ecdsa256")
-    let host = key.signer(x509.PrivateKey.Ed25519(crypto.random(32))) or panic("host key")
-    let server_config = ssh.ServerConfig {
-        host_keys: [host]
-        auth: ssh.ServerAuth { methods: ["publickey"], public_key: fn(user, k) { key.equal(k, authorized) } }
+}
+
+fn random_ask(mut r: rand.Rng) -> Ask {
+    if rand.chance(mut r, 0.5) {
+        var keys: i64[] = []
+        var comments: str[] = []
+        for _ in 0..rand.between(mut r, 0, 5) {
+            keys.push(rand.below(mut r, 8))
+            comments.push(if rand.chance(mut r, 0.3) { "" } else { "c{rand.below(mut r, 1000)}" })
+        }
+        return Ask.List(keys, comments, rand.below(mut r, 3), random_shape(mut r, true))
     }
-    using ends = net.socketpair() or panic("socketpair")
-    let report = chan[bool](1)
-    spawn serve_authenticated(net.stream(ends.second), server_config, report)
-    let client_config = ssh.ClientConfig {
-        user: "alice"
-        verify_host_key: ssh.accept_any_host_key()
-        auth: [ssh.AuthMethod.PublicKey(held[0])]
+    let algorithm = rand.pick(mut r, ["ssh-ed25519", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256"]) ?? "ssh-ed25519"
+    Ask.Sign(rand.below(mut r, 8), algorithm, random_data(mut r), random_data(mut r), random_shape(mut r, false))
+}
+
+fn framed(body: u8[], shape: Shape) -> u8[] {
+    var out: u8[] = []
+    match shape {
+        BadSize(size) => io.put_be32(mut out, size)
+        _ => io.put_be32(mut out, body.len)
     }
-    using conn = ssh.client(net.stream(ends.first), client_config) or panic("client")
-    let served = <-report
-    testing.error_if(t, (served ?? false) != true, "the server must accept the agent's signature")
-    file.remove_all(dir) or panic("remove")
+    match shape {
+        Truncated => io.append(mut out, body[..body.len / 2])
+        _ => io.append(mut out, body)
+    }
+    out
+}
+
+fn reply_body(ask: Ask, keys: key.PublicKey[]) -> u8[] {
+    match ask {
+        List(indices, comments, junk, shape) => {
+            match shape {
+                Failure => return [msg_failure]
+                WrongType => return [msg_sign_response, 0, 0, 0, 0]
+                _ => {}
+            }
+            var body: u8[] = [msg_identities_answer]
+            let declared = declared_entries(shape, indices.len + junk)
+            wire.put_u32(mut body, declared)
+            for _ in 0..declared - indices.len {
+                wire.put_string(mut body, [0, 0, 0, 3, 'b', 'a', 'd'])
+                wire.put_str(mut body, "junk")
+            }
+            for i, index in indices {
+                wire.put_string(mut body, keys[index].blob)
+                wire.put_str(mut body, comments[i])
+            }
+            if trailing(shape) {
+                body.push(0)
+            }
+            body
+        }
+        Sign(index, algorithm, data, signature, shape) => {
+            match shape {
+                Failure => return [msg_failure]
+                WrongType => return [msg_identities_answer, 0, 0, 0, 0]
+                _ => {}
+            }
+            var blob: u8[] = []
+            wire.put_str(mut blob, if wrong_name(shape) { "ssh-other" } else { algorithm })
+            wire.put_string(mut blob, signature)
+            var body: u8[] = [msg_sign_response]
+            wire.put_string(mut body, blob)
+            if trailing(shape) {
+                body.push(0)
+            }
+            body
+        }
+    }
+}
+
+fn shape_of(ask: Ask) -> Shape {
+    match ask {
+        List(_, _, _, shape) => shape
+        Sign(_, _, _, _, shape) => shape
+    }
+}
+
+fn expected_request(ask: Ask, keys: key.PublicKey[]) -> u8[] {
+    match ask {
+        List(_, _, _, _) => [msg_request_identities]
+        Sign(index, algorithm, data, _, _) => {
+            var out: u8[] = [msg_sign_request]
+            wire.put_string(mut out, keys[index].blob)
+            wire.put_string(mut out, data)
+            wire.put_u32(mut out, if algorithm == "rsa-sha2-256" { 2 } else if algorithm == "rsa-sha2-512" { 4 } else { 0 })
+            out
+        }
+    }
+}
+
+fn failure_name(e: Error) -> str {
+    match e {
+        Io(_) => "Io"
+        Malformed => "Malformed"
+        Refused => "Refused"
+        NoAgent => "NoAgent"
+    }
+}
+
+fn expected_failure(shape: Shape) -> str {
+    match shape {
+        Good => ""
+        Failure => "Refused"
+        Truncated => "Io"
+        Excess(count) => if count > 1024 { "Malformed" } else { "" }
+        _ => "Malformed"
+    }
+}
+
+struct Fake {
+    keys: key.PublicKey[]
+    asks: Ask[]
+    next: i64
+    requests: u8[][]
+}
+
+fn answer(f: *Fake, frame: u8[]) -> u8[] {
+    f.requests.push(frame[4..])
+    let ask = f.asks[f.next]
+    f.next += 1
+    framed(reply_body(ask, f.keys), shape_of(ask))
+}
+
+fn serve_fake(f: *Fake, conn: net.ConnHandle) {
+    let stream = net.stream_on(conn)
+    let reader = io.reader(stream)
+    for {
+        let header = io.read_exact(reader, 4) or return
+        let body = io.read_exact(reader, io.be32(header, 0)) or return
+        var frame = header
+        io.append(mut frame, body)
+        io.write_all(stream, answer(f, frame)) or return
+        if expected_failure(shape_of(f.asks[f.next - 1])) == "Io" {
+            net.shutdown_write_on(conn) or {}
+            return
+        }
+    }
+}
+
+fn list_agrees(a: Agent, f: *Fake, indices: i64[], comments: str[], want: str) -> bool {
+    let held = identities(a) catch {
+        e => return failure_name(e) == want
+    }
+    if want != "" || held.len != indices.len {
+        return false
+    }
+    for i, identity in held {
+        if !key.equal(identity.key, f.keys[indices[i]]) || identity.comment != comments[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn sign_agrees(a: Agent, f: *Fake, index: i64, algorithm: str, data: u8[], signature: u8[], want: str) -> bool {
+    let blob = sign(a, f.keys[index], algorithm, data) catch {
+        e => return failure_name(e) == want
+    }
+    var whole: u8[] = []
+    wire.put_str(mut whole, algorithm)
+    wire.put_string(mut whole, signature)
+    want == "" && slices.equal(blob, whole)
+}
+
+fn ask_agrees(a: Agent, f: *Fake, ask: Ask) -> bool {
+    let want = expected_failure(shape_of(ask))
+    let agreed = match ask {
+        List(indices, comments, junk, shape) => list_agrees(a, f, indices, comments, want)
+        Sign(index, algorithm, data, signature, shape) => sign_agrees(a, f, index, algorithm, data, signature, want)
+    }
+    agreed && f.requests.len > 0 && slices.equal(f.requests[f.requests.len - 1], expected_request(ask, f.keys))
+}
+
+fn all_agree(a: Agent, f: *Fake, asks: Ask[]) -> bool {
+    for ask in asks {
+        if !ask_agrees(a, f, ask) {
+            return false
+        }
+    }
+    true
+}
+
+fn declared_entries(s: Shape, listed: i64) -> i64 {
+    match s {
+        Excess(count) => count
+        _ => listed
+    }
+}
+
+fn trailing(s: Shape) -> bool {
+    match s {
+        Trailing => true
+        _ => false
+    }
+}
+
+fn wrong_name(s: Shape) -> bool {
+    match s {
+        WrongName => true
+        _ => false
+    }
+}
+
+struct Script {
+    asks: Ask[]
+    over_socket: bool
+}
+
+fn test_a_client_reads_agent_replies_as_a_protocol_model_says(t: *testing.T) {
+    let keys = pool()
+    let gen = fn(mut r: rand.Rng) -> Script {
+        var asks: Ask[] = []
+        for _ in 0..rand.between(mut r, 1, 8) {
+            let ask = random_ask(mut r)
+            asks.push(ask)
+            if expected_failure(shape_of(ask)) != "" {
+                break
+            }
+        }
+        Script { asks, over_socket: rand.chance(mut r, 0.5) }
+    }
+    let _ = t.check_property(300, 473, gen, fn(s: Script) -> bool {
+        let f = new(Fake { keys, asks: s.asks, next: 0, requests: [] })
+        if s.over_socket {
+            using ends = net.socketpair() or panic("socketpair")
+            spawn serve_fake(f, ends.second.handle)
+            using a = agent_over(net.stream(ends.first))
+            return all_agree(a, f, s.asks)
+        }
+        using a = agent_over(pageant_stream(fn(frame) { answer(f, frame) }))
+        all_agree(a, f, s.asks)
+    })
 }

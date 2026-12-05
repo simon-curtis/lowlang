@@ -1,20 +1,159 @@
+import std/base64
+import std/crypto/hash
 import std/file
+import std/process
+import std/rand
+import std/slices
 import std/testing
 import std/text
 
 const inside_window = 1800000000
 
-fn read_vector(name: str) -> str {
-    file.read_text("{vectors}/{name}") catch { e => panic("read {name}: {e}") }
+fn pool_names() -> str[] {
+    ["ed25519", "ed25519_encrypted", "ecdsa256", "ecdsa384", "rsa2048", "host"]
 }
 
-fn key_of(name: str) -> PublicKey {
-    let parsed = parse_line(read_vector("{name}.pub")) or panic("parse {name}.pub")
-    parsed.key
+fn pool_keys() -> PublicKey[] {
+    slices.map(pool_names(), fixture_key)
 }
 
-fn plain_entries() -> KnownHost[] {
-    parse_known_hosts(read_vector("known_hosts_plain")) or panic("parse known_hosts_plain")
+fn hosts() -> str[] {
+    ["a.test", "b.test", "x.wild.test", "wild.test", "Mixed.Test"]
+}
+
+enum Field {
+    Patterns(str[])
+    Hashed(str, u8[])
+}
+
+struct Line {
+    marker: Marker
+    field: Field
+    key: i64
+    comment: str
+}
+
+fn random_pattern(mut r: rand.Rng) -> str {
+    let base = rand.pick(mut r, ["a.test", "b.test", "*.wild.test", "*.test", "?.test", "*", "wild.test", "[a.test]:2222", "[*]:2222", "mixed.test", "*x*"]) ?? "a.test"
+    if rand.chance(mut r, 0.15) { "!{base}" } else { base }
+}
+
+fn random_line(mut r: rand.Rng) -> Line {
+    let marker = match rand.below(mut r, 8) {
+        0 => Marker.Revoked
+        1 => Marker.CertAuthority
+        _ => Marker.Plain
+    }
+    let field = if rand.chance(mut r, 0.3) {
+        let host = rand.pick(mut r, hosts()) ?? "a.test"
+        let port = rand.pick(mut r, [22, 2222]) ?? 22
+        Field.Hashed(host_label(host, port), [u8(rand.below(mut r, 256)), u8(rand.below(mut r, 256)), 7, 9])
+    } else {
+        var patterns: str[] = []
+        for _ in 0..rand.between(mut r, 1, 3) {
+            patterns.push(random_pattern(mut r))
+        }
+        Field.Patterns(patterns)
+    }
+    Line { marker, field, key: rand.below(mut r, pool_names().len + 1), comment: rand.pick(mut r, ["", "c1", "two words"]) ?? "" }
+}
+
+fn marker_text(m: Marker) -> str {
+    match m {
+        Plain => ""
+        CertAuthority => "@cert-authority "
+        Revoked => "@revoked "
+    }
+}
+
+fn key_at(i: i64) -> PublicKey {
+    if i == pool_names().len { fixture_key("ca") } else { pool_keys()[i] }
+}
+
+fn written(l: Line) -> str {
+    let field = match l.field {
+        Patterns(ps) => text.join(ps, ",")
+        Hashed(label, salt) => hash_host(label, salt)
+    }
+    let tail = if l.comment == "" { "" } else { " {l.comment}" }
+    "{marker_text(l.marker)}{field} {format_line(key_at(l.key), "")}{tail}"
+}
+
+fn glob(pattern: str, name: str) -> bool {
+    if pattern == "" {
+        return name == ""
+    }
+    match pattern[0] {
+        '*' => glob(pattern[1..], name) || name != "" && glob(pattern, name[1..])
+        '?' => name != "" && glob(pattern[1..], name[1..])
+        _ => name != "" && name[0] == pattern[0] && glob(pattern[1..], name[1..])
+    }
+}
+
+fn line_matches(l: Line, label: str) -> bool {
+    match l.field {
+        Hashed(hashed, _) => hashed == label
+        Patterns(ps) => {
+            var hit = false
+            for p in ps {
+                let lower = text.lower(p)
+                if text.starts_with(lower, "!") {
+                    if glob(lower[1..], label) {
+                        return false
+                    }
+                } else if glob(lower, label) {
+                    hit = true
+                }
+            }
+            hit
+        }
+    }
+}
+
+struct Probe {
+    host: str
+    port: i64
+    key: i64
+    cert: i64
+}
+
+fn model_status(lines: Line[], probe: Probe, certs: Signed[]) -> str {
+    let label = if probe.port == 22 { text.lower(probe.host) } else { "[{text.lower(probe.host)}]:{probe.port}" }
+    let offered = probe_key(probe, certs)
+    var trusted = false
+    var changed = false
+    for l in lines {
+        if !line_matches(l, label) {
+            continue
+        }
+        let listed = key_at(l.key)
+        match l.marker {
+            Revoked => {
+                let signer = if probe.cert >= 0 { fixture_key("ca") } else { offered }
+                if slices.equal(listed.blob, offered.blob) || slices.equal(listed.blob, signer.blob) {
+                    return "Revoked"
+                }
+            }
+            CertAuthority => {
+                if probe.cert >= 0 {
+                    let s = certs[probe.cert]
+                    if l.key == pool_names().len && s.after <= inside_window && inside_window < s.before && (s.principals.len == 0 || slices.contains(s.principals, text.lower(probe.host))) {
+                        trusted = true
+                    } else {
+                        changed = true
+                    }
+                }
+            }
+            Plain => {
+                if slices.equal(listed.blob, offered.blob) {
+                    trusted = true
+                } else if base_kind(listed.kind) == base_kind(offered.kind) {
+                    changed = true
+                }
+            }
+        }
+    }
+    if trusted { "Trusted" } else if changed { "Mismatch" } else { "Unknown" }
 }
 
 fn status_name(s: HostStatus) -> str {
@@ -26,174 +165,307 @@ fn status_name(s: HostStatus) -> str {
     }
 }
 
-fn marker_name(m: Marker) -> str {
-    match m {
-        Plain => "plain"
-        CertAuthority => "cert-authority"
-        Revoked => "revoked"
+struct Signed {
+    key: PublicKey
+    principals: str[]
+    after: i64
+    before: i64
+}
+
+fn probe_key(p: Probe, certs: Signed[]) -> PublicKey {
+    if p.cert >= 0 { certs[p.cert].key } else { key_at(p.key) }
+}
+
+fn host_certs(t: *testing.T) -> Signed[] {
+    if (process.find("ssh-keygen") ?? "") == "" {
+        t.skip("ssh-keygen is not installed")
     }
-}
-
-fn entry_line(e: KnownHost) -> str {
-    "{marker_name(e.marker)} {text.join(e.patterns, ",")} {e.key.kind} {e.comment}"
-}
-
-fn status_of(entries: KnownHost[], host: str, port: i64, k: PublicKey) -> str {
-    status_name(check_host_key(entries, host, port, k, inside_window))
-}
-
-fn test_plain_known_hosts(t: *testing.T) {
-    let entries = plain_entries()
-    testing.error_if(t, entries.len != 5, "entry count {entries.len}")
-    let expected = [
-        "plain example.test ssh-ed25519 "
-        "plain [example.test]:2222 ecdsa-sha2-nistp256 port-comment"
-        "plain *.wild.test,!bad.wild.test ssh-rsa "
-        "cert-authority *.ca.test ssh-ed25519 "
-        "revoked revoked.test ecdsa-sha2-nistp384 "
-    ]
-    for i in 0..expected.len {
-        testing.error_if(t, entry_line(entries[i]) != expected[i], "entry {i}: {entry_line(entries[i])}")
+    let dir = file.temp_dir("ssh-host-certs") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    file.copy("{vectors}/ca", "{dir}/ca") or panic("copy")
+    file.chmod("{dir}/ca", 0o600) or panic("chmod")
+    var r = rand.seeded(211)
+    var out: Signed[] = []
+    for i in 0..6 {
+        var principals: str[] = []
+        for _ in 0..rand.between(mut r, 0, 2) {
+            principals.push(rand.pick(mut r, ["a.test", "b.test", "x.wild.test", "mixed.test"]) ?? "a.test")
+        }
+        principals = slices.unique(principals)
+        let after = rand.pick(mut r, [1500000000, inside_window - 10, inside_window, inside_window + 1]) ?? 0
+        let chosen = rand.pick(mut r, [inside_window, inside_window + 1, 2100000000]) ?? 0
+        let before = if chosen > after { chosen } else { after + 1 }
+        let name = pool_names()[i % pool_names().len]
+        file.copy("{vectors}/{name}.pub", "{dir}/h{i}.pub") or panic("copy")
+        var args = ["-q", "-s", "{dir}/ca", "-h", "-I", "host{i}", "-V", "0x{text.hex(after)}:0x{text.hex(before)}"]
+        if principals.len > 0 {
+            args = slices.concat(args, ["-n", text.join(principals, ",")])
+        }
+        args.push("{dir}/h{i}.pub")
+        if !keygen(args) {
+            panic("ssh-keygen -s")
+        }
+        let parsed = parse_line(file.read_text("{dir}/h{i}-cert.pub") or panic("read cert")) or panic("parse cert")
+        out.push(Signed { key: parsed.key, principals, after, before })
     }
-    testing.error_if(t, status_of(entries, "example.test", 22, key_of("ed25519")) != "Trusted", "listed host")
-    testing.error_if(t, status_of(entries, "EXAMPLE.test", 22, key_of("ed25519")) != "Trusted", "case folded host")
-    testing.error_if(t, status_of(entries, "example.test", 22, key_of("ed25519_encrypted")) != "Mismatch", "changed key")
-    testing.error_if(t, status_of(entries, "example.test", 22, key_of("ecdsa256")) != "Unknown", "other key type")
-    testing.error_if(t, status_of(entries, "unlisted.test", 22, key_of("ed25519")) != "Unknown", "unlisted host")
-    testing.error_if(t, status_of(entries, "example.test", 2222, key_of("ecdsa256")) != "Trusted", "bracketed port form")
-    testing.error_if(t, status_of(entries, "example.test", 2223, key_of("ecdsa256")) != "Unknown", "other port")
-    testing.error_if(t, entries[1].comment != "port-comment", "comment")
+    out
 }
 
-fn test_wildcards_and_negation(t: *testing.T) {
-    let entries = plain_entries()
-    let rsa = key_of("rsa2048")
-    testing.error_if(t, status_of(entries, "good.wild.test", 22, rsa) != "Trusted", "wildcard")
-    testing.error_if(t, status_of(entries, "bad.wild.test", 22, rsa) != "Unknown", "negated name")
-    testing.error_if(t, status_of(entries, "wild.test", 22, rsa) != "Unknown", "wildcard needs the dot")
+struct Case {
+    lines: Line[]
+    probes: Probe[]
 }
 
-fn test_revoked(t: *testing.T) {
-    let entries = plain_entries()
-    testing.error_if(t, status_of(entries, "revoked.test", 22, key_of("ecdsa384")) != "Revoked", "revoked key")
-    testing.error_if(t, status_of(entries, "revoked.test", 22, key_of("ecdsa256")) != "Unknown", "other key for the revoked host")
-}
-
-fn test_cert_authority(t: *testing.T) {
-    let entries = plain_entries()
-    let cert = key_of("hostca-cert")
-    testing.error_if(t, status_of(entries, "a.ca.test", 22, cert) != "Trusted", "certificate signed by the authority")
-    testing.error_if(t, status_of(entries, "b.ca.test", 22, cert) != "Mismatch", "certificate for another host")
-    testing.error_if(t, status_of(entries, "other.test", 22, cert) != "Unknown", "no authority for the host")
-    let outside = check_host_key(entries, "a.ca.test", 22, cert, 1500000000)
-    testing.error_if(t, status_name(outside) != "Mismatch", "certificate not yet valid")
-}
-
-fn test_hashed_known_hosts(t: *testing.T) {
-    let entries = parse_known_hosts(read_vector("known_hosts_hashed")) or panic("parse hashed")
-    testing.error_if(t, entries.len != 2, "entry count")
-    testing.error_if(t, status_of(entries, "hashed.test", 22, key_of("ed25519")) != "Trusted", "hashed host")
-    testing.error_if(t, status_of(entries, "hashed.test", 2222, key_of("ecdsa256")) != "Trusted", "hashed host with port")
-    testing.error_if(t, status_of(entries, "other.test", 22, key_of("ed25519")) != "Unknown", "other host")
-}
-
-fn test_host_label(t: *testing.T) {
-    testing.error_if(t, host_label("Example.TEST", 22) != "example.test", "default port label {host_label("Example.TEST", 22)}")
-    testing.error_if(t, host_label("example.test", 2222) != "[example.test]:2222", "other port label {host_label("example.test", 2222)}")
-}
-
-fn test_hash_host_matches_ssh_keygen(t: *testing.T) {
-    let entries = parse_known_hosts(read_vector("known_hosts_hashed")) or panic("parse hashed")
-    let again = hash_host("hashed.test", entries[0].salt)
-    let first = text.fields(read_vector("known_hosts_hashed"))
-    testing.error_if(t, again != first[0], "hash_host differs from ssh-keygen -H: {again}")
-}
-
-fn test_known_hosts_line_round_trip(t: *testing.T) {
-    let k = key_of("ed25519")
-    let hashed = known_hosts_line("round.test", 22, k, [1, 2, 3, 4])
-    let plain = known_hosts_line("round.test", 2200, k, [])
-    let entries = parse_known_hosts("{hashed}\n{plain}\n") or panic("parse")
-    testing.error_if(t, entries.len != 2, "entry count")
-    testing.error_if(t, status_of(entries, "round.test", 22, k) != "Trusted", "hashed line")
-    testing.error_if(t, status_of(entries, "round.test", 2200, k) != "Trusted", "plain line")
-    testing.error_if(t, !text.starts_with(plain, "[round.test]:2200 ssh-ed25519 "), "line form")
-}
-
-fn test_malformed_known_hosts(t: *testing.T) {
-    for line in ["host", "host ssh-ed25519", "@bogus host ssh-ed25519 AAAA", "|1|a|b ssh-ed25519 AAAA", "host ssh-ed25519 !!!!"] {
-        let failed = parse_known_hosts(line) catch { e => return_marker() }
-        testing.error_if(t, failed.len != 0, "accepted {line}")
+fn random_case(mut r: rand.Rng) -> Case {
+    var lines: Line[] = []
+    for _ in 0..rand.between(mut r, 0, 6) {
+        lines.push(random_line(mut r))
     }
-}
-
-fn return_marker() -> KnownHost[] {
-    []
-}
-
-fn test_verifier_callbacks(t: *testing.T) {
-    let entries = plain_entries()
-    let verify = known_hosts_verifier(entries, "example.test", 22)
-    testing.error_if(t, !verify(key_of("ed25519")), "listed key")
-    testing.error_if(t, verify(key_of("ed25519_encrypted")), "changed key")
-    testing.error_if(t, verify(key_of("ecdsa256")), "unknown key")
-}
-
-fn test_trust_on_first_use(t: *testing.T) {
-    let dir = file.temp_dir("ssh-known-hosts") or panic("temp dir")
-    let path = "{dir}/known_hosts"
-    let first = trust_on_first_use(path, "tofu.test", 22)
-    testing.error_if(t, !first(key_of("ed25519")), "first use")
-    testing.error_if(t, !first(key_of("ed25519")), "second use")
-    testing.error_if(t, first(key_of("ed25519_encrypted")), "changed key")
-    let written = file.read_text(path) or panic("read")
-    testing.error_if(t, text.count(written, "\n") != 1, "one line written: {written}")
-    let entries = parse_known_hosts(written) or panic("parse")
-    testing.error_if(t, status_of(entries, "tofu.test", 22, key_of("ed25519")) != "Trusted", "written line")
-    let other = trust_on_first_use(path, "tofu2.test", 22)
-    testing.error_if(t, !other(key_of("ecdsa256")), "second host")
-    let both = parse_known_hosts(file.read_text(path) or panic("read")) or panic("parse")
-    testing.error_if(t, both.len != 2, "two lines")
-    file.remove_all(dir) or panic("remove")
-}
-
-fn test_authorized_keys(t: *testing.T) {
-    let entries = parse_authorized_keys(read_vector("authorized_keys")) or panic("parse authorized_keys")
-    testing.error_if(t, entries.len != 4, "entry count {entries.len}")
-    let plain = find_authorized(entries, key_of("ed25519")) ?? panic("plain key missing")
-    testing.error_if(t, plain.options.len != 0 || plain.comment != "plain-user", "plain entry")
-    let restricted = find_authorized(entries, key_of("ecdsa256")) ?? panic("restricted key missing")
-    testing.error_if(t, authorized_option(restricted, "command")[0] != "/bin/echo \"hi\"", "command option")
-    testing.error_if(t, authorized_option(restricted, "from")[0] != "10.0.0.*,!10.0.0.9", "from option")
-    testing.error_if(t, authorized_option(restricted, "environment").len != 2, "repeated option")
-    testing.error_if(t, authorized_option(restricted, "environment")[1] != "B=2", "second environment")
-    var written = ""
-    for o in restricted.options {
-        written = "{written}{o.name}={o.value};"
+    var probes: Probe[] = []
+    for _ in 0..6 {
+        probes.push(Probe { host: rand.pick(mut r, hosts()) ?? "a.test", port: rand.pick(mut r, [22, 2222, 2223]) ?? 22, key: rand.below(mut r, pool_names().len), cert: if rand.chance(mut r, 0.3) { rand.below(mut r, 6) } else { -1 } })
     }
-    let expected = "command=/bin/echo \"hi\";no-pty=;from=10.0.0.*,!10.0.0.9;environment=A=1;environment=B=2;"
-    testing.error_if(t, written != expected, "options in order: {written}")
-    testing.error_if(t, !has_authorized_option(restricted, "no-pty"), "flag option")
-    testing.error_if(t, has_authorized_option(restricted, "no-agent-forwarding"), "absent option")
-    let authority = find_authorized(entries, key_of("ca")) ?? panic("authority missing")
-    testing.error_if(t, !has_authorized_option(authority, "cert-authority"), "cert-authority")
-    testing.error_if(t, authorized_option(authority, "principals")[0] != "alice,bob", "principals")
-    let bare = find_authorized(entries, key_of("rsa2048")) ?? panic("bare key missing")
-    testing.error_if(t, bare.comment != "", "no comment")
-    let unlisted = match find_authorized(entries, key_of("host")) {
-        some(_) => true
-        none => false
-    }
-    testing.error_if(t, unlisted, "unlisted key")
+    Case { lines, probes }
 }
 
-fn test_malformed_authorized_keys(t: *testing.T) {
-    for line in ["no-pty", "command=\"unterminated ssh-ed25519 AAAA", "command=\"a\\\\\" ssh-ed25519 AAAA", "ssh-ed25519 !!!!"] {
-        let failed = parse_authorized_keys(line) catch { e => return_authorized() }
-        testing.error_if(t, failed.len != 0, "accepted {line}")
-    }
+fn test_check_host_key_agrees_with_a_pattern_model(t: *testing.T) {
+    let certs = host_certs(t)
+    let _ = t.check_property(1500, 212, random_case, fn(c: Case) -> bool {
+        var content = "# a comment\n\n"
+        for l in c.lines {
+            content = "{content}{written(l)}\n"
+        }
+        let entries = parse_known_hosts(content) or { return false }
+        if entries.len != c.lines.len {
+            return false
+        }
+        for i, e in entries {
+            let l = c.lines[i]
+            if e.marker != l.marker || !equal(e.key, key_at(l.key)) || e.comment != l.comment {
+                return false
+            }
+        }
+        for p in c.probes {
+            let got = status_name(check_host_key(entries, p.host, p.port, probe_key(p, certs), inside_window))
+            if got != model_status(c.lines, p, certs) {
+                return false
+            }
+            let verified = known_hosts_verifier(entries, p.host, p.port)(probe_key(p, certs))
+            if p.cert < 0 && verified != (got == "Trusted") {
+                return false
+            }
+        }
+        true
+    })
 }
 
-fn return_authorized() -> Authorized[] {
-    []
+fn hmac_sha1(key: u8[], message: u8[]) -> u8[] {
+    var block = if key.len > 64 { hash.sum(hash.sha1(), key) } else { slices.clone(key) }
+    for block.len < 64 {
+        block.push(0)
+    }
+    let inner = slices.concat(slices.map(block, fn(b: u8) -> u8 { b ^ 0x36 }), message)
+    let outer = slices.map(block, fn(b: u8) -> u8 { b ^ 0x5c })
+    hash.sum(hash.sha1(), slices.concat(outer, hash.sum(hash.sha1(), inner)))
+}
+
+fn test_hash_host_is_the_salted_hmac_sha1_of_the_label(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Probe { Probe { host: rand.pick(mut r, hosts()) ?? "a", port: rand.between(mut r, 1, 65535), key: rand.between(mut r, 0, 80), cert: 0 } }
+    let _ = t.check_property(500, 213, gen, fn(p: Probe) -> bool {
+        var salt: u8[] = []
+        for i in 0..p.key {
+            salt.push(u8((i * 37 + p.port) % 256))
+        }
+        let label = host_label(p.host, p.port)
+        let want_label = if p.port == 22 { text.lower(p.host) } else { "[{text.lower(p.host)}]:{p.port}" }
+        label == want_label && hash_host(label, salt) == "|1|{base64.encode(salt)}|{base64.encode(hmac_sha1(salt, bytes(label)))}"
+    })
+}
+
+fn test_ssh_keygen_finds_hashed_known_hosts_lines(t: *testing.T) {
+    if (process.find("ssh-keygen") ?? "") == "" {
+        t.skip("ssh-keygen is not installed")
+    }
+    let dir = file.temp_dir("ssh-hashed") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let round = new(Count {})
+    let gen = fn(mut r: rand.Rng) -> Probe { Probe { host: rand.pick(mut r, hosts()) ?? "a.test", port: rand.pick(mut r, [22, 2222]) ?? 22, key: rand.below(mut r, pool_names().len), cert: rand.between(mut r, 1, 255) } }
+    let _ = t.check_property(8, 214, gen, fn(p: Probe) -> bool {
+        round.n += 1
+        let path = "{dir}/known{round.n}"
+        file.write_text(path, "{known_hosts_line(p.host, p.port, key_at(p.key), [u8(p.cert), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])}\n") or { return false }
+        let name = text.lower(p.host)
+        let target = if p.port == 22 { name } else { "[{name}]:{p.port}" }
+        let ran = process.run(process.Command { program: "ssh-keygen", args: ["-F", target, "-f", path], stdout: process.Stdio.Piped, stderr: process.Stdio.Piped }, []) or { return false }
+        let missing = process.run(process.Command { program: "ssh-keygen", args: ["-F", "other.test", "-f", path], stdout: process.Stdio.Piped, stderr: process.Stdio.Piped }, []) or { return false }
+        process.success(ran.status) && text.contains(str(ran.stdout), base64.encode(key_at(p.key).blob)) && !process.success(missing.status)
+    })
+}
+
+enum Offer {
+    Key(i64, i64, i64)
+}
+
+fn random_offer(mut r: rand.Rng) -> Offer {
+    Offer.Key(rand.below(mut r, 3), rand.pick(mut r, [22, 2200]) ?? 22, rand.below(mut r, pool_names().len))
+}
+
+fn test_trust_on_first_use_keeps_the_first_key_of_each_type(t: *testing.T) {
+    let dir = file.temp_dir("ssh-tofu") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let round = new(Count {})
+    let _ = t.check_commands(80, 215, 10, random_offer, fn(offers: Offer[]) -> bool {
+        round.n += 1
+        let path = "{dir}/known{round.n}"
+        var seen: [str: str[]] = [:]
+        var lines = 0
+        for o in offers {
+            match o {
+                Key(host, port, key) => {
+                    let name = ["t1.test", "T2.test", "t3.test"][host]
+                    let k = key_at(key)
+                    let label = "{text.lower(name)}:{port}"
+                    var known = seen[label] ?? []
+                    let same = slices.contains(known, base64.encode(k.blob))
+                    let clash = slices.any(known, fn(b) { (parse_blob(base64.decode(b) or []) or k).kind == k.kind })
+                    let want = same || !clash
+                    if !same && !clash {
+                        known.push(base64.encode(k.blob))
+                        seen[label] = known
+                        lines += 1
+                    }
+                    if trust_on_first_use(path, name, port)(k) != want {
+                        return false
+                    }
+                }
+            }
+        }
+        let content = file.read_text(path) or ""
+        text.count(content, "\n") == lines
+    })
+}
+
+struct Option2 {
+    name: str
+    raw: str
+    quoted: bool
+}
+
+fn random_value(mut r: rand.Rng) -> str {
+    let pieces = ["a", " ", ",", "\"", "=", "/", "\\a", "*", "1"]
+    var out = ""
+    for _ in 0..rand.between(mut r, 0, 4) {
+        out = "{out}{rand.pick(mut r, pieces) ?? ""}"
+    }
+    out
+}
+
+fn random_options(mut r: rand.Rng) -> Option2[] {
+    var out: Option2[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        let name = rand.pick(mut r, ["command", "from", "environment", "no-pty", "NO-X11-Forwarding", "principals", "cert-authority"]) ?? "no-pty"
+        let flag = name == "no-pty" || name == "cert-authority" || text.starts_with(name, "NO")
+        let raw = if flag { "" } else { random_value(mut r) }
+        out.push(Option2 { name, raw, quoted: !flag })
+    }
+    out
+}
+
+fn option_text(o: Option2) -> str {
+    if !o.quoted {
+        return o.name
+    }
+    "{o.name}=\"{text.replace(o.raw, "\"", "\\\"")}\""
+}
+
+struct AuthLine {
+    options: Option2[]
+    key: i64
+    comment: str
+}
+
+fn random_auth(mut r: rand.Rng) -> AuthLine[] {
+    var out: AuthLine[] = []
+    for _ in 0..rand.between(mut r, 0, 5) {
+        out.push(AuthLine { options: random_options(mut r), key: rand.below(mut r, pool_names().len + 1), comment: rand.pick(mut r, ["", "me@host", "two words"]) ?? "" })
+    }
+    out
+}
+
+fn test_authorized_keys_read_back_written_options_keys_and_comments(t: *testing.T) {
+    let _ = t.check_property(800, 216, random_auth, fn(lines: AuthLine[]) -> bool {
+        var content = "# comment\n\nsk-ssh-ed25519@openssh.com AAAA skipped\n"
+        for l in lines {
+            let opts = text.join(slices.map(l.options, option_text), ",")
+            let head = if opts == "" { "" } else { "{opts} " }
+            let tail = if l.comment == "" { "" } else { " {l.comment}" }
+            content = "{content}{head}{format_line(key_at(l.key), "")}{tail}\n"
+        }
+        let entries = parse_authorized_keys(content) or { return false }
+        if entries.len != lines.len {
+            return false
+        }
+        for i, e in entries {
+            let l = lines[i]
+            if !equal(e.key, key_at(l.key)) || e.comment != l.comment || e.options.len != l.options.len {
+                return false
+            }
+            for j, o in e.options {
+                if o.name != text.lower(l.options[j].name) || o.value != l.options[j].raw {
+                    return false
+                }
+            }
+            for name in ["command", "no-pty", "no-x11-forwarding", "absent"] {
+                let want = slices.map(slices.filter(l.options, fn(o) { text.lower(o.name) == name }), fn(o: Option2) -> str { o.raw })
+                if !slices.equal(authorized_option(e, name), want) || has_authorized_option(e, name) != (want.len > 0) {
+                    return false
+                }
+            }
+        }
+        for k in 0..pool_names().len + 1 {
+            let first = slices.find_index(lines, fn(l) { l.key == k })
+            match find_authorized(entries, key_at(k)) {
+                some(e) => {
+                    let at = first ?? return false
+                    if e.comment != lines[at].comment || e.options.len != lines[at].options.len {
+                        return false
+                    }
+                }
+                none => {
+                    if first != none {
+                        return false
+                    }
+                }
+            }
+        }
+        true
+    })
+}
+
+fn seed_texts() -> u8[][] {
+    var r = rand.seeded(217)
+    var out: u8[][] = []
+    for _ in 0..4 {
+        var content = ""
+        for l in random_auth(mut r) {
+            content = "{content}{text.join(slices.map(l.options, option_text), ",")} {format_line(key_at(l.key), l.comment)}\n"
+        }
+        out.push(bytes(content))
+        var hosts_text = ""
+        for _ in 0..3 {
+            hosts_text = "{hosts_text}{written(random_line(mut r))}\n"
+        }
+        out.push(bytes(hosts_text))
+    }
+    out
+}
+
+fn test_parsers_never_panic_and_keep_at_most_one_entry_per_line(t: *testing.T) {
+    let _ = t.check_bytes(2000, 218, 3000, seed_texts(), fn(raw: u8[]) -> bool {
+        let s = str(raw)
+        let lines = text.count(s, "\n") + 1
+        let a = parse_authorized_keys(s) or []
+        let h = parse_known_hosts(s) or []
+        a.len <= lines && h.len <= lines
+    })
 }

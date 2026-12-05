@@ -1,0 +1,355 @@
+import std/file
+import std/io
+import std/rand
+import std/testing
+import std/text
+
+fn random_name(mut r: rand.Rng) -> str {
+    let parts = ["a", "b", " ", "\t", "\\", "\n", "x/y", "é", "\\0", "\\40"]
+    var out = ""
+    for _ in 0..rand.between(mut r, 0, 4) {
+        out = "{out}{rand.pick(mut r, parts) ?? ""}"
+    }
+    out
+}
+
+fn escaped(s: str) -> str {
+    var out = ""
+    for i in 0..s.len {
+        out = match s[i] {
+            ' ' => "{out}\\040"
+            '\t' => "{out}\\011"
+            '\n' => "{out}\\012"
+            '\\' => "{out}\\134"
+            _ => "{out}{s[i..i + 1]}"
+        }
+    }
+    out
+}
+
+struct MountLine {
+    line: str
+    mount: Mount?
+}
+
+fn random_mount_line(mut r: rand.Rng) -> MountLine {
+    let root = if rand.chance(mut r, 0.2) { "\\{random_name(mut r)}" } else { "/{random_name(mut r)}" }
+    let point = "/{random_name(mut r)}"
+    let fs = rand.pick(mut r, ["cgroup2", "ext4", "tmpfs", "-x"]) ?? "ext4"
+    var optional = ""
+    for _ in 0..rand.between(mut r, 0, 3) {
+        optional = "{optional} shared:{rand.between(mut r, 1, 9)}"
+    }
+    let head = "{rand.between(mut r, 1, 99)} {rand.between(mut r, 1, 99)} 0:{rand.between(mut r, 1, 99)} {escaped(root)} {escaped(point)} rw,relatime{optional}"
+    match rand.below(mut r, 6) {
+        0 => MountLine { line: "{head} {fs}", mount: none }
+        1 => MountLine { line: "{head} -", mount: none }
+        2 => MountLine { line: "1 2 {escaped(root)} - {fs} src rw", mount: none }
+        _ => MountLine { line: "{head} - {fs} src rw", mount: Mount { root, point, fs } }
+    }
+}
+
+fn test_parse_mountinfo_unescapes_written_mounts_and_skips_short_lines(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> MountLine[] {
+        var out: MountLine[] = []
+        for _ in 0..rand.between(mut r, 0, 6) {
+            out.push(random_mount_line(mut r))
+        }
+        out
+    }
+    let _ = t.check_property(600, 71, gen, fn(lines: MountLine[]) -> bool {
+        var content = ""
+        var want: Mount[] = []
+        for l in lines {
+            content = "{content}{l.line}\n"
+            match l.mount {
+                some(m) => want.push(m)
+                none => {}
+            }
+        }
+        let got = parse_mountinfo(content)
+        if got.len != want.len {
+            return false
+        }
+        for i in 0..got.len {
+            if got[i].root != want[i].root || got[i].point != want[i].point || got[i].fs != want[i].fs {
+                return false
+            }
+        }
+        true
+    })
+}
+
+fn test_parse_mountinfo_keeps_a_backslash_without_three_low_octal_digits(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str {
+        let tails = ["", "8", "9a", "4", "40", "400", "7z", "37", "3", "x12", "08x"]
+        "/p\\{rand.pick(mut r, tails) ?? ""}"
+    }
+    let _ = t.check_property(200, 72, gen, fn(raw: str) -> bool {
+        let got = parse_mountinfo("1 2 0:3 {raw} /m rw - ext4 src rw\n")
+        let tail = raw[3..]
+        let octal = tail.len >= 3 && tail[0] >= '0' && tail[0] <= '3' && tail[1] >= '0' && tail[1] <= '7' && tail[2] >= '0' && tail[2] <= '7'
+        got.len == 1 && (octal || got[0].root == raw)
+    })
+}
+
+struct Locate {
+    membership: str
+    mounts: Mount[]
+}
+
+fn random_locate(mut r: rand.Rng) -> Locate {
+    let paths = ["/", "/a", "/a/b", "/ab", "/a/b/c", "/user.slice/x"]
+    var lines: str[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        let kind = rand.below(mut r, 4)
+        let p = rand.pick(mut r, paths) ?? "/"
+        lines.push(match kind {
+            0 => "1:cpu:{p}"
+            1 => "0::"
+            2 => "0::x{p}"
+            _ => "0::{p}"
+        })
+    }
+    var mounts: Mount[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        mounts.push(Mount { root: rand.pick(mut r, paths) ?? "/", point: "/sys/fs/cgroup{rand.between(mut r, 0, 9)}", fs: rand.pick(mut r, ["cgroup2", "cgroup", "tmpfs"]) ?? "cgroup2" })
+    }
+    Locate { membership: text.join(lines, "\n"), mounts }
+}
+
+fn locate_model(l: Locate) -> Cgroup? {
+    var path = ""
+    var found = false
+    for line in text.split(l.membership, '\n') {
+        if !found && line.len > 3 && line[..4] == "0::/" {
+            path = line[3..]
+            found = true
+        }
+    }
+    if !found {
+        return none
+    }
+    for m in l.mounts {
+        if m.fs == "cgroup2" {
+            if m.root == "/" {
+                return Cgroup { mount: m.point, path }
+            }
+            if path == m.root {
+                return Cgroup { mount: m.point, path: "/" }
+            }
+            if path.len > m.root.len && path[..m.root.len + 1] == "{m.root}/" {
+                return Cgroup { mount: m.point, path: path[m.root.len..] }
+            }
+        }
+    }
+    none
+}
+
+fn test_locate_cgroup_agrees_with_a_prefix_model(t: *testing.T) {
+    let _ = t.check_property(2000, 73, random_locate, fn(l: Locate) -> bool {
+        let got = locate_cgroup(l.membership, l.mounts)
+        let want = locate_model(l)
+        match got {
+            some(g) => match want {
+                some(w) => g.mount == w.mount && g.path == w.path
+                none => false
+            }
+            none => want == none
+        }
+    })
+}
+
+fn space(mut r: rand.Rng) -> str {
+    rand.pick(mut r, ["", " ", "\n", "\t", "  \n"]) ?? ""
+}
+
+fn malformed(e: io.Error) -> bool {
+    match e {
+        Malformed => true
+        _ => false
+    }
+}
+
+struct Memory {
+    content: str
+    value: i64?
+    valid: bool
+}
+
+fn random_memory(mut r: rand.Rng) -> Memory {
+    let n = if rand.chance(mut r, 0.2) { 0 } else { rand.between(mut r, 0, 1 << 40) }
+    match rand.below(mut r, 5) {
+        0 => Memory { content: "{space(mut r)}max{space(mut r)}", value: none, valid: true }
+        1 => Memory { content: "-{rand.between(mut r, 1, 999)}", value: none, valid: false }
+        2 => Memory { content: rand.pick(mut r, ["", "maxx", "1 2", "12k", "Max"]) ?? "", value: none, valid: false }
+        _ => Memory { content: "{space(mut r)}{n}{space(mut r)}", value: n, valid: true }
+    }
+}
+
+fn memory_outcome(content: str) -> Memory {
+    let v = parse_memory_limit(content) catch { e => return Memory { content, value: none, valid: !malformed(e) } }
+    Memory { content, value: v, valid: true }
+}
+
+fn test_parse_memory_limit_reads_written_numbers_and_rejects_other_text(t: *testing.T) {
+    let _ = t.check_property(600, 74, random_memory, fn(m: Memory) -> bool {
+        let got = memory_outcome(m.content)
+        got.valid == m.valid && got.value == m.value
+    })
+}
+
+struct Cpu {
+    content: str
+    quota: i64
+    period: i64
+    outcome: i64
+}
+
+fn random_cpu(mut r: rand.Rng) -> Cpu {
+    let quota = rand.between(mut r, -2, 1000000)
+    let period = rand.between(mut r, -2, 1000000)
+    let q = if rand.chance(mut r, 0.2) { "max" } else { "{quota}" }
+    let shape = rand.below(mut r, 6)
+    let content = match shape {
+        0 => "{space(mut r)}{q}{space(mut r)}"
+        1 => "{q} {period} {period}"
+        2 => space(mut r)
+        _ => "{space(mut r)}{q} {period}{space(mut r)}"
+    }
+    let used_period = if shape == 0 { 100000 } else { period }
+    let outcome = if shape == 1 || shape == 2 || used_period <= 0 { 2 } else if q == "max" { 0 } else if quota <= 0 { 2 } else { 1 }
+    Cpu { content, quota, period: used_period, outcome }
+}
+
+fn cpu_outcome(c: Cpu) -> bool {
+    let got = parse_cpu_max(c.content) catch { e => return malformed(e) && c.outcome == 2 }
+    match got {
+        some(l) => c.outcome == 1 && l.quota == c.quota && l.period == c.period && l.cpus == f64(c.quota) / f64(c.period)
+        none => c.outcome == 0
+    }
+}
+
+fn test_parse_cpu_max_reads_a_quota_and_optional_period(t: *testing.T) {
+    let _ = t.check_property(2000, 75, random_cpu, cpu_outcome)
+}
+
+struct Level {
+    cpu: str?
+    memory_max: str?
+    memory_high: str?
+    memory_current: str?
+}
+
+struct Tree {
+    path: str
+    levels: Level[]
+}
+
+fn random_limit_file(mut r: rand.Rng, numbers: bool) -> str? {
+    match rand.below(mut r, 4) {
+        0 => none
+        1 => "max\n"
+        _ => if numbers { "{rand.between(mut r, 1, 100000)}\n" } else { "{rand.between(mut r, 1, 100000)} {rand.between(mut r, 1, 100000)}\n" }
+    }
+}
+
+fn random_tree(mut r: rand.Rng) -> Tree {
+    let depth = rand.between(mut r, 0, 3)
+    var path = ""
+    var levels: Level[] = []
+    for i in 0..depth + 1 {
+        if i > 0 {
+            path = "{path}/g{i}"
+        }
+        levels.push(Level { cpu: random_limit_file(mut r, false), memory_max: random_limit_file(mut r, true), memory_high: random_limit_file(mut r, true), memory_current: random_limit_file(mut r, true) })
+    }
+    let shown = if path == "" { "/" } else if rand.chance(mut r, 0.3) { "{path}/" } else { path }
+    Tree { path: shown, levels }
+}
+
+fn nearest_value(levels: Level[], pick: fn(Level) -> str?) -> str? {
+    var i = levels.len - 1
+    for i >= 0 {
+        match pick(levels[i]) {
+            some(v) => {
+                if v != "max\n" {
+                    return v
+                }
+            }
+            none => {}
+        }
+        i -= 1
+    }
+    none
+}
+
+fn number_of(v: str?) -> i64? {
+    let s = v ?? return none
+    text.parse_int(text.trim(s)) or -1
+}
+
+struct Counter {
+    n: i64 = 0
+}
+
+fn test_cgroup_limits_of_takes_each_limit_from_the_nearest_group_that_sets_it(t: *testing.T) {
+    let dir = file.temp_dir("cgroup-model") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let round = new(Counter {})
+    let _ = t.check_property(80, 76, random_tree, fn(tree: Tree) -> bool {
+        round.n += 1
+        let mount = "{dir}/m{round.n}"
+        var at = mount
+        for i, level in tree.levels {
+            if i > 0 {
+                at = "{at}/g{i}"
+            }
+            file.mkdir_all(at) or { return false }
+            let files = [level.cpu, level.memory_max, level.memory_high, level.memory_current]
+            let controls = ["cpu.max", "memory.max", "memory.high", "memory.current"]
+            for j, content in files {
+                match content {
+                    some(c) => { file.write_text("{at}/{controls[j]}", c) or { return false } }
+                    none => {}
+                }
+            }
+        }
+        let got = cgroup_limits_of(Cgroup { mount, path: tree.path }) or { return false }
+        let cpu_text = nearest_value(tree.levels, fn(l) { l.cpu })
+        let cpu_ok = match cpu_text {
+            some(c) => {
+                let parts = text.fields(c)
+                match got.cpu {
+                    some(l) => "{l.quota}" == parts[0] && "{l.period}" == parts[1]
+                    none => false
+                }
+            }
+            none => !is_present(got.cpu)
+        }
+        let own = tree.levels[tree.levels.len - 1].memory_current
+        let current: i64? = if holds(own, "max\n") { none } else { number_of(own) }
+        cpu_ok && got.memory_max == number_of(nearest_value(tree.levels, fn(l) { l.memory_max })) && got.memory_high == number_of(nearest_value(tree.levels, fn(l) { l.memory_high })) && got.memory_current == current
+    })
+}
+
+fn test_cgroup_limits_of_fails_on_a_file_that_does_not_parse(t: *testing.T) {
+    let dir = file.temp_dir("cgroup-bad") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let gen = fn(mut r: rand.Rng) -> i64[] { [rand.below(mut r, 4), rand.between(mut r, 0, 2)] }
+    let round = new(Counter {})
+    let _ = t.check_property(40, 77, gen, fn(pick: i64[]) -> bool {
+        round.n += 1
+        let mount = "{dir}/m{round.n}"
+        var at = mount
+        for i in 0..pick[1] {
+            at = "{at}/g{i}"
+        }
+        file.mkdir_all(at) or { return false }
+        let controls = ["cpu.max", "memory.max", "memory.high", "memory.current"]
+        file.write_text("{at}/{controls[pick[0]]}", "bad") or { return false }
+        let path = if at == mount { "/" } else { at[mount.len..] }
+        let _ = cgroup_limits_of(Cgroup { mount, path }) catch { e => return malformed(e) }
+        false
+    })
+}
