@@ -1,0 +1,633 @@
+import std/math
+
+const eopt_st_cmd = 0
+const eopt_st_lit = 1
+const eopt_st_lit_sub = 2
+const eopt_st_o1 = 3
+const eopt_st_o2l = 4
+const eopt_st_o2h = 5
+const eopt_st_o3l = 6
+const eopt_st_o3m = 7
+const eopt_st_o3h = 8
+const eopt_st_f1 = 9
+const eopt_st_f2 = 10
+const eopt_st_f1_bits = 11
+const eopt_st_f2_bits = 12
+const eopt_st_cnt = 13
+const eopt_codes = 11
+const eopt_size_bytes = 3
+const eopt_store_gain = 0.05
+const eopt_span_size = 1 << 31
+const eopt_span_history = 1 << 23
+const eopt_local_history = 32
+const eopt_local_lookahead = 1024
+const eopt_delta_slack = 64
+
+/// The streams of one block before Huffman coding, and how `eopt_analyse` codes them.
+///
+/// Stream `k` is `v[k][..n[k]]`, one of the `eopt_st_` streams: the literals are kept plain and SUB, and the flags one per byte and packed. Code `id` describes stream `id` for the first nine and the packed flags for the last two, with its histogram and code lengths at `id * 256`.
+struct EoptStreams {
+    v: u8[][]
+    n: i64[]
+    token_cnt: i64[]
+    hist: i64[]
+    lens: u8[]
+    huffman: bool[]
+    size: i64[]
+    cost: f64[]
+    sub: bool
+}
+
+fn eopt_streams(cap: i64) -> *EoptStreams {
+    let dis_cap = cap / entropy_min_new_len
+    var v: u8[][] = []
+    for k in 0..eopt_st_cnt {
+        let size = if k < eopt_st_o1 { cap } else if k < eopt_st_f1_bits { dis_cap } else { dis_cap / 8 + 1 }
+        v.push(__make(size))
+    }
+    new(EoptStreams {
+        v
+        n: __make(eopt_st_cnt)
+        token_cnt: __make(eopt_tk_cnt * eopt_lens)
+        hist: __make(eopt_codes * 256)
+        lens: __make(eopt_codes * 256)
+        huffman: __make(eopt_codes)
+        size: __make(eopt_codes)
+        cost: __make(eopt_codes)
+        sub: false
+    })
+}
+
+fn eopt_clear_streams(st: *EoptStreams) {
+    for k in 0..eopt_st_cnt {
+        st.n[k] = 0
+    }
+    for x in 0..st.token_cnt.len {
+        st.token_cnt[x] = 0
+    }
+}
+
+fn eopt_put(st: *EoptStreams, k: i64, x: u8) {
+    st.v[k][st.n[k]] = x
+    st.n[k] += 1
+}
+
+fn eopt_coded_stream(id: i64) -> i64 {
+    if id < eopt_st_f1 { id } else { id + 2 }
+}
+
+/// Returns the code that describes the format's stream `s` in a block made of `st`.
+fn eopt_code_id(st: *EoptStreams, s: i64) -> i64 {
+    if s == s_cmd {
+        return 0
+    }
+    if s == s_lit {
+        return if st.sub { eopt_st_lit_sub } else { eopt_st_lit }
+    }
+    s + 1
+}
+
+fn eopt_pack_flags(st: *EoptStreams, from: i64, to: i64) {
+    let flags = st.v[from]
+    let out = st.v[to]
+    let cnt = st.n[from]
+    st.n[to] = (cnt + 7) / 8
+    for i in 0..st.n[to] {
+        out[i] = 0
+    }
+    for i in 0..cnt {
+        out[i >> 3] |= flags[i] << u8(i & 7)
+    }
+}
+
+/// Fills the histogram and Huffman code of each stream of `st`, and decides how a block of them is written: each stream raw or Huffman, and the literals plain or SUB.
+fn eopt_analyse(st: *EoptStreams) {
+    eopt_pack_flags(st, eopt_st_f1, eopt_st_f1_bits)
+    eopt_pack_flags(st, eopt_st_f2, eopt_st_f2_bits)
+    for id in 0..eopt_codes {
+        let k = eopt_coded_stream(id)
+        let b = st.v[k]
+        let n = st.n[k]
+        let hist = st.hist[id * 256..id * 256 + 256]
+        let lens = st.lens[id * 256..id * 256 + 256]
+        for a in 0..256 {
+            hist[a] = 0
+        }
+        for i in 0..n {
+            hist[b[i]] += 1
+        }
+        let _ = huff_code_lengths(hist, lens)
+        st.huffman[id] = false
+        st.size[id] = n
+        st.cost[id] = f64(n)
+        let coded = huff_coded_size(b, n, lens)
+        let coded_cost = f64(coded) + f64(eopt_lambda) * (eopt_cyc_huf * f64(n) + eopt_huf_setup) / 1000.0
+        if coded_cost < st.cost[id] {
+            st.huffman[id] = true
+            st.size[id] = coded
+            st.cost[id] = coded_cost
+        }
+    }
+    st.sub = st.cost[eopt_st_lit_sub] < st.cost[eopt_st_lit]
+}
+
+/// Returns the size of the block `eopt_write_block` makes of the analysed streams `st`, with `stride_cnt` stride bytes.
+fn eopt_block_bytes(st: *EoptStreams, stride_cnt: i64) -> i64 {
+    var size = entropy_block_header_size + stride_cnt
+    for s in 0..entropy_streams {
+        let id = eopt_code_id(st, s)
+        size += st.size[id] + if st.huffman[id] { eopt_size_bytes } else { 0 }
+    }
+    size
+}
+
+fn eopt_put_le(out: u8[], at: i64, v: i64, bytes: i64) -> i64 {
+    for b in 0..bytes {
+        out[at + b] = u8(v >> (8 * b))
+    }
+    at + bytes
+}
+
+/// Writes the block of the analysed streams `st` with the strides `strides[..stride_cnt]` at `out[at..]` and returns its end.
+fn eopt_write_block(st: *EoptStreams, strides: u8[], stride_cnt: i64, out: u8[], at: i64) -> i64 {
+    var coded = 0
+    for s in 0..entropy_streams {
+        if st.huffman[eopt_code_id(st, s)] {
+            coded |= 1 << s
+        }
+    }
+    let mode = (if st.sub { entropy_mode_sub } else { 0 }) | if stride_cnt == 0 { 0 } else { entropy_mode_delta }
+    var o = eopt_put_le(out, at, mode, 1)
+    o = eopt_put_le(out, o, st.n[eopt_st_cmd], 3)
+    o = eopt_put_le(out, o, st.n[eopt_st_lit], 3)
+    o = eopt_put_le(out, o, st.n[eopt_st_o1], 3)
+    o = eopt_put_le(out, o, st.n[eopt_st_o2l], 3)
+    o = eopt_put_le(out, o, st.n[eopt_st_o3l], 3)
+    o = eopt_put_le(out, o, coded, 2)
+    for c in 0..stride_cnt {
+        out[o] = strides[c]
+        o += 1
+    }
+    for s in 0..entropy_streams {
+        let id = eopt_code_id(st, s)
+        if st.huffman[id] {
+            o = eopt_put_le(out, o, st.size[id], eopt_size_bytes)
+        }
+    }
+    for s in 0..entropy_streams {
+        let id = eopt_code_id(st, s)
+        let k = eopt_coded_stream(id)
+        let n = st.n[k]
+        if st.huffman[id] {
+            let lens = st.lens[id * 256..id * 256 + 256]
+            o += huff_write_table(out, o, lens)
+            o += huff_write_streams(out, o, st.v[k], n, lens)
+        } else {
+            let _ = __memmove(out[o..o + n], st.v[k][..n])
+            o += n
+        }
+    }
+    o
+}
+
+/// The level 13 encoder: an optimal parse of each block under prices learnt from the last block, tried plain and with DELTA cells.
+///
+/// `kept[f]` holds the streams of the last block written in form `f`, `first_parse[f]` those of the current block's first parse in form `f`, and `spare` streams nothing refers to; they swap by pointer.
+struct EoptEncoder {
+    book: *EoptBook
+    first: *EoptPrices
+    learned: *EoptPrices
+    prices: *EoptPrices
+    parser: *EoptParser
+    kept: *EoptStreams[]
+    first_parse: *EoptStreams[]
+    spare: *EoptStreams
+    have_kept: bool
+    have_kept_delta: bool
+    have_kept_plain: bool
+    rep_dis: i64
+    plain_finder: *EoptFinder
+    plain_matches: *EoptMatches
+    proposer: *EoptProposer
+    strides: u8[]
+    stride_cnt: i64
+    next_delta: i64[]
+    delta_buf: u8[]
+    delta_text_begin: i64
+    local_buf: u8[]
+    local_finder: *EoptFinder
+    local_matches: *EoptMatches
+    delta_matches: *EoptMatches
+    from_local_len: i64[]
+    from_local_dis: i64[]
+    from_plain_len: i64[]
+    from_plain_dis: i64[]
+    form_text: u8[][]
+    form_start: i64[]
+    form_matches: *EoptMatches[]
+}
+
+fn eopt_encoder(cap: i64) -> *EoptEncoder {
+    let book = eopt_book()
+    let first = eopt_first_prices(book)
+    let cells = cap / entropy_cell_size + 2
+    let list = eopt_cmp_max + 4
+    new(EoptEncoder {
+        book
+        first
+        learned: eopt_prices(book)
+        prices: first
+        parser: eopt_parser(cap)
+        kept: [eopt_streams(cap), eopt_streams(cap)]
+        first_parse: [eopt_streams(cap), eopt_streams(cap)]
+        spare: eopt_streams(cap)
+        have_kept: false
+        have_kept_delta: false
+        have_kept_plain: false
+        rep_dis: entropy_min_dis
+        plain_finder: eopt_finder()
+        plain_matches: eopt_matches()
+        proposer: eopt_proposer(cap)
+        strides: __make(cells)
+        stride_cnt: 0
+        next_delta: __make(cells + 1)
+        delta_buf: []
+        delta_text_begin: 0
+        local_buf: []
+        local_finder: eopt_finder()
+        local_matches: eopt_matches()
+        delta_matches: eopt_matches()
+        from_local_len: __make(list)
+        from_local_dis: __make(list)
+        from_plain_len: __make(list)
+        from_plain_dis: __make(list)
+        form_text: [[], []]
+        form_start: __make(2)
+        form_matches: [eopt_matches(), eopt_matches()]
+    })
+}
+
+fn eopt_put_lit_cmds(st: *EoptStreams, pt: *EoptPrices, run: i64) {
+    var r = run
+    for r > eopt_run_tab {
+        eopt_put(st, eopt_st_cmd, u8(pt.book.lit_cmd[eopt_max_lit]))
+        r -= eopt_max_lit
+    }
+    for r != 0 {
+        let j = pt.lit_first[r]
+        eopt_put(st, eopt_st_cmd, u8(pt.book.lit_cmd[j]))
+        r -= j
+    }
+}
+
+fn eopt_put_match_cmds(st: *EoptStreams, pt: *EoptPrices, rest: i64) {
+    var r = rest
+    for r > eopt_len_tab {
+        eopt_put(st, eopt_st_cmd, u8(pt.book.match_cmd[eopt_max_match]))
+        r -= eopt_max_match
+    }
+    for r != 0 {
+        let j = pt.match_first[r]
+        eopt_put(st, eopt_st_cmd, u8(pt.book.match_cmd[j]))
+        r -= j
+    }
+}
+
+/// Turns the parser's tokens for the block at `v[start..]` into the streams `st`, fitting them to codebook commands, and returns the repeat distance at the block's end.
+fn eopt_emit(e: *EoptEncoder, v: u8[], start: i64, start_rep: i64, st: *EoptStreams) -> i64 {
+    eopt_clear_streams(st)
+    let pt = e.prices
+    let book = e.book
+    let ps = e.parser
+    var rep_now = start_rep
+    var p = start
+    for t in 0..ps.tok_lits.len {
+        let lits = ps.tok_lits[t]
+        for x in p..p + lits {
+            eopt_put(st, eopt_st_lit, v[x])
+            eopt_put(st, eopt_st_lit_sub, v[x] - v[x - rep_now])
+        }
+        p += lits
+        let len = ps.tok_len[t]
+        if len == 0 {
+            eopt_put_lit_cmds(st, pt, lits)
+            break
+        }
+        let kind = ps.tok_kind[t]
+        let dist = ps.tok_dist[t]
+        let len_t = math.min(len, eopt_len_tab)
+        let run_t = math.min(lits, eopt_run_tab)
+        let c = pt.carry_cmd[(eopt_class_of(kind) * eopt_runs + run_t) * eopt_lens + len_t]
+        eopt_put_lit_cmds(st, pt, lits - book.lit[c])
+        eopt_put(st, eopt_st_cmd, u8(c))
+        let off = dist - entropy_min_dis
+        if kind == eopt_tk_mo1 {
+            eopt_put(st, eopt_st_o1, u8(off))
+            eopt_put(st, eopt_st_f1, 0)
+        } else if kind == eopt_tk_mo2 {
+            eopt_put(st, eopt_st_o2l, u8(off))
+            eopt_put(st, eopt_st_o2h, u8(off >> 8))
+            eopt_put(st, eopt_st_f1, 1)
+            eopt_put(st, eopt_st_f2, 0)
+        } else if kind == eopt_tk_mo3 {
+            eopt_put(st, eopt_st_o3l, u8(off))
+            eopt_put(st, eopt_st_o3m, u8(off >> 8))
+            eopt_put(st, eopt_st_o3h, u8(off >> 16))
+            eopt_put(st, eopt_st_f1, 1)
+            eopt_put(st, eopt_st_f2, 1)
+        }
+        eopt_put_match_cmds(st, pt, len - book.len[c])
+        rep_now = dist
+        st.token_cnt[kind * eopt_lens + len_t] += 1
+        p += len
+    }
+    rep_now
+}
+
+fn eopt_byte_prices(p: *EoptStreams, id: i64, out: i64[], at: i64) {
+    for a in 0..256 {
+        if !p.huffman[id] {
+            out[at + a] = 8 * eopt_unit
+        } else {
+            let len = p.lens[id * 256 + a]
+            out[at + a] = i64((if len != 0 { f64(len) } else { eopt_unseen_bits }) * f64(eopt_unit)) + eopt_time_price(eopt_cyc_huf)
+        }
+    }
+}
+
+fn eopt_flag_prices(p: *EoptStreams, id: i64, flag_cnt: i64, out: i64[]) {
+    var bits = 1.0
+    if p.huffman[id] && flag_cnt != 0 {
+        let x = 8.0 * f64(p.size[id]) / f64(flag_cnt)
+        bits = if x < 1.0 { x } else { 1.0 }
+    }
+    out[0] = i64(bits * f64(eopt_unit))
+    out[1] = out[0]
+}
+
+fn eopt_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if hi < v { hi } else { v }
+}
+
+/// Sets the learnt prices from the analysed streams `p` and makes them current; `same_block` says whether `p` is a parse of the block the prices are for.
+fn eopt_prices_from(e: *EoptEncoder, p: *EoptStreams, same_block: bool) {
+    let pt = e.learned
+    let book = e.book
+    let class_cnt: f64[] = __make(2)
+    let lit_cnt: f64[] = __make(2 * 256)
+    let len_cnt: f64[] = __make(2 * 256)
+    var total = 0.0
+    for c in 0..256 {
+        let cls = book.cls[c]
+        let h = f64(p.hist[c])
+        class_cnt[cls] += h
+        lit_cnt[cls * 256 + book.lit[c]] += h
+        len_cnt[cls * 256 + book.len[c]] += h
+        total += h
+    }
+    for c in 0..256 {
+        let len = p.lens[c]
+        var bits = f64(len)
+        if len == 0 {
+            let cls = book.cls[c]
+            bits = eopt_unseen_bits
+            if !same_block {
+                let k = class_cnt[cls]
+                bits = eopt_clamp(log2((total + 1.0) / (k + 0.5)) + log2((k + 1.0) / (lit_cnt[cls * 256 + book.lit[c]] + 0.5)) + log2((k + 1.0) / (len_cnt[cls * 256 + book.len[c]] + 0.5)) + 1.0, 2.0, eopt_unseen_bits)
+            }
+        }
+        pt.cmd[c] = i64(bits * f64(eopt_unit)) + eopt_time_price(eopt_cyc_cmd + eopt_cyc_huf)
+    }
+    pt.sub = p.sub
+    eopt_byte_prices(p, if p.sub { eopt_st_lit_sub } else { eopt_st_lit }, pt.lit, 0)
+    eopt_byte_prices(p, eopt_st_o1, pt.o1, 0)
+    eopt_byte_prices(p, eopt_st_o2l, pt.o2, 0)
+    eopt_byte_prices(p, eopt_st_o2h, pt.o2, 256)
+    eopt_byte_prices(p, eopt_st_o3l, pt.o3, 0)
+    eopt_byte_prices(p, eopt_st_o3m, pt.o3, 256)
+    eopt_byte_prices(p, eopt_st_o3h, pt.o3, 512)
+    eopt_flag_prices(p, eopt_st_f1, p.n[eopt_st_f1], pt.f1)
+    eopt_flag_prices(p, eopt_st_f2, p.n[eopt_st_f2], pt.f2)
+    for x in 0..pt.token_cnt.len {
+        pt.token_cnt[x] = p.token_cnt[x]
+    }
+    eopt_build_splits(pt)
+    eopt_build_run_extra(pt)
+    e.prices = pt
+}
+
+fn eopt_sized_bytes(buf: u8[], n: i64) -> u8[] {
+    if buf.len >= n {
+        return buf
+    }
+    __make(n)
+}
+
+/// Returns the first position at or after `x` in a cell with a stride, or `be` if there is none; positions before the block `bs..be` are plain.
+fn eopt_next_delta_pos(e: *EoptEncoder, x: i64, bs: i64, be: i64) -> i64 {
+    let y = math.max(x, bs)
+    if y >= be {
+        return be
+    }
+    let c = y / entropy_cell_size - bs / entropy_cell_size
+    if e.strides[c] != 0 { y } else { e.next_delta[c + 1] }
+}
+
+/// Builds the DELTA form of the block `src[bs..be]` of `src[..n]` from the strides: its bytes in the delta text and its matches, which come from a finder over the block alone and from the plain matches cut down to plain bytes.
+fn eopt_build_delta_form(e: *EoptEncoder, src: u8[], n: i64, bs: i64, be: i64) {
+    let cell = entropy_cell_size
+    let first_cell = bs / cell
+    let cell_cnt = e.stride_cnt
+    let strides = e.strides
+    e.next_delta[cell_cnt] = be
+    var c = cell_cnt
+    for c > 0 {
+        c -= 1
+        e.next_delta[c] = if strides[c] != 0 { math.max((first_cell + c) * cell, bs) } else { e.next_delta[c + 1] }
+    }
+    let local_begin = if bs >= eopt_local_history { bs - eopt_local_history } else { 0 }
+    let local_end = math.min(n, be + eopt_local_lookahead)
+    e.local_buf = eopt_sized_bytes(e.local_buf, local_end - local_begin)
+    let local = e.local_buf[..local_end - local_begin]
+    let _ = __memmove(local, src[local_begin..local_end])
+    for k in 0..cell_cnt {
+        let stride = i64(strides[k])
+        if stride != 0 {
+            for i in math.max((first_cell + k) * cell, bs)..math.min((first_cell + k + 1) * cell, be) {
+                local[i - local_begin] = src[i] - src[i - stride]
+            }
+        }
+    }
+    let dtb = if bs > eopt_window + eopt_delta_slack { bs - eopt_window - eopt_delta_slack } else { 0 }
+    e.delta_text_begin = dtb
+    let text_end = math.min(n, be + eopt_delta_slack)
+    e.delta_buf = eopt_sized_bytes(e.delta_buf, text_end - dtb)
+    let dt = e.delta_buf
+    let _ = __memmove(dt[0..bs - dtb], src[dtb..bs])
+    let _ = __memmove(dt[bs - dtb..be - dtb], local[bs - local_begin..be - local_begin])
+    let _ = __memmove(dt[be - dtb..text_end - dtb], src[be..text_end])
+    eopt_finder_init(e.local_finder, local)
+    eopt_find_block(e.local_finder, bs - local_begin, be - local_begin, e.local_matches)
+    let use_plain = local_begin > 0
+    let lm = e.local_matches
+    let pm = e.plain_matches
+    let dm = e.delta_matches
+    eopt_clear_matches(dm)
+    for i in 0..be - bs {
+        dm.first.push(dm.lens.len)
+        let p = bs + i
+        var local_cnt = 0
+        for k in lm.first[i]..lm.first[i + 1] {
+            let dis = i64(lm.dists[k])
+            let q = p - dis
+            if q < bs && q >= first_cell * cell && strides[0] != 0 {
+                continue
+            }
+            e.from_local_len[local_cnt] = i64(lm.lens[k])
+            e.from_local_dis[local_cnt] = dis
+            local_cnt += 1
+        }
+        var plain_cnt = 0
+        if use_plain {
+            let target_len = eopt_next_delta_pos(e, p, bs, be) - p
+            if target_len >= entropy_min_new_len {
+                for k in pm.first[i]..pm.first[i + 1] {
+                    let dis = i64(pm.dists[k])
+                    let q = p - dis
+                    let len = math.min(math.min(i64(pm.lens[k]), target_len), eopt_next_delta_pos(e, q, bs, be) - q)
+                    if len >= entropy_min_new_len {
+                        e.from_plain_len[plain_cnt] = len
+                        e.from_plain_dis[plain_cnt] = dis
+                        plain_cnt += 1
+                    }
+                }
+            }
+        }
+        var a = 0
+        var b = 0
+        var longest = 0
+        for a < local_cnt || b < plain_cnt {
+            let take_local = b >= plain_cnt || (a < local_cnt && e.from_local_dis[a] <= e.from_plain_dis[b])
+            var len = 0
+            var dis = 0
+            if take_local {
+                len = e.from_local_len[a]
+                dis = e.from_local_dis[a]
+                a += 1
+            } else {
+                len = e.from_plain_len[b]
+                dis = e.from_plain_dis[b]
+                b += 1
+            }
+            if len > longest {
+                eopt_add_match(dm, len, dis)
+                longest = len
+            }
+        }
+    }
+    dm.first.push(dm.lens.len)
+}
+
+/// Parses form `f` of the block with one arrival per position, and leaves its analysed streams in `st`.
+fn eopt_parse_once(e: *EoptEncoder, f: i64, len: i64, st: *EoptStreams) {
+    eopt_parse(e.parser, e.prices, 1, e.form_text[f], e.form_start[f], len, e.form_matches[f], e.rep_dis)
+    let _ = eopt_emit(e, e.form_text[f], e.form_start[f], e.rep_dis, st)
+    eopt_analyse(st)
+}
+
+/// Codes the block `src[bs..be]` of `src[..n]` at `out[at..]` and returns its end, which is at most `be - bs + 1` bytes on.
+fn eopt_block(e: *EoptEncoder, src: u8[], n: i64, bs: i64, be: i64, out: u8[], at: i64) -> i64 {
+    let len = be - bs
+    e.stride_cnt = (be - 1) / entropy_cell_size - bs / entropy_cell_size + 1
+    let delta_proposed = eopt_propose(e.proposer, src, bs, be, e.strides)
+    eopt_find_block(e.plain_finder, bs, be, e.plain_matches)
+    if delta_proposed {
+        eopt_build_delta_form(e, src, n, bs, be)
+    }
+    let form_cnt = if delta_proposed { 2 } else { 1 }
+    e.form_text[0] = src
+    e.form_start[0] = bs
+    e.form_matches[0] = e.plain_matches
+    if delta_proposed {
+        e.form_text[1] = e.delta_buf
+        e.form_start[1] = bs - e.delta_text_begin
+        e.form_matches[1] = e.delta_matches
+    }
+    for f in 0..form_cnt {
+        var learn_from = e.kept[if f == 1 && e.have_kept_delta { 1 } else { 0 }]
+        if (if f == 0 { !e.have_kept_plain } else { !e.have_kept }) {
+            e.prices = e.first
+            eopt_parse_once(e, f, len, e.spare)
+            learn_from = e.spare
+        }
+        eopt_prices_from(e, learn_from, false)
+        eopt_parse_once(e, f, len, e.first_parse[f])
+    }
+    var form = 0
+    if form_cnt == 2 && eopt_block_bytes(e.first_parse[1], e.stride_cnt) < eopt_block_bytes(e.first_parse[0], 0) {
+        form = 1
+    }
+    eopt_prices_from(e, e.first_parse[form], true)
+    eopt_parse(e.parser, e.prices, eopt_arrivals, e.form_text[form], e.form_start[form], len, e.form_matches[form], e.rep_dis)
+    let end_rep = eopt_emit(e, e.form_text[form], e.form_start[form], e.rep_dis, e.spare)
+    eopt_analyse(e.spare)
+    let st = e.spare
+    e.spare = e.kept[form]
+    e.kept[form] = st
+    if form == 1 {
+        e.have_kept_delta = true
+    } else {
+        e.have_kept_plain = true
+        e.stride_cnt = 0
+    }
+    e.have_kept = true
+    let size = eopt_block_bytes(st, e.stride_cnt)
+    if size >= len + 1 || f64(len) + 1.0 - f64(size) < eopt_store_gain * f64(len) {
+        out[at] = u8(entropy_mode_stored)
+        let _ = __memmove(out[at + 1..at + 1 + len], src[bs..be])
+        return at + 1 + len
+    }
+    e.rep_dis = end_rep
+    eopt_write_block(st, e.strides, e.stride_cnt, out, at)
+}
+
+/// Codes the blocks of `src`, which is longer than `entropy_small_lim`, at `out[at..]` and returns their end. A long input is done in spans, each with its own finder that starts `eopt_span_history` bytes before its blocks.
+fn eopt_encode(e: *EoptEncoder, src: u8[], out: u8[], at: i64) -> i64 {
+    let n = src.len
+    let body_end = n - entropy_suffix_size
+    var o = at
+    var a = entropy_prefix_size
+    for a < body_end {
+        let span_end = math.min((a / eopt_span_size + 1) * eopt_span_size, body_end)
+        let base = if a >= eopt_span_history { a - eopt_span_history } else { 0 }
+        let text_len = math.min(n, span_end + entropy_block_size) - base
+        let s = src[base..base + text_len]
+        eopt_finder_init(e.plain_finder, s)
+        let end = span_end - base
+        var bs = a - base
+        for bs < end {
+            let be = math.min((bs / entropy_block_size + 1) * entropy_block_size, end)
+            o = eopt_block(e, s, text_len, bs, be, out, o)
+            bs = be
+        }
+        a = span_end
+    }
+    o
+}
+
+/// Returns `src` compressed in the entropy format by the optimal parse of level 13.
+fn entropy_optimal(src: u8[]) -> u8[] {
+    let n = src.len
+    if n <= entropy_small_lim {
+        return stored_stream(src, format_entropy)
+    }
+    let e = eopt_encoder(math.min(entropy_block_size, n - entropy_raw_size))
+    let out: u8[] = __make(header_size + n + n / entropy_block_size + 2)
+    write_header(out, n, format_entropy)
+    var at = eopt_encode(e, src, out, header_size)
+    let _ = __memmove(out[at..at + entropy_prefix_size], src[..entropy_prefix_size])
+    at += entropy_prefix_size
+    let _ = __memmove(out[at..at + entropy_suffix_size], src[n - entropy_suffix_size..])
+    at += entropy_suffix_size
+    out[..at]
+}

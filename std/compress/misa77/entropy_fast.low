@@ -1,0 +1,248 @@
+import std/math
+
+const efast_h3_max_bits = 14
+const efast_h4_max_bits = 20
+const efast_h8_max_bits = 19
+const efast_row8 = 8
+const efast_look_bias = 2 * bc_unit
+const efast_no_gain = -1 << 63
+
+/// The level 11 encoder: three hash tables and a greedy parse with one position of lookahead and back extension.
+struct EfastEncoder {
+    coder: *BcCoder
+    s: u8[]
+    h3_bits: i64
+    h4_bits: i64
+    h8_bits: i64
+    h3: u16[]
+    h4: u32[]
+    h8: u32[]
+    next_ins: i64
+    cur_bs: i64
+    lit_pre: i64[]
+    sub_rep_dis: i64
+    sub_base: i64
+    sub_end: i64
+    sub_lit_pre: i64[]
+}
+
+/// A match the parse may take: `gain` is the modelled saving in space and decode time.
+struct EfastCand {
+    len: i64
+    dis: i64
+    kind: i64
+    gain: i64
+}
+
+fn efast_encoder(src: u8[], cap: i64) -> *EfastEncoder {
+    let n = src.len
+    let h3_bits = ht_table_bits(efast_h3_max_bits, n)
+    let h4_bits = ht_table_bits(efast_h4_max_bits, n)
+    let h8_bits = ht_table_bits(efast_h8_max_bits, n)
+    new(EfastEncoder {
+        coder: bc_coder(cap)
+        s: src
+        h3_bits
+        h4_bits
+        h8_bits
+        h3: __make(1 << h3_bits)
+        h4: __make(1 << h4_bits)
+        h8: __make(efast_row8 << h8_bits)
+        next_ins: 0
+        cur_bs: 0
+        lit_pre: __make(cap + 1)
+        sub_rep_dis: 0
+        sub_base: 0
+        sub_end: 0
+        sub_lit_pre: __make(cap + 128)
+    })
+}
+
+/// Inserts every position that is not in the tables yet, up to `p - entropy_min_dis`.
+fn efast_insert_upto(e: *EfastEncoder, p: i64) {
+    if e.next_ins + entropy_min_dis > p {
+        return
+    }
+    let s = e.s
+    let end = p - entropy_min_dis + 1
+    for q in e.next_ins..end {
+        let w = load64(s, q)
+        e.h3[i64(ht_hash3(w, e.h3_bits))] = u16(q)
+        let h4 = ht_hash4(w, e.h4_bits)
+        let h8 = ht_hash8(w, e.h8_bits)
+        e.h4[i64(h4 >> 8)] = ht_slot(h4, q)
+        ht_push(e.h8, i64(h8 >> 8) * efast_row8, efast_row8, ht_slot(h8, q))
+    }
+    e.next_ins = end
+}
+
+/// Returns an estimate of the price of coding `len` bytes at `p` as literals under `rep_dis`, scaled up from at most the first 64 of them.
+fn efast_litsum(e: *EfastEncoder, p: i64, len: i64, rep_dis: i64) -> i64 {
+    let pt = e.coder.prices
+    let sum_len = math.min(len, 64)
+    var sum = 0
+    if !pt.sub {
+        sum = e.lit_pre[p + sum_len - e.cur_bs] - e.lit_pre[p - e.cur_bs]
+    } else {
+        let s = e.s
+        if rep_dis != e.sub_rep_dis {
+            e.sub_rep_dis = rep_dis
+            e.sub_base = p
+            e.sub_end = p
+            e.sub_lit_pre[0] = 0
+        }
+        if p + sum_len > e.sub_end {
+            var acc = e.sub_lit_pre[e.sub_end - e.sub_base]
+            for x in e.sub_end..p + sum_len {
+                acc += pt.lit[s[x] - s[x - rep_dis]]
+                e.sub_lit_pre[x - e.sub_base + 1] = acc
+            }
+            e.sub_end = p + sum_len
+        }
+        sum = e.sub_lit_pre[p + sum_len - e.sub_base] - e.sub_lit_pre[p - e.sub_base]
+    }
+    if len > sum_len { sum * len / sum_len } else { sum }
+}
+
+/// Makes the match of `kind`, `len` and `dis` at `p`, after `run` pending literals, the best one when it gains more.
+fn efast_consider(e: *EfastEncoder, mut best: EfastCand, p: i64, kind: i64, len: i64, dis: i64, run: i64, rep_dis: i64) {
+    let pt = e.coder.prices
+    let book = e.coder.book
+    let match_price = bc_token_price(pt, book, kind, len, run)
+    if match_price >= bc_cost_inf {
+        return
+    }
+    let off_price = if kind == bc_tk_rep { 0 } else { bc_offset_price(pt, kind, dis) }
+    let gain = efast_litsum(e, p, len, rep_dis) + bc_run_extra_price(pt, book, run + len) - match_price - off_price
+    if gain > 0 && (gain > best.gain || (gain == best.gain && len > best.len)) {
+        best = EfastCand { len, dis, kind, gain }
+    }
+}
+
+/// Returns the best match at `p` after `run` pending literals, or one of kind `bc_tk_lit` when literals are better; `p` must not decrease between calls.
+fn efast_best_at(e: *EfastEncoder, p: i64, be: i64, rep_dis: i64, run: i64) -> EfastCand {
+    var best = EfastCand { len: 0, dis: 0, kind: bc_tk_lit, gain: efast_no_gain }
+    let max_len = be - p
+    efast_insert_upto(e, p)
+    let s = e.s
+    let rep_mlen = ht_mlen(s, p, p - rep_dis, max_len)
+    if rep_mlen >= 1 {
+        efast_consider(e, mut best, p, bc_tk_rep, rep_mlen, rep_dis, run, rep_dis)
+    }
+    if max_len < entropy_min_new_len {
+        return best
+    }
+    let w = load64(s, p)
+    let h4 = ht_hash4(w, e.h4_bits)
+    let h8 = ht_hash8(w, e.h8_bits)
+    let max_off = math.min(bc_enc_window, p) - entropy_min_dis
+    let near_dis = (p - i64(e.h3[i64(ht_hash3(w, e.h3_bits))])) & 0xFFFF
+    if near_dis >= entropy_min_dis && near_dis - entropy_min_dis < 256 && near_dis != rep_dis {
+        let len = ht_mlen(s, p, p - near_dis, max_len)
+        if len >= entropy_min_new_len {
+            efast_consider(e, mut best, p, bc_kind_of(near_dis), len, near_dis, run, rep_dis)
+        }
+    }
+    let slot4 = e.h4[i64(h4 >> 8)]
+    let dis4 = (p - i64(slot4)) & ht_pmask
+    if slot4 >> 24 == h4 & 255 && dis4 >= entropy_min_dis && dis4 - entropy_min_dis <= max_off && dis4 != rep_dis {
+        let len = ht_mlen(s, p, p - dis4, max_len)
+        if len >= bc_min_len(dis4) {
+            efast_consider(e, mut best, p, bc_kind_of(dis4), len, dis4, run, rep_dis)
+        }
+    }
+    let row = i64(h8 >> 8) * efast_row8
+    let tag = h8 & 255
+    var row_mlen = 0
+    var row_dis = 0
+    for j in 0..efast_row8 {
+        let v = e.h8[row + j]
+        if v >> 24 != tag {
+            continue
+        }
+        let dis = (p - i64(v)) & ht_pmask
+        if dis >= entropy_min_dis && dis - entropy_min_dis <= max_off && dis != rep_dis {
+            let len = ht_mlen(s, p, p - dis, max_len)
+            if len >= bc_min_len(dis) && len > row_mlen {
+                row_mlen = len
+                row_dis = dis
+            }
+        }
+    }
+    if row_mlen != 0 {
+        efast_consider(e, mut best, p, bc_kind_of(row_dis), row_mlen, row_dis, run, rep_dis)
+    }
+    best
+}
+
+/// Fills the coder's LZ instructions for the block `[bs, be)`.
+fn efast_parse(e: *EfastEncoder, bs: i64, be: i64) {
+    let c = e.coder
+    let s = e.s
+    bc_clear_tokens(c)
+    var rep_dis = c.rep_dis
+    var anchor = bs
+    var p = bs
+    for p < be {
+        var cur = efast_best_at(e, p, be, rep_dis, p - anchor)
+        if cur.kind == bc_tk_lit {
+            p += 1
+            continue
+        }
+        var q = p
+        for q + 1 < be {
+            let next = efast_best_at(e, q + 1, be, rep_dis, q + 1 - anchor)
+            if next.kind == bc_tk_lit || next.gain <= cur.gain + efast_look_bias {
+                break
+            }
+            cur = next
+            q += 1
+        }
+        var len = cur.len
+        for q > anchor && q > cur.dis && s[q - 1] == s[q - 1 - cur.dis] {
+            q -= 1
+            len += 1
+        }
+        bc_token(c, q - anchor, len, cur.dis, cur.kind)
+        if cur.kind != bc_tk_rep {
+            rep_dis = cur.dis
+        }
+        p = q + len
+        anchor = p
+    }
+    bc_token(c, be - anchor, 0, 0, bc_tk_lit)
+}
+
+/// Encodes the block `[bs, be)` at `out[at..]` and returns its end.
+fn efast_block(e: *EfastEncoder, bs: i64, be: i64, out: u8[], at: i64) -> i64 {
+    let c = e.coder
+    if !c.have_prices {
+        bc_prior_prices(c)
+    } else {
+        bc_prices_from(c, c.prev)
+    }
+    e.cur_bs = bs
+    e.sub_rep_dis = 0
+    let pt = c.prices
+    if !pt.sub {
+        let s = e.s
+        var acc = 0
+        e.lit_pre[0] = 0
+        for x in bs..be {
+            acc += pt.lit[s[x]]
+            e.lit_pre[x - bs + 1] = acc
+        }
+    }
+    efast_parse(e, bs, be)
+    bc_finish(c, e.s, bs, be - bs, out, at)
+}
+
+/// Returns `src` compressed at level 11: the entropy format with no DELTA, from a fast hash-table parse.
+fn entropy_fast(src: u8[]) -> u8[] {
+    let n = src.len
+    if n <= entropy_small_lim {
+        return stored_stream(src, format_entropy)
+    }
+    let e = efast_encoder(src, bc_cap(n))
+    bc_encode(src, fn(bs, be, out, at) efast_block(e, bs, be, out, at))
+}

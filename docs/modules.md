@@ -1589,6 +1589,20 @@ See `### Accessibility`.
 
 The decoder reads multiple streams and blocks and checks both CRCs. Randomised blocks fail with `Unsupported`.
 
+## std/compress/misa77
+
+misa77 suits data written once and read many times: compression is slow and decoding is fast. Light and heavy streams decode with no entropy stage, about two and a half times as fast as entropy streams.
+
+| Level | Format | Use |
+| --- | --- | --- |
+| 1 and 2 | Light | The fastest compression. |
+| 3 | Light | The default. |
+| 4 and 5 | Light | Smaller light streams, compressed more slowly. |
+| 6 | Heavy | The smallest stream without entropy coding. |
+| 11 to 13 | Entropy | The smallest streams. |
+
+`decompress` takes exactly one stream. A light token whose match runs past 32 bytes is `Malformed`, as the format requires. The reference decoder accepts one and copies only 32 of its bytes. Every other stream decodes the same in both, or fails in both.
+
 ## std/compress/codec
 
 This module holds the parts that the compressors share:

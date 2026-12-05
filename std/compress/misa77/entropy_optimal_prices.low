@@ -1,0 +1,305 @@
+import std/math
+
+const eopt_tk_rep = 0
+const eopt_tk_mo1 = 1
+const eopt_tk_mo2 = 2
+const eopt_tk_mo3 = 3
+const eopt_tk_cnt = 4
+const eopt_tk_lit = 255
+const eopt_max_lit = 15
+const eopt_max_match = 32
+const eopt_run_tab = 30
+const eopt_len_tab = 128
+const eopt_runs = eopt_run_tab + 1
+const eopt_lens = eopt_len_tab + 1
+const eopt_unit = 64
+const eopt_far_dis = 1 << 18
+const eopt_no_split = 0x3FFFFFFF
+const eopt_lambda = 48
+const eopt_cyc_huf = 1.15
+const eopt_huf_setup = 1800.0
+const eopt_cyc_cmd = 8.0
+const eopt_cyc_first = 1.3
+const eopt_cyc_merge = 0.5
+const eopt_cyc_far = 12.0
+const eopt_unseen_bits = 12.0
+
+/// The entropy codebook as tables: each command's class (0 for `R`, 1 for `N`), literal count and match length, and the literal-only and match-only commands of each length.
+struct EoptBook {
+    cls: i64[]
+    lit: i64[]
+    len: i64[]
+    lit_cmd: i64[]
+    match_cmd: i64[]
+}
+
+fn eopt_book() -> *EoptBook {
+    let cb = entropy_codebook()
+    let b = new(EoptBook { cls: __make(256), lit: __make(256), len: __make(256), lit_cmd: __make(eopt_max_lit + 1), match_cmd: __make(eopt_max_match + 1) })
+    for c in 0..256 {
+        b.cls[c] = if cb.kinds[c] == 'N' { 1 } else { 0 }
+        b.lit[c] = i64(cb.lits[c])
+        b.len[c] = i64(cb.lens[c])
+        if b.cls[c] == 0 && b.len[c] == 0 {
+            b.lit_cmd[b.lit[c]] = c
+        } else if b.cls[c] == 0 && b.lit[c] == 0 {
+            b.match_cmd[b.len[c]] = c
+        }
+    }
+    b
+}
+
+/// The modelled price, in 1/64 bits plus a charge for decode time, of the LZ instructions of a parse, and the cheapest commands that write each of them.
+struct EoptPrices {
+    book: *EoptBook
+    cmd: i64[]
+    lit: i64[]
+    sub: bool
+    o1: i64[]
+    o2: i64[]
+    o3: i64[]
+    f1: i64[]
+    f2: i64[]
+    merge: i64
+    far: i64
+    lit_price: i64[]
+    lit_first: i64[]
+    match_price: i64[]
+    match_first: i64[]
+    carry_price: i64[]
+    carry_cmd: i64[]
+    token_cnt: i64[]
+    run_extra: i64[]
+}
+
+fn eopt_prices(book: *EoptBook) -> *EoptPrices {
+    new(EoptPrices {
+        book
+        cmd: __make(256)
+        lit: __make(256)
+        sub: false
+        o1: __make(256)
+        o2: __make(2 * 256)
+        o3: __make(3 * 256)
+        f1: __make(2)
+        f2: __make(2)
+        merge: eopt_time_price(eopt_cyc_merge)
+        far: eopt_time_price(eopt_cyc_far)
+        lit_price: __make(eopt_runs)
+        lit_first: __make(eopt_runs)
+        match_price: __make(eopt_lens)
+        match_first: __make(eopt_lens)
+        carry_price: __make(2 * eopt_runs * eopt_lens)
+        carry_cmd: __make(2 * eopt_runs * eopt_lens)
+        token_cnt: __make(eopt_tk_cnt * eopt_lens)
+        run_extra: __make(eopt_runs)
+    })
+}
+
+/// Returns the price of `cycles` modelled decode cycles.
+fn eopt_time_price(cycles: f64) -> i64 {
+    i64(cycles * (f64(eopt_lambda) * 8.0 / 1000.0 * f64(eopt_unit)) + 0.5)
+}
+
+fn eopt_class_of(kind: i64) -> i64 {
+    if kind != eopt_tk_rep { 1 } else { 0 }
+}
+
+/// Returns the token kind of the new distance `dis`, by its number of offset bytes.
+fn eopt_kind_of(dis: i64) -> i64 {
+    var k = eopt_tk_mo1
+    if dis > 255 + entropy_min_dis {
+        k += 1
+    }
+    if dis > 65535 + entropy_min_dis {
+        k += 1
+    }
+    k
+}
+
+/// Returns the shortest match the encoder takes at the new distance `dis`.
+fn eopt_min_len(dis: i64) -> i64 {
+    if dis > 65535 + entropy_min_dis { entropy_min_new_len + 1 } else { entropy_min_new_len }
+}
+
+/// Returns the fixed guess of prices the first block is parsed under.
+fn eopt_first_prices(book: *EoptBook) -> *EoptPrices {
+    let pt = eopt_prices(book)
+    for c in 0..256 {
+        let lit = book.lit[c]
+        let len = book.len[c]
+        let bits = (if book.cls[c] == 0 { 3.5 } else { 4.5 }) + (if lit != 0 { 1.5 + 1.2 * log2(f64(lit)) } else { 0.3 }) + (if len != 0 { 0.8 + 1.3 * log2(f64(len)) } else { 0.0 })
+        let capped = if bits < 13.0 { bits } else { 13.0 }
+        pt.cmd[c] = i64(capped * f64(eopt_unit)) + eopt_time_price(eopt_cyc_cmd + eopt_cyc_first)
+    }
+    for a in 0..256 {
+        pt.lit[a] = 8 * eopt_unit
+        pt.o1[a] = 8 * eopt_unit
+        pt.o2[a] = 8 * eopt_unit
+        pt.o2[256 + a] = 8 * eopt_unit
+        pt.o3[a] = 8 * eopt_unit
+        pt.o3[256 + a] = 8 * eopt_unit
+        pt.o3[512 + a] = 8 * eopt_unit
+    }
+    pt.f1[0] = eopt_unit
+    pt.f1[1] = eopt_unit
+    pt.f2[0] = eopt_unit
+    pt.f2[1] = eopt_unit
+    pt.sub = false
+    for kind in 0..eopt_tk_cnt {
+        for len in 0..eopt_lens {
+            pt.token_cnt[kind * eopt_lens + len] = if len >= 3 && len <= 12 { 1 } else { 0 }
+        }
+    }
+    eopt_build_splits(pt)
+    eopt_build_run_extra(pt)
+    pt
+}
+
+/// Fills the split tables from the command prices.
+fn eopt_build_splits(pt: *EoptPrices) {
+    let book = pt.book
+    pt.lit_price[0] = 0
+    pt.lit_first[0] = 0
+    for r in 1..eopt_runs {
+        pt.lit_price[r] = eopt_no_split
+        for j in 1..math.min(r, eopt_max_lit) + 1 {
+            let price = pt.lit_price[r - j] + pt.cmd[book.lit_cmd[j]]
+            if price < pt.lit_price[r] {
+                pt.lit_price[r] = price
+                pt.lit_first[r] = j
+            }
+        }
+    }
+    pt.match_price[0] = 0
+    pt.match_first[0] = 0
+    for m in 1..eopt_lens {
+        pt.match_price[m] = eopt_no_split
+        for j in 1..math.min(m, eopt_max_match) + 1 {
+            let price = pt.match_price[m - j] + pt.cmd[book.match_cmd[j]]
+            if price < pt.match_price[m] {
+                pt.match_price[m] = price
+                pt.match_first[m] = j
+            }
+        }
+    }
+    let tail_price: i64[] = __make((eopt_max_lit + 1) * eopt_lens)
+    let tail_cmd: i64[] = __make((eopt_max_lit + 1) * eopt_lens)
+    for cls in 0..2 {
+        for x in 0..tail_price.len {
+            tail_price[x] = eopt_no_split
+        }
+        for c in 0..256 {
+            let e_len = book.len[c]
+            if book.cls[c] != cls || e_len == 0 {
+                continue
+            }
+            let row = book.lit[c] * eopt_lens
+            for len in e_len..eopt_lens {
+                let price = pt.cmd[c] + pt.match_price[len - e_len]
+                if price < tail_price[row + len] {
+                    tail_price[row + len] = price
+                    tail_cmd[row + len] = c
+                }
+            }
+        }
+        for run in 0..eopt_runs {
+            for len in 0..eopt_lens {
+                var best = eopt_no_split
+                var best_cmd = 0
+                for a in 0..math.min(run, eopt_max_lit) + 1 {
+                    let tp = tail_price[a * eopt_lens + len]
+                    if tp == eopt_no_split {
+                        continue
+                    }
+                    let price = tp + pt.lit_price[run - a]
+                    let c = tail_cmd[a * eopt_lens + len]
+                    if price < best || (price == best && c < best_cmd) {
+                        best = price
+                        best_cmd = c
+                    }
+                }
+                let at = (cls * eopt_runs + run) * eopt_lens + len
+                pt.carry_price[at] = best
+                pt.carry_cmd[at] = best_cmd
+            }
+        }
+    }
+}
+
+/// Fills `run_extra` from the split tables and the token counts.
+fn eopt_build_run_extra(pt: *EoptPrices) {
+    var total = 0
+    for kind in 0..eopt_tk_cnt {
+        let row = eopt_class_of(kind) * eopt_runs * eopt_lens
+        for len in 1..eopt_lens {
+            if pt.carry_price[row + len] != eopt_no_split {
+                total += pt.token_cnt[kind * eopt_lens + len]
+            }
+        }
+    }
+    for r in 0..eopt_runs {
+        var extra = 0
+        for kind in 0..eopt_tk_cnt {
+            let row = eopt_class_of(kind) * eopt_runs * eopt_lens
+            for len in 1..eopt_lens {
+                let p0 = pt.carry_price[row + len]
+                if p0 != eopt_no_split {
+                    extra += pt.token_cnt[kind * eopt_lens + len] * (pt.carry_price[row + r * eopt_lens + len] - p0)
+                }
+            }
+        }
+        pt.run_extra[r] = if total != 0 && extra > 0 { extra / total } else { 0 }
+    }
+}
+
+/// Returns the price of the literal-only commands for `r` literals.
+fn eopt_lit_cmds_price(pt: *EoptPrices, r: i64) -> i64 {
+    if r <= eopt_run_tab {
+        return pt.lit_price[r]
+    }
+    let q = (r - (eopt_max_lit + 1)) / eopt_max_lit
+    pt.lit_price[r - eopt_max_lit * q] + q * pt.cmd[pt.book.lit_cmd[eopt_max_lit]]
+}
+
+/// Returns the price of the match-only commands for `m` match bytes.
+fn eopt_match_cmds_price(pt: *EoptPrices, m: i64) -> i64 {
+    if m <= eopt_len_tab {
+        return pt.match_price[m]
+    }
+    let q = (m - (eopt_len_tab - eopt_max_match) - 1) / eopt_max_match
+    pt.match_price[m - eopt_max_match * q] + q * pt.cmd[pt.book.match_cmd[eopt_max_match]]
+}
+
+/// Returns the price of the commands for `run` literals and then a match of `len` of kind `kind`, without its offset or literal bytes.
+fn eopt_token_price(pt: *EoptPrices, kind: i64, len: i64, run: i64) -> i64 {
+    let cls = eopt_class_of(kind)
+    if len <= eopt_len_tab && run <= eopt_run_tab {
+        return pt.carry_price[(cls * eopt_runs + run) * eopt_lens + len]
+    }
+    let len_t = math.min(len, eopt_len_tab)
+    let run_t = math.min(run, eopt_run_tab)
+    let c = pt.carry_cmd[(cls * eopt_runs + run_t) * eopt_lens + len_t]
+    (pt.cmd[c] + eopt_lit_cmds_price(pt, run - pt.book.lit[c]) + eopt_match_cmds_price(pt, len - pt.book.len[c])) & 0xFFFFFFFF
+}
+
+fn eopt_run_extra_price(pt: *EoptPrices, r: i64) -> i64 {
+    if r <= eopt_run_tab {
+        return pt.run_extra[r]
+    }
+    let q = (r - (eopt_max_lit + 1)) / eopt_max_lit
+    pt.run_extra[r - eopt_max_lit * q] + q * pt.cmd[pt.book.lit_cmd[eopt_max_lit]]
+}
+
+/// Returns the price of the new distance `dis` of kind `kind`: its offset bytes, its flags and its decode time.
+fn eopt_offset_price(pt: *EoptPrices, kind: i64, dis: i64) -> i64 {
+    let off = dis - entropy_min_dis
+    let time = pt.merge + if dis > eopt_far_dis { pt.far } else { 0 }
+    if kind == eopt_tk_mo1 {
+        return pt.o1[off] + pt.f1[0] + time
+    }
+    if kind == eopt_tk_mo2 {
+        return pt.o2[off & 255] + pt.o2[256 + (off >> 8)] + pt.f1[1] + pt.f2[0] + time
+    }
+    pt.o3[off & 255] + pt.o3[256 + ((off >> 8) & 255)] + pt.o3[512 + (off >> 16)] + pt.f1[1] + pt.f2[1] + time
+}
