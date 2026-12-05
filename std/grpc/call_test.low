@@ -1,0 +1,227 @@
+import std/net
+import std/rand
+import std/slices
+import std/testing
+import std/text
+
+const most = 30000
+
+struct Rig {
+    server: *Server
+    channel: Channel
+}
+
+fn echo_all(ctx: *Context) ! Error {
+    ctx.response_headers = ctx.metadata
+    flush_headers(ctx)?
+    for {
+        let m = read_bytes(ctx)? ?? return
+        write_bytes(ctx, m)?
+    }
+}
+
+fn failing(ctx: *Context) ! Error {
+    let m = read_bytes(ctx)? ?? []
+    var trailers = Metadata {}
+    add(mut trailers, "seen", "{m.len}") or {}
+    ctx.response_trailers = trailers
+    fail error(code_of(i64(m[0])), str(m[1..]))
+}
+
+fn time_left(ctx: *Context) ! Error {
+    let _ = read_bytes(ctx)?
+    write_bytes(ctx, bytes("{remaining(ctx)}"))?
+}
+
+fn ticking(ctx: *Context) ! Error {
+    var i = 0
+    for {
+        write_bytes(ctx, bytes("{i}"))?
+        i += 1
+    }
+}
+
+fn serving(s: *Server, l: net.ListenerHandle) {
+    serve_on(s, l) or {}
+}
+
+fn rig(l: net.ListenerHandle) -> Rig {
+    let s = server(ServerOptions { max_receive: most })
+    handle_bytes(s, "/t.T/Echo", echo_all)
+    handle_bytes(s, "/t.T/Fail", failing)
+    handle_bytes(s, "/t.T/Left", time_left)
+    handle_bytes(s, "/t.T/Tick", ticking)
+    spawn serving(s, l)
+    let ch = dial("127.0.0.1:{l.addr.port}", ChannelOptions { max_send: most * 3 / 2 }) or panic("dial")
+    Rig { server: s, channel: ch }
+}
+
+fn stop(r: Rig) {
+    close_channel(r.channel)
+    shutdown(r.server, 0)
+}
+
+fn sized(mut r: rand.Rng) -> u8[] {
+    let n = match rand.below(mut r, 4) {
+        0 => rand.between(mut r, 0, 16)
+        1 => rand.between(mut r, 0, most - 100)
+        2 => rand.between(mut r, most + 1, most * 2)
+        _ => rand.between(mut r, most - 100, most + 100)
+    }
+    compressible(mut r, n)
+}
+
+struct Unary {
+    data: u8[]
+    compression: Encoding
+    metadata: Metadata
+}
+
+fn random_unary(mut r: rand.Rng) -> Unary {
+    var m = Metadata {}
+    for _ in 0..rand.between(mut r, 0, 3) {
+        let key = rand.pick(mut r, ["k", "x-y", "z.q", "b-bin"]) ?? "k"
+        if text.ends_with(key, "-bin") {
+            add_bin(mut m, key, compressible(mut r, rand.between(mut r, 0, 6))) or {}
+        } else {
+            add(mut m, key, str(compressible(mut r, rand.between(mut r, 1, 6)))) or {}
+        }
+    }
+    let compression = rand.pick(mut r, [Encoding.Identity, Encoding.Gzip, Encoding.Deflate]) ?? Identity
+    Unary { data: sized(mut r), compression, metadata: m }
+}
+
+fn same_metadata(got: Metadata, sent: Metadata) -> bool {
+    let echoed = slices.filter(got.entries, fn(e) { slices.contains(keys(sent), e.key) })
+    echoed.len == sent.entries.len && slices.all(slices.zip(echoed, sent.entries), fn(p) { p.first.key == p.second.key && slices.equal(p.first.value, p.second.value) })
+}
+
+fn test_a_unary_call_echoes_a_message_within_the_limits_and_refuses_a_larger_one(t: *testing.T) {
+    using l = net.listen("127.0.0.1", 0) or panic("listen")
+    let r = rig(l.handle)
+    defer stop(r)
+    let _ = t.check_property(60, 71, random_unary, fn(u: Unary) -> bool {
+        let reply = unary_bytes(r.channel, "/t.T/Echo", u.data, CallOptions { compression: u.compression, metadata: u.metadata }) catch {
+            e => return u.data.len > most && status_of(e).code == Code.ResourceExhausted
+        }
+        u.data.len <= most && slices.equal(reply.value, u.data) && same_metadata(reply.headers, u.metadata)
+    })
+}
+
+fn test_a_stream_echoes_every_message_in_order(t: *testing.T) {
+    using l = net.listen("127.0.0.1", 0) or panic("listen")
+    let r = rig(l.handle)
+    defer stop(r)
+    let gen = fn(mut g: rand.Rng) -> u8[][] {
+        var out: u8[][] = []
+        for _ in 0..rand.between(mut g, 0, 8) {
+            out.push(compressible(mut g, rand.between(mut g, 0, 3000)))
+        }
+        out
+    }
+    let _ = t.check_property(30, 72, gen, fn(messages: u8[][]) -> bool {
+        var sent_metadata = Metadata {}
+        add(mut sent_metadata, "count", "{messages.len}") or {}
+        let st = bidi_streaming(r.channel, "/t.T/Echo", CallOptions { compression: Gzip, metadata: sent_metadata }) or return false
+        defer close_stream(st)
+        for m in messages {
+            let sent = send_bytes(st, m) or return false
+            if !sent {
+                return false
+            }
+        }
+        let _ = close_send(st) or return false
+        var back: u8[][] = []
+        for {
+            let m = receive_bytes(st) or return false
+            match m {
+                some(found) => back.push(found)
+                none => break
+            }
+        }
+        let status = stream_status(st) ?? return false
+        let headers = stream_headers(st) or return false
+        get(headers, "count") == "{messages.len}" && status.code == Code.Ok && back.len == messages.len && slices.all(slices.zip(back, messages), fn(p) { slices.equal(p.first, p.second) })
+    })
+}
+
+struct Failure {
+    code: Code
+    message: str
+}
+
+fn refused_with(st: *Stream, code: Code) -> bool {
+    let _ = stream_headers(st) catch {
+        e => return status_of(e).code == code
+    }
+    false
+}
+
+fn test_a_handler_failure_reaches_the_caller_with_its_code_message_and_trailers(t: *testing.T) {
+    using l = net.listen("127.0.0.1", 0) or panic("listen")
+    let r = rig(l.handle)
+    defer stop(r)
+    let gen = fn(mut g: rand.Rng) -> Failure {
+        var message: u8[] = []
+        for _ in 0..rand.between(mut g, 0, 20) {
+            message.push(if rand.chance(mut g, 0.3) { u8(rand.below(mut g, 256)) } else { u8(rand.between(mut g, 0x20, 0x7E)) })
+        }
+        Failure { code: code_of(rand.between(mut g, 1, 16)), message: str(message) }
+    }
+    let _ = t.check_property(40, 73, gen, fn(f: Failure) -> bool {
+        let request = slices.concat([u8(f.code.index)], bytes(f.message))
+        let st = client_streaming(r.channel, "/t.T/Fail", CallOptions {}) or return false
+        defer close_stream(st)
+        let _ = send_bytes(st, request) or return false
+        let _ = close_send(st) or return false
+        let headed = refused_with(st, f.code)
+        let _ = unary_bytes(r.channel, "/t.T/Fail", request, CallOptions { retry: false }) catch {
+            e => {
+                let s = status_of(e)
+                return headed && s.code == f.code && s.message == f.message && get(s.trailers, "seen") == "{request.len}"
+            }
+        }
+        false
+    })
+}
+
+fn test_a_handler_sees_the_deadline_the_caller_set_and_none_without_one(t: *testing.T) {
+    using l = net.listen("127.0.0.1", 0) or panic("listen")
+    let r = rig(l.handle)
+    defer stop(r)
+    let gen = fn(mut g: rand.Rng) -> i64 { if rand.chance(mut g, 0.4) { 0 } else { rand.between(mut g, 60000, 600000) } }
+    let _ = t.check_property(40, 74, gen, fn(timeout: i64) -> bool {
+        let reply = unary_bytes(r.channel, "/t.T/Left", [], CallOptions { timeout }) or return false
+        let left = text.parse_int(str(reply.value)) or return false
+        if timeout == 0 { left == 0 } else { left > 0 && left <= timeout }
+    })
+}
+
+fn test_a_cancelled_stream_fails_every_later_receive_and_the_channel_still_serves(t: *testing.T) {
+    using l = net.listen("127.0.0.1", 0) or panic("listen")
+    let r = rig(l.handle)
+    defer stop(r)
+    let gen = fn(mut g: rand.Rng) -> i64 { rand.between(mut g, 0, 6) }
+    let _ = t.check_property(20, 75, gen, fn(taken: i64) -> bool {
+        let st = bidi_streaming(r.channel, "/t.T/Tick", CallOptions {}) or return false
+        var ordered = true
+        for i in 0..taken {
+            let m = receive_bytes(st) or return false
+            ordered = ordered && str(m ?? []) == "{i}"
+        }
+        cancel_stream(st)
+        var refused = true
+        for _ in 0..2 {
+            let _ = receive_bytes(st) catch {
+                e => {
+                    refused = refused && status_of(e).code == Code.Cancelled
+                    continue
+                }
+            }
+            refused = false
+        }
+        close_stream(st)
+        let reply = unary_bytes(r.channel, "/t.T/Echo", bytes("again"), CallOptions {}) or return false
+        ordered && refused && str(reply.value) == "again"
+    })
+}

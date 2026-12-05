@@ -1,0 +1,360 @@
+import std/header
+import std/io
+import std/rand
+import std/slices
+import std/testing
+import std/text
+
+struct Declared {
+    codings: str[]
+    lengths: str[]
+    most: i64
+}
+
+fn random_declared(mut r: rand.Rng) -> Declared {
+    var codings: str[] = []
+    for _ in 0..rand.pick(mut r, [0, 0, 1, 1, 2]) ?? 0 {
+        codings.push(rand.pick(mut r, ["chunked", "Chunked", "gzip", "chunked, gzip"]) ?? "chunked")
+    }
+    var lengths: str[] = []
+    for _ in 0..rand.pick(mut r, [0, 1, 1, 2]) ?? 0 {
+        lengths.push(rand.pick(mut r, ["0", "5", "12", "x", "5"]) ?? "5")
+    }
+    Declared { codings, lengths, most: rand.between(mut r, 0, 15) }
+}
+
+fn framing_name(d: Declared) -> str {
+    var headers: header.Header[] = []
+    for c in d.codings {
+        headers.push(header.Header { name: "transfer-encoding", value: c })
+    }
+    for l in d.lengths {
+        headers.push(header.Header { name: "content-length", value: l })
+    }
+    let shape = request_framing(headers, d.most) catch {
+        Malformed => return "malformed"
+        TooLarge => return "too large"
+        _ => return "other"
+    }
+    match shape.mode {
+        Empty => "empty"
+        Length => "length {shape.length}"
+        Chunked => "chunked"
+        UntilClose => "until close"
+    }
+}
+
+fn expected_framing(d: Declared) -> str {
+    if d.codings.len == 1 && d.lengths.len == 0 && text.lower(d.codings[0]) == "chunked" {
+        return "chunked"
+    }
+    if d.codings.len > 0 || slices.any(d.lengths, fn(l) { l != d.lengths[0] }) {
+        return "malformed"
+    }
+    if d.lengths.len == 0 || d.lengths[0] == "0" {
+        return "empty"
+    }
+    let n = text.parse_uint(d.lengths[0], 10) or return "malformed"
+    if n > d.most { "too large" } else { "length {n}" }
+}
+
+fn test_a_request_body_is_framed_by_one_chunked_coding_or_agreeing_lengths_within_the_limit(t: *testing.T) {
+    let _ = t.check_property(3000, 161, random_declared, fn(d: Declared) -> bool { framing_name(d) == expected_framing(d) })
+}
+
+fn random_fields(mut r: rand.Rng) -> header.Header[] {
+    var out: header.Header[] = []
+    for i in 0..rand.between(mut r, 0, 3) {
+        out.push(header.Header { name: "x-f{i}", value: rand.pick(mut r, ["v", "a b", "1,2", "q=0.5"]) ?? "v" })
+    }
+    out
+}
+
+fn carries(got: header.Header[], wanted: header.Header[]) -> bool {
+    slices.all(wanted, fn(h) { header.get(got, h.name) == h.value })
+}
+
+struct Answer {
+    method: str
+    status: i64
+    fields: header.Header[]
+    body: u8[]
+    closing: bool
+}
+
+fn random_answer(mut r: rand.Rng) -> Answer {
+    Answer {
+        method: rand.pick(mut r, ["GET", "HEAD", "POST"]) ?? "GET"
+        status: rand.pick(mut r, [200, 201, 204, 301, 304, 404, 500, 503]) ?? 200
+        fields: random_fields(mut r)
+        body: random_bytes(mut r, 200)
+        closing: rand.chance(mut r, 0.5)
+    }
+}
+
+fn test_a_written_response_reads_back_with_its_status_fields_and_body_where_one_is_allowed(t: *testing.T) {
+    let _ = t.check_property(2000, 162, random_answer, fn(reply: Answer) -> bool {
+        let tape = tape_of([], 1)
+        write_response(tape_stream(tape), reply.method, Response { status: reply.status, headers: reply.fields, body: reply.body }, reply.closing) or return false
+        let r = io.bytes_reader(tape.output)
+        let got = read_response(r, reply.method) or return false
+        let no_content = reply.status == 204 || reply.status == 304
+        let body = if no_content || reply.method == "HEAD" { [] } else { reply.body }
+        let closes = header.get(got.headers, "connection") == "close"
+        got.status == reply.status && slices.equal(got.body, body) && carries(got.headers, reply.fields) && closes == reply.closing && header.has(got.headers, "content-length") != no_content && io.buffered(r) == 0
+    })
+}
+
+fn random_request(mut r: rand.Rng) -> Request {
+    var req = new_request(rand.pick(mut r, ["GET", "POST", "PUT", "DELETE", "PATCH"]) ?? "GET", rand.pick(mut r, ["/", "/a/b", "/a?x=1", "/q?"]) ?? "/")
+    req.authority = rand.pick(mut r, ["example.com", "h:8080", "[::1]:9"]) ?? "h"
+    req.headers = random_fields(mut r)
+    req.body = random_bytes(mut r, 200)
+    req
+}
+
+fn test_a_written_request_reads_back_with_its_line_authority_fields_and_body(t: *testing.T) {
+    let _ = t.check_property(2000, 163, random_request, fn(sent: Request) -> bool {
+        let tape = tape_of([], 1)
+        write_request(tape_stream(tape), sent) or return false
+        let r = io.bytes_reader(tape.output)
+        let got = read_request(r) or return false
+        got.method == sent.method && got.target == sent.target && got.path == sent.path && got.query == sent.query && got.authority == sent.authority && slices.equal(got.body, sent.body) && carries(got.headers, sent.headers) && io.buffered(r) == 0
+    })
+}
+
+struct UrlParts {
+    scheme: str
+    user: str
+    host: str
+    port: str
+    path: str
+    bad: u8
+}
+
+fn random_host(mut r: rand.Rng) -> str {
+    let alphabet = "abcXYZ019-"
+    var labels: str[] = []
+    for _ in 0..rand.between(mut r, 1, 3) {
+        var label: u8[] = []
+        for _ in 0..rand.between(mut r, 1, 6) {
+            label.push(alphabet[rand.below(mut r, alphabet.len)])
+        }
+        labels.push(str(label))
+    }
+    text.join(labels, ".")
+}
+
+fn random_url_parts(mut r: rand.Rng) -> UrlParts {
+    var port: u8[] = []
+    if rand.chance(mut r, 0.6) {
+        for _ in 0..rand.between(mut r, 1, 6) {
+            port.push(u8('0' + rand.below(mut r, 10)))
+        }
+    }
+    UrlParts {
+        scheme: rand.pick(mut r, ["http", "HTTPS", "ws", "wss", "Ftp"]) ?? "http"
+        user: rand.pick(mut r, ["", "u1@", "u1:p2@"]) ?? ""
+        host: random_host(mut r)
+        port: str(port)
+        path: rand.pick(mut r, ["", "/", "/a/b", "/a?x=1", "?y", "#frag", "/c#d"]) ?? ""
+        bad: if rand.chance(mut r, 0.2) { rand.pick(mut r, bytes(" \\\x7F\x01\t")) ?? ' ' } else { 0 }
+    }
+}
+
+fn url_text(p: UrlParts) -> str {
+    let bad = if p.bad == 0 { "" } else { text.from_char(u32(p.bad)) }
+    let port = if p.port == "" { "" } else { ":{p.port}" }
+    "{p.scheme}://{p.user}{p.host}{bad}{port}{p.path}"
+}
+
+fn expected_target(path: str) -> str {
+    let kept = text.split(path, '#')[0]
+    if kept == "" { "/" } else if kept[0] == '?' { "/{kept}" } else { kept }
+}
+
+fn test_a_url_reads_back_its_parts_and_refuses_a_bad_host_or_port(t: *testing.T) {
+    let _ = t.check_property(3000, 164, random_url_parts, fn(p: UrlParts) -> bool {
+        let given = text.parse_uint(p.port, 10) or 0
+        let refused = p.bad != 0 || (p.port != "" && (given < 1 || given > 65535))
+        let u = parse_url(url_text(p)) catch {
+            Invalid => return refused
+            _ => return false
+        }
+        let scheme = text.lower(p.scheme)
+        let port = if p.port != "" { given } else if scheme == "https" || scheme == "wss" { 443 } else { 80 }
+        let user = if p.user == "" { "" } else { p.user[..2] }
+        let password = if text.contains(p.user, ":") { "p2" } else { "" }
+        !refused && u.scheme == scheme && u.host == text.lower(p.host) && u.port == port && u.target == expected_target(p.path) && u.user == user && u.password == password
+    })
+}
+
+fn fault_name(f: Fault) -> str {
+    match f {
+        BadFrame => "bad frame"
+        BadSize => "bad size"
+    }
+}
+
+fn frame_of(data: u8[]) -> Frame {
+    Frame { kind: frame_headers, flags: if data.len > 0 { i64(data[0]) } else { 0 }, stream: if data.len > 1 { i64(data[1]) } else { 0 }, payload: if data.len > 2 { data[2..] } else { [] } }
+}
+
+fn expected_block(f: Frame) -> str {
+    var block = f.payload
+    if f.flags & flag_padded != 0 {
+        let pad = if block.len > 0 { i64(block[0]) } else { 1 << 20 }
+        if 1 + pad > block.len {
+            return "bad frame"
+        }
+        block = block[1..block.len - pad]
+    }
+    if f.flags & flag_priority == 0 {
+        return "ok:{str(block)}"
+    }
+    if block.len < 5 {
+        return "bad size"
+    }
+    let parent = (i64(block[0] & 0x7F) << 24) | (i64(block[1]) << 16) | (i64(block[2]) << 8) | i64(block[3])
+    if parent == f.stream { "bad frame" } else { "ok:{str(block[5..])}" }
+}
+
+fn test_a_header_block_is_what_remains_inside_its_padding_and_priority(t: *testing.T) {
+    let seeds = [bytes("\x08\x01\x02abcde"), bytes("\x20\x03\x00\x00\x00\x03\x10xyz"), bytes("\x28\x05\x01\x00\x00\x00\x07\x01hi!")]
+    let _ = t.check_bytes(5000, 165, 24, seeds, fn(data: u8[]) -> bool {
+        let f = frame_of(data)
+        let got = header_block(f) catch {
+            e => return fault_name(e) == expected_block(f)
+        }
+        "ok:{str(got)}" == expected_block(f)
+    })
+}
+
+fn random_response_fields(mut r: rand.Rng) -> header.Header[] {
+    var out: header.Header[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        let name = rand.pick(mut r, [":status", ":status", ":path", "content-type", "x-a", "X-Up", "connection", "te"]) ?? "x-a"
+        out.push(header.Header { name, value: rand.pick(mut r, ["200", "v", "v", "a\r\nb"]) ?? "v" })
+    }
+    out
+}
+
+fn test_an_http3_response_has_one_leading_status_and_only_plain_lowercase_fields(t: *testing.T) {
+    let _ = t.check_property(5000, 166, random_response_fields, fn(fields: header.Header[]) -> bool {
+        let leading = fields.len > 0 && fields[0].name == ":status" && slices.count(fields, fn(h) { text.starts_with(h.name, ":") }) == 1
+        let plain = slices.all(fields, fn(h) { h.name == text.lower(h.name) && h.value != "a\r\nb" && h.name != "connection" })
+        valid_h3_response(fields) == (leading && plain)
+    })
+}
+
+struct Stamp6265 {
+    year: i64
+    month: i64
+    day: i64
+    seconds: i64
+    short_year: bool
+    time_first: bool
+    separator: str
+    upper: bool
+}
+
+fn month_length(year: i64, month: i64) -> i64 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    if month == 2 { if leap { 29 } else { 28 } } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+fn random_stamp(mut r: rand.Rng) -> Stamp6265 {
+    let short_year = rand.chance(mut r, 0.3)
+    let year = if short_year { rand.between(mut r, 1970, 2069) } else { rand.between(mut r, 1601, 2400) }
+    let month = rand.between(mut r, 1, 12)
+    Stamp6265 { year, month, day: rand.between(mut r, 1, month_length(year, month)), seconds: rand.between(mut r, 0, 86399), short_year, time_first: rand.chance(mut r, 0.3), separator: rand.pick(mut r, [" ", "-", ", ", "  "]) ?? " ", upper: rand.chance(mut r, 0.5) }
+}
+
+fn days_before(year: i64, month: i64) -> i64 {
+    var days = 0
+    if year >= 1970 {
+        for y in 1970..year {
+            days += if month_length(y, 2) == 29 { 366 } else { 365 }
+        }
+    } else {
+        for y in year..1970 {
+            days -= if month_length(y, 2) == 29 { 366 } else { 365 }
+        }
+    }
+    for m in 1..month {
+        days += month_length(year, m)
+    }
+    days
+}
+
+fn two_digits(n: i64) -> str {
+    if n < 10 { "0{n}" } else { "{n}" }
+}
+
+fn stamp_text(s: Stamp6265) -> str {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month = if s.upper { text.upper(names[s.month - 1]) } else { names[s.month - 1] }
+    let year = if s.short_year { two_digits(s.year % 100) } else { "{s.year}" }
+    let clock = "{two_digits(s.seconds / 3600)}:{two_digits(s.seconds / 60 % 60)}:{two_digits(s.seconds % 60)}"
+    let date = text.join(["{s.day}", month, year], s.separator)
+    if s.time_first { "Sun, {clock} {date}" } else { "Sun, {date} {clock} GMT" }
+}
+
+fn test_a_cookie_date_reads_as_the_seconds_since_the_epoch_it_names(t: *testing.T) {
+    let _ = t.check_property(3000, 167, random_stamp, fn(s: Stamp6265) -> bool {
+        parse_cookie_date(stamp_text(s)) == (days_before(s.year, s.month) + s.day - 1) * 86400 + s.seconds
+    })
+}
+
+struct Baked {
+    path: str
+    secure: bool
+}
+
+struct Tray {
+    cookies: Baked[]
+    asked: str
+    https: bool
+}
+
+fn cookie_paths() -> str[] {
+    ["/", "/a", "/a/", "/a/b", "/ab", "/a/b/c"]
+}
+
+fn random_tray(mut r: rand.Rng) -> Tray {
+    var cookies: Baked[] = []
+    for _ in 0..rand.between(mut r, 0, 8) {
+        cookies.push(Baked { path: rand.pick(mut r, cookie_paths()) ?? "/", secure: rand.chance(mut r, 0.3) })
+    }
+    Tray { cookies, asked: rand.pick(mut r, ["/", "/a", "/a/b", "/a/bc", "/ab/x", "/a/b/c/d"]) ?? "/", https: rand.chance(mut r, 0.5) }
+}
+
+fn path_covers(cookie_path: str, asked: str) -> bool {
+    if !text.starts_with(asked, cookie_path) {
+        return false
+    }
+    asked.len == cookie_path.len || cookie_path[cookie_path.len - 1] == '/' || asked[cookie_path.len] == '/'
+}
+
+fn test_a_cookie_header_sends_the_matching_cookies_longest_path_first_then_oldest(t: *testing.T) {
+    let _ = t.check_property(1500, 168, random_tray, fn(tray: Tray) -> bool {
+        let jar = cookie_jar()
+        for i, c in tray.cookies {
+            let secure = if c.secure { "; Secure" } else { "" }
+            if !jar_set(jar, "https://example.com/", "c{i}=v{i}; Path={c.path}{secure}") {
+                return false
+            }
+        }
+        var sent: str[] = []
+        for length in 0..8 {
+            for i, c in tray.cookies {
+                let reaches = path_covers(c.path, tray.asked) && (tray.https || !c.secure)
+                if reaches && c.path.len == 7 - length {
+                    sent.push("c{i}=v{i}")
+                }
+            }
+        }
+        let scheme = if tray.https { "https" } else { "http" }
+        jar_header(jar, "{scheme}://example.com{tray.asked}") == text.join(sent, "; ")
+    })
+}

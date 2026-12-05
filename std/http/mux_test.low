@@ -1,0 +1,178 @@
+import std/io
+import std/math
+import std/net
+import std/rand
+import std/slices
+import std/testing
+
+struct Arrival {
+    kind: i64
+    flags: i64
+    stream: i64
+    payload: u8[]
+}
+
+fn random_payload(mut r: rand.Rng, sizes: i64[]) -> u8[] {
+    var payload: u8[] = []
+    for _ in 0..rand.pick(mut r, sizes) ?? 0 {
+        payload.push(u8(rand.below(mut r, 256)))
+    }
+    payload
+}
+
+fn random_settings(mut r: rand.Rng) -> u8[] {
+    var payload: u8[] = []
+    for _ in 0..rand.between(mut r, 0, 2) {
+        io.put_be16(mut payload, rand.pick(mut r, [setting_enable_push, setting_max_streams, setting_initial_window, setting_max_frame_size, 9]) ?? 9)
+        io.put_be32(mut payload, rand.pick(mut r, [0, 1, 2, 100, 16383, 16384, 70000, 16777215, 16777216, 0x7FFFFFFF, 0x80000000]) ?? 0)
+    }
+    if rand.chance(mut r, 0.15) {
+        payload.push(0)
+    }
+    payload
+}
+
+fn random_arrival(mut r: rand.Rng) -> Arrival {
+    let kind = rand.pick(mut r, [frame_reset, frame_ping, frame_settings, frame_data]) ?? frame_ping
+    let stream = rand.pick(mut r, [0, 0, 1, 3, 5]) ?? 0
+    let flags = rand.pick(mut r, [0, 1]) ?? 0
+    let payload = if kind == frame_settings { random_settings(mut r) } else if kind == frame_data { random_payload(mut r, [0, 1, 7, 30]) } else { random_payload(mut r, [0, 3, 4, 4, 4, 5, 8, 8, 8, 9]) }
+    Arrival { kind, flags, stream, payload }
+}
+
+fn quiet_mux(tape: *Tape, conn: net.ConnHandle) -> *Mux {
+    let host = new(Host { lock: chan[bool](1), idle: [], open: 0, waiters: [], mux: none, alpn: "", dialing: false, dial_waiters: [], quic: none, quic_dialing: false, quic_waiters: [] })
+    let m = new_mux(host, Wire { conn, stream: tape_stream(tape), protocol: "h2" })
+    <-m.write_lock
+    for id in [1, 3] {
+        m.lanes[id] = new(Lane { id, events: [], signal: chan[bool](1), space: chan[bool](1), window: 0, unacked: 0, ended: false, reset: false, cancelled: false })
+    }
+    m
+}
+
+fn event_text(e: Event) -> str {
+    match e.kind {
+        Reset => "reset {e.code}"
+        Data => "data {e.data.len}"
+        End => "end"
+        Head => "head"
+        Lost => "lost"
+    }
+}
+
+struct Expected {
+    events: [i64: str[]]
+    windows: [i64: i64]
+    output: u8[]
+    max_streams: i64
+    initial: i64
+    frame_size: i64
+    credit: i64
+}
+
+fn word_at(b: u8[], at: i64, width: i64) -> i64 {
+    var n = 0
+    for i in at..at + width {
+        n = n * 256 + i64(b[i])
+    }
+    n
+}
+
+fn noted(e: *Expected, stream: i64, what: str) {
+    var list = e.events[stream] ?? return
+    list.push(what)
+    e.events[stream] = list
+}
+
+fn settled(e: *Expected, a: Arrival) -> bool {
+    if a.stream != 0 || a.payload.len % 6 != 0 {
+        return false
+    }
+    if a.flags != 0 {
+        return true
+    }
+    var fine = true
+    for at in 0..a.payload.len / 6 {
+        let id = word_at(a.payload, at * 6, 2)
+        let value = word_at(a.payload, at * 6 + 2, 4)
+        fine = fine && !(id == setting_enable_push && value > 1) && !(id == setting_initial_window && value > 0x7FFFFFFF) && !(id == setting_max_frame_size && (value < 16384 || value > 16777215))
+        if id == setting_max_streams {
+            e.max_streams = value
+        } else if id == setting_initial_window {
+            for lane in [1, 3] {
+                e.windows[lane] = (e.windows[lane] ?? 0) + value - e.initial
+            }
+            e.initial = value
+        } else if id == setting_max_frame_size {
+            e.frame_size = math.min(value, 16384)
+        }
+    }
+    if fine {
+        io.append(mut e.output, [0, 0, 0, u8(frame_settings), 1, 0, 0, 0, 0])
+    }
+    fine
+}
+
+fn expect_arrival(e: *Expected, a: Arrival) -> bool {
+    if a.kind == frame_settings {
+        return settled(e, a)
+    }
+    if a.kind == frame_reset {
+        if a.payload.len != 4 || a.stream == 0 {
+            return false
+        }
+        noted(e, a.stream, "reset {word_at(a.payload, 0, 4)}")
+        return true
+    }
+    if a.kind == frame_ping {
+        if a.payload.len != 8 || a.stream != 0 {
+            return false
+        }
+        if a.flags == 0 {
+            io.append(mut e.output, [0, 0, 8, u8(frame_ping), u8(flag_ack), 0, 0, 0, 0])
+            io.append(mut e.output, a.payload)
+        }
+        return true
+    }
+    if a.stream == 0 {
+        return false
+    }
+    if a.stream == 5 {
+        e.credit += a.payload.len
+        return true
+    }
+    noted(e, a.stream, "data {a.payload.len}")
+    if a.flags == 1 {
+        noted(e, a.stream, "end")
+    }
+    true
+}
+
+fn test_a_client_connection_handles_resets_pings_settings_and_data_as_the_protocol_says(t: *testing.T) {
+    using l = net.listen("127.0.0.1", 0) or panic("listen")
+    using c = net.connect(l.handle.addr) or panic("connect")
+    let conn = c.handle
+    let _ = t.check_commands(600, 171, 12, random_arrival, fn(arrivals: Arrival[]) -> bool {
+        let tape = tape_of([], 1)
+        let m = quiet_mux(tape, conn)
+        let e = new(Expected { events: [1: [], 3: []], windows: [1: 0, 3: 0], output: [], max_streams: 100, initial: default_window, frame_size: default_frame_size, credit: 0 })
+        for a in arrivals {
+            let accepted = expect_arrival(e, a)
+            var failed = false
+            on_mux_frame(m, Frame { kind: a.kind, flags: a.flags, stream: a.stream, payload: a.payload }) catch {
+                Malformed => {
+                    failed = true
+                }
+                _ => return false
+            }
+            if failed == accepted {
+                return false
+            }
+        }
+        let lanes_agree = slices.all([1, 3], fn(id) {
+            let lane = m.lanes[id] ?? return false
+            slices.equal(slices.map(lane.events, event_text), e.events[id] ?? []) && lane.window == (e.windows[id] ?? 0)
+        })
+        lanes_agree && slices.equal(tape.output, e.output) && m.max_streams == e.max_streams && m.initial == e.initial && m.frame_size == e.frame_size && m.credit == e.credit
+    })
+}

@@ -1,0 +1,365 @@
+import std/compress/deflate
+import std/file
+import std/header
+import std/http
+import std/json
+import std/rand
+import std/slices
+import std/testing
+import std/text
+import std/uri
+
+struct Spec {
+    method: str
+    pattern: str[]
+}
+
+fn random_spec(mut r: rand.Rng) -> Spec {
+    var pattern: str[] = []
+    for i in 0..rand.between(mut r, 0, 3) {
+        pattern.push(rand.pick(mut r, ["a", "b", ":x", ":y", "*"]) ?? "a")
+    }
+    let star = slices.index(pattern, "*") ?? pattern.len
+    Spec { method: rand.pick(mut r, ["GET", "POST", "PUT"]) ?? "GET", pattern: pattern[..if star < pattern.len { star + 1 } else { star }] }
+}
+
+fn bound(spec: Spec, path: str[]) -> [str: str]? {
+    var params: [str: str] = [:]
+    for i, part in spec.pattern {
+        if part == "*" {
+            params["*"] = text.join(slices.map(path[i..], fn(s: str) -> str { uri.unescape_lossy(s) }), "/")
+            return params
+        }
+        if i >= path.len {
+            return none
+        }
+        if text.starts_with(part, ":") {
+            params[part[1..]] = uri.unescape_lossy(path[i])
+        } else if part != path[i] {
+            return none
+        }
+    }
+    if path.len == spec.pattern.len { params } else { none }
+}
+
+fn universe() -> str[][] {
+    var all: str[][] = [[]]
+    var layer: str[][] = [[]]
+    for _ in 0..4 {
+        var next: str[][] = []
+        for p in layer {
+            for s in ["a", "b", "c"] {
+                next.push(slices.concat(p, [s]))
+            }
+        }
+        for p in next {
+            all.push(p)
+        }
+        layer = next
+    }
+    all
+}
+
+fn shadows(earlier: Spec, later: Spec) -> bool {
+    earlier.method == later.method && slices.all(universe(), fn(p) { bound(later, p) == none || bound(earlier, p) != none })
+}
+
+struct Routing {
+    specs: Spec[]
+    method: str
+    path: str[]
+}
+
+fn random_routing(mut r: rand.Rng) -> Routing {
+    var specs: Spec[] = []
+    for _ in 0..rand.between(mut r, 0, 6) {
+        let s = random_spec(mut r)
+        if !slices.any(specs, fn(e) { shadows(e, s) }) {
+            specs.push(s)
+        }
+    }
+    var path: str[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        path.push(rand.pick(mut r, ["a", "b", "c", "%61", "x%20y"]) ?? "a")
+    }
+    Routing { specs, method: rand.pick(mut r, ["GET", "HEAD", "POST", "PUT", "DELETE"]) ?? "GET", path }
+}
+
+fn shown(params: [str: str]) -> str {
+    var keys: str[] = []
+    for k, _ in params {
+        keys.push(k)
+    }
+    slices.sort(mut keys)
+    text.join(slices.map(keys, fn(k: str) -> str { "{k}={params[k] ?? ""}" }), ";")
+}
+
+fn routed(specs: Spec[]) -> fn(http.Request) -> http.Response {
+    let a = app()
+    for i, s in specs {
+        let _ = route(a, s.method, "/{text.join(s.pattern, "/")}", fn(c: *Context) -> http.Response { text(200, "{i} {shown(c.params)}") })
+    }
+    handler(a)
+}
+
+fn test_a_request_reaches_the_first_route_that_matches_its_path_and_method(t: *testing.T) {
+    let _ = t.check_property(2000, 101, random_routing, fn(r: Routing) -> bool {
+        let resp = routed(r.specs)(http.new_request(r.method, "/{text.join(r.path, "/")}"))
+        var refused: str[] = []
+        for i, s in r.specs {
+            let params = bound(s, r.path) ?? continue
+            if s.method == r.method || (r.method == "HEAD" && s.method == "GET") {
+                return resp.status == 200 && str(resp.body) == "{i} {shown(params)}"
+            }
+            refused.push(s.method)
+        }
+        if refused.len == 0 {
+            return resp.status == 404
+        }
+        resp.status == 405 && header.get(resp.headers, "allow") == text.join(refused, ", ")
+    })
+}
+
+struct Tree {
+    files: str[]
+    dirs: str[]
+    listing: bool
+    path: str[]
+    slash: bool
+}
+
+fn random_tree(mut r: rand.Rng) -> Tree {
+    var files: str[] = []
+    var dirs: str[] = ["d"]
+    for name in ["a.txt", ".hidden", "index.html", "b"] {
+        if rand.chance(mut r, 0.6) {
+            files.push(name)
+        }
+        if rand.chance(mut r, 0.4) {
+            files.push("d/{name}")
+        }
+    }
+    var path: str[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        path.push(rand.pick(mut r, ["a.txt", ".hidden", "index.html", "b", "d", ".", "..", "%2e%2e", "a%2Fb", "%zz", "d%00", "%00d", "missing", "%61.txt"]) ?? "d")
+    }
+    Tree { files, dirs, listing: rand.chance(mut r, 0.5), path, slash: rand.chance(mut r, 0.3) }
+}
+
+fn served_file(tree: Tree, rel: str) -> bool {
+    slices.contains(tree.files, rel)
+}
+
+struct Served {
+    status: i64
+    name: str
+}
+
+fn expected_static(tree: Tree) -> Served {
+    var parts: str[] = []
+    for raw in tree.path {
+        let s = uri.unescape(raw) ?? return Served { status: 400, name: "" }
+        if s == ".." || text.contains(s, "/") || text.contains(s, "\\") || text.contains(s, "\u{0}") {
+            return Served { status: 400, name: "" }
+        }
+        if s == "." {
+            continue
+        }
+        if text.starts_with(s, ".") {
+            return Served { status: 404, name: "" }
+        }
+        parts.push(s)
+    }
+    let rel = text.join(parts, "/")
+    if rel != "" && !slices.contains(tree.dirs, rel) {
+        return if served_file(tree, rel) && !tree.slash { Served { status: 200, name: rel } } else { Served { status: 404, name: "" } }
+    }
+    if !tree.slash && tree.path.len > 0 {
+        return Served { status: 301, name: "" }
+    }
+    let index = if rel == "" { "index.html" } else { "{rel}/index.html" }
+    if served_file(tree, index) {
+        return Served { status: 200, name: index }
+    }
+    Served { status: if tree.listing { 200 } else { 404 }, name: "" }
+}
+
+fn test_static_files_are_served_from_inside_the_root_and_hidden_ones_are_not(t: *testing.T) {
+    let root = file.temp_dir("low-static-test") or panic("temporary directory")
+    defer file.remove_all(root) or {}
+    var round = 0
+    let _ = t.check_property(300, 102, random_tree, fn(tree: Tree) -> bool {
+        round += 1
+        let dir = file.child_path(root, "r{round}")
+        file.mkdir_all(file.child_path(dir, "d")) or panic("mkdir")
+        for name in tree.files {
+            file.write_text(file.child_path(dir, name), "body of {name}") or panic("write")
+        }
+        let a = app()
+        static_with(a, "/files", dir, StaticOptions { listing: tree.listing })
+        let target = "/files/{text.join(tree.path, "/")}{if tree.slash && tree.path.len > 0 { "/" } else { "" }}"
+        let resp = handler(a)(http.new_request("GET", if tree.path.len == 0 { "/files/" } else { target }))
+        let want = expected_static(tree)
+        let body = whole_body(resp)
+        if resp.status != want.status || want.status != 200 {
+            return resp.status == want.status
+        }
+        if want.name.len > 0 {
+            return body == "body of {want.name}"
+        }
+        let rel = text.join(slices.filter(tree.path, fn(p) { p != "." }), "/")
+        let shown = if rel == "" { "/" } else { "/{rel}/" }
+        text.starts_with(body, "<!doctype html>") && text.contains(body, "<title>Index of {shown}</title>") && !text.contains(body, ".hidden")
+    })
+}
+
+fn whole_body(resp: http.Response) -> str {
+    var all = resp.body
+    match resp.stream {
+        some(chunks) => {
+            for {
+                let chunk = (<-chunks) ?? break
+                all = slices.concat(all, chunk)
+            }
+        }
+        none => {}
+    }
+    str(all)
+}
+
+struct Squeeze {
+    size: i64
+    minimum: i64
+    content_type: str
+    accept: str
+}
+
+fn random_squeeze(mut r: rand.Rng) -> Squeeze {
+    let types = ["text/plain", "TEXT/HTML", "application/json", "image/svg+xml", "application/javascript", "image/png", "text/event-stream", "application/octet-stream", "application/xml"]
+    let accepts = ["", "gzip", "identity", "gzip, br", "deflate"]
+    Squeeze { size: rand.between(mut r, 0, 400), minimum: rand.between(mut r, 0, 400), content_type: rand.pick(mut r, types) ?? "text/plain", accept: rand.pick(mut r, accepts) ?? "" }
+}
+
+fn worth_squeezing(content_type: str) -> bool {
+    let t = text.lower(content_type)
+    let marked = ["json", "xml", "javascript", "svg"]
+    (text.starts_with(t, "text/") && t != "text/event-stream") || slices.any(marked, fn(m) { text.contains(t, m) })
+}
+
+fn test_a_response_is_compressed_when_it_is_large_enough_textual_and_accepted(t: *testing.T) {
+    let _ = t.check_property(1000, 103, random_squeeze, fn(s: Squeeze) -> bool {
+        let body = text.repeat("z", s.size)
+        let a = app()
+        use(a, compress(s.minimum, 6))
+        let _ = get(a, "/", fn(c: *Context) -> http.Response {
+            var resp = text(200, body)
+            header.set(mut resp.headers, "content-type", s.content_type)
+            resp
+        })
+        var req = http.new_request("GET", "/")
+        req.headers = [header.Header { name: "accept-encoding", value: s.accept }]
+        let resp = handler(a)(req)
+        let coding = http.negotiate_coding(s.accept)
+        let squeezed = s.size >= s.minimum && worth_squeezing(s.content_type) && coding.len > 0
+        let used = header.get(resp.headers, "content-encoding")
+        if !squeezed {
+            return used == none && str(resp.body) == body
+        }
+        let back = if coding == "gzip" { deflate.gzip_decompress(resp.body, 1 << 20) or [] } else { resp.body }
+        used == coding && (coding != "gzip" || str(back) == body) && header.get(resp.headers, "vary") == "Accept-Encoding"
+    })
+}
+
+struct Forged {
+    method: str
+    token: str
+    anonymous: bool
+}
+
+fn test_an_unsafe_request_needs_the_session_csrf_token(t: *testing.T) {
+    var key: u8[] = []
+    for i in 0..32 {
+        key.push(u8(i + 3))
+    }
+    let a = app()
+    use(a, sessions(SessionOptions { key, store: revocations(64) }) or panic("sessions"))
+    use(a, csrf())
+    for method in ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"] {
+        let _ = route(a, method, "/act", fn(c: *Context) -> http.Response { text(200, csrf_token(c)) })
+    }
+    let h = handler(a)
+    let first = h(http.new_request("GET", "/act"))
+    let token = str(first.body)
+    let set = header.get(first.headers, "set-cookie") ?? ""
+    let cookie = set[..text.index_byte(set, ';')]
+    let gen = fn(mut r: rand.Rng) -> Forged {
+        let given = match rand.below(mut r, 4) {
+            0 => token
+            1 => ""
+            2 => token[..token.len - 1]
+            _ => "{token[..token.len - 1]}0"
+        }
+        Forged { method: rand.pick(mut r, ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"]) ?? "GET", token: given, anonymous: rand.chance(mut r, 0.3) }
+    }
+    let _ = t.check_property(500, 104, gen, fn(f: Forged) -> bool {
+        var req = http.new_request(f.method, "/act")
+        req.headers = [header.Header { name: "x-csrf-token", value: f.token }]
+        if !f.anonymous {
+            req.headers.push(header.Header { name: "cookie", value: cookie })
+        }
+        let resp = h(req)
+        let safe = f.method == "GET" || f.method == "HEAD" || f.method == "OPTIONS"
+        let allowed = safe || (!f.anonymous && f.token == token)
+        (resp.status == 200) == allowed && (allowed || resp.status == 403)
+    })
+}
+
+struct Documented {
+    specs: Spec[]
+    tags: str[][]
+}
+
+fn test_the_openapi_document_lists_every_route_with_its_tags(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Documented {
+        let routing = random_routing(mut r)
+        var tags: str[][] = []
+        for _ in routing.specs {
+            var some_tags: str[] = []
+            for _ in 0..rand.between(mut r, 0, 2) {
+                some_tags.push(rand.pick(mut r, ["users", "admin", "x"]) ?? "x")
+            }
+            tags.push(some_tags)
+        }
+        Documented { specs: routing.specs, tags }
+    }
+    let _ = t.check_property(500, 105, gen, fn(d: Documented) -> bool {
+        let a = app()
+        for i, s in d.specs {
+            let op = route(a, s.method, "/{text.join(s.pattern, "/")}", fn(c: *Context) -> http.Response { no_content() })
+            describe(op, "", d.tags[i])
+        }
+        let paths = json.get(openapi_document(a, Info { title: "t", version: "1" }), "paths") ?? return false
+        slices.all(slices.zip(d.specs, d.tags), fn(p) {
+            let template = "/{text.join(slices.map(p.first.pattern, fn(part: str) -> str { if text.starts_with(part, ":") { "{{{part[1..]}}}" } else { part } }), "/")}"
+            let op = json.get(json.get(paths, template) ?? json.Value.Null, text.lower(p.first.method)) ?? return false
+            match json.get(op, "tags") {
+                some(listed) => p.second.len > 0 && tags_of(listed) == text.join(p.second, ",")
+                none => p.second.len == 0
+            }
+        })
+    })
+}
+
+fn tags_of(v: json.Value) -> str {
+    var out: str[] = []
+    var i = 0
+    for {
+        let item = json.at(v, i) ?? break
+        match item {
+            Str(value) => out.push(value)
+            _ => out.push("?")
+        }
+        i += 1
+    }
+    text.join(out, ",")
+}

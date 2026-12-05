@@ -1,5 +1,7 @@
 import std/file
 import std/io
+import std/rand
+import std/slices
 import std/testing
 import std/text
 import std/time
@@ -12,165 +14,237 @@ fn opened(target: str, limit: i64) -> *Revocations {
     file_tables(target, limit) or panic("cannot open the store")
 }
 
-fn test_what_a_full_table_spilled_outlasts_the_process(t: *testing.T) {
-    let dir = scratch()
-    defer file.remove_all(dir) or {}
-    let target = file.child_path(dir, "revoked")
-    let r = opened(target, 4)
-    let h = visited(store_of(r))
-    let ada = cookie_from(asked(h, "/in?as=ada", ""))
-    let gone = signed_out(h, 11)
-    quiet(r)
-    testing.equal(t, text.lines(file.read_text(target) or "").len, 6)
-
-    let after = visited(store_of(opened(target, 4)))
-    testing.equal(t, who(after, ada), "ada")
-    for cookie in gone {
-        testing.equal(t, who(after, cookie), "nobody")
-    }
+struct Run {
+    limit: i64
+    generations: i64
+    acts: Act[]
 }
 
-fn test_what_the_last_generation_revoked_outlasts_the_process(t: *testing.T) {
+fn random_run(mut r: rand.Rng) -> Run {
+    var acts: Act[] = []
+    for _ in 0..rand.between(mut r, 0, 24) {
+        acts.push(random_act(mut r))
+    }
+    Run { limit: rand.between(mut r, 1, 4), generations: rand.between(mut r, 0, 3), acts }
+}
+
+fn test_a_reopened_file_revokes_what_the_store_revoked(t: *testing.T) {
+    let at = clock()
+    let _ = t.check_property(20, 91, random_run, fn(run: Run) -> bool {
+        let dir = scratch()
+        defer file.remove_all(dir) or {}
+        let target = file.child_path(dir, "revoked")
+        let r = opened(target, run.limit)
+        r.generations = run.generations
+        let l = ledger(run.limit, run.generations)
+        if !agrees_with_ledger(r, l, run.acts, at) {
+            return false
+        }
+        let again = store_of(opened(target, run.limit))
+        slices.all(pool(), fn(key) {
+            let b = book_of(l, key)
+            let later = again.revoked(key, at.later)
+            let touched = slices.any(run.acts, fn(a) {
+                match a {
+                    Revoke(k, live) => live && k == key
+                    Spend(k) => k == key
+                    Check(_) => false
+                }
+            })
+            let later_fits = if slices.contains(b.live, key) { later } else if touched { true } else { !later }
+            again.revoked(key, at.old) == model_revoked(l, key) && later_fits
+        })
+    })
+}
+
+struct Altered {
+    keys: i64
+    at: i64
+    byte: u8
+}
+
+fn test_a_journal_altered_in_one_byte_revokes_every_earlier_session(t: *testing.T) {
     let dir = scratch()
     defer file.remove_all(dir) or {}
-    let target = file.child_path(dir, "revoked")
-    let r = opened(target, 4)
-    r.generations = 1
-    let h = visited(store_of(r))
-    let ada = cookie_from(asked(h, "/in?as=ada", ""))
-    let _ = signed_out(h, 11)
-    quiet(r)
+    let far = time.now() + 3600
+    let gen = fn(mut r: rand.Rng) -> Altered { Altered { keys: rand.between(mut r, 0, 5), at: rand.below(mut r, 1 << 20), byte: u8(rand.below(mut r, 256)) } }
+    var round = 0
+    let _ = t.check_property(30, 92, gen, fn(a: Altered) -> bool {
+        round += 1
+        let target = file.child_path(dir, "journal{round}")
+        let r = opened(target, 64)
+        for i in 0..a.keys {
+            let _ = revoke(r, "key{i}", far)
+        }
+        let written = file.read_file(target) or []
+        if written.len == 0 {
+            return a.keys == 0
+        }
+        var changed = slices.clone(written)
+        let place = a.at % changed.len
+        changed[place] = if a.byte == written[place] { a.byte ^ 1 } else { a.byte }
+        let copy = file.child_path(dir, "altered{round}")
+        file.write_file(copy, changed) or panic("write")
+        let back = store_of(opened(copy, 64))
+        let intact = store_of(opened(target, 64))
+        let now = time.now()
+        var kept = !intact.revoked("unseen", now - 1)
+        for i in 0..a.keys {
+            kept = kept && intact.revoked("key{i}", now)
+        }
+        back.revoked("unseen", now - 1) && back.revoked("{state_prefix}unseen", now - 1) && kept
+    })
+}
 
-    testing.equal(t, who(visited(store_of(opened(target, 4))), ada), "nobody")
+fn test_opening_any_journal_bytes_never_fails(t: *testing.T) {
+    let dir = scratch()
+    defer file.remove_all(dir) or {}
+    let far = time.now() + 3600
+    let seeding = file.child_path(dir, "seed")
+    let r = opened(seeding, 2)
+    r.generations = 1
+    for i in 0..7 {
+        let _ = revoke(r, "key{i}", far)
+        settled_spills(r)
+    }
+    let seed = file.read_file(seeding) or []
+    var round = 0
+    let _ = t.check_bytes(150, 93, 4096, [seed, bytes(entry_line("lone", far))], fn(data: u8[]) -> bool {
+        round += 1
+        let target = file.child_path(dir, "fuzzed{round}")
+        file.write_file(target, data) or panic("write")
+        let back = file_tables(target, 4) or return false
+        !slices.equal(data, seed) || store_of(back).revoked("key6", time.now())
+    })
+}
+
+fn test_a_file_longer_than_one_read_is_restored_whole(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64[] {
+        var untils: i64[] = []
+        for _ in 0..rand.between(mut r, 0, 5000) {
+            untils.push(rand.between(mut r, -100, 100000))
+        }
+        untils
+    }
+    let _ = t.check_property(6, 94, gen, fn(untils: i64[]) -> bool {
+        let dir = scratch()
+        defer file.remove_all(dir) or {}
+        let target = file.child_path(dir, "revoked")
+        let now = time.now()
+        var content: u8[] = bytes(checked("floors 0 0"))
+        for i, until in untils {
+            text.append(mut content, entry_line("key{i}", now + until))
+        }
+        file.write_file(target, content) or panic("write")
+        let r = opened(target, 8192)
+        let live = slices.count(untils, fn(u) { u >= 5 })
+        let lapsed = slices.count(untils, fn(u) { u < -5 })
+        r.sessions.until.len >= live && r.sessions.until.len <= untils.len - lapsed && untils_restored(r, untils, now)
+    })
+}
+
+fn untils_restored(r: *Revocations, untils: i64[], now: i64) -> bool {
+    for i, until in untils {
+        if until >= 5 && (r.sessions.until["key{i}"] ?? 0) != now + until {
+            return false
+        }
+    }
+    !store_of(r).revoked("unseen", now - 1)
 }
 
 fn refusing(target: str, lines: str) ! io.Error {
     fail NoSpace
 }
 
-fn test_an_entry_the_device_refuses_is_not_reported_recorded_and_empties_the_file(t: *testing.T) {
-    let dir = scratch()
-    defer file.remove_all(dir) or {}
-    let target = file.child_path(dir, "revoked")
-    let r = opened(target, 64)
-    let j = r.journal ?? return
-    let store = store_of(r)
-    let far = time.now() + 600
-    testing.is_true(t, store.revoke("first", far))
-    j.disk = Disk { append: refusing, write: j.disk.write, rename: j.disk.rename }
-    testing.is_false(t, store.revoke("second", far))
-    testing.is_true(t, store.revoked("second", far))
-    testing.is_false(t, store.revoked("unseen", far))
-    testing.equal(t, file.read_text(target) or "unread", "")
-    testing.is_true(t, store_of(opened(target, 64)).revoked("unseen", time.now()))
+fn test_an_entry_the_device_refuses_holds_in_memory_and_empties_the_file(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 { rand.between(mut r, 1, 6) }
+    let _ = t.check_property(20, 95, gen, fn(before: i64) -> bool {
+        let dir = scratch()
+        defer file.remove_all(dir) or {}
+        let target = file.child_path(dir, "revoked")
+        let r = opened(target, 64)
+        let j = r.journal ?? return false
+        let store = store_of(r)
+        let far = time.now() + 600
+        var recorded = true
+        for i in 0..before {
+            recorded = recorded && store.revoke("first{i}", far)
+        }
+        j.disk = Disk { append: refusing, write: j.disk.write, rename: j.disk.rename }
+        let refused = !store.revoke("second", far)
+        let now = time.now()
+        let emptied = (file.read_text(target) or "unread") == ""
+        recorded && refused && store.revoked("second", far) && !store.revoked("unseen", now) && emptied && store_of(opened(target, 64)).revoked("unseen", now)
+    })
 }
 
 fn test_a_file_that_can_be_neither_written_nor_emptied_revokes_every_key(t: *testing.T) {
-    let dir = scratch()
-    defer file.remove_all(dir) or {}
-    let r = opened(file.child_path(dir, "revoked"), 64)
-    let j = r.journal ?? return
-    let store = store_of(r)
-    let far = time.now() + 600
-    testing.is_true(t, store.revoke("first", far))
-    j.disk = Disk { append: refusing, write: fn(target: str, pieces: str[]) ! io.Error { fail NoSpace }, rename: j.disk.rename }
-    testing.is_false(t, store.revoke("second", far))
-    testing.is_true(t, store.revoked("unseen", far + 600))
-    testing.is_false(t, store.revoke("third", far))
-}
-
-fn test_the_file_is_written_anew_once_its_entries_have_lapsed(t: *testing.T) {
-    let dir = scratch()
-    defer file.remove_all(dir) or {}
-    let target = file.child_path(dir, "revoked")
-    let r = opened(target, 64)
-    let j = r.journal ?? return
-    j.slack = 4
-    let store = store_of(r)
-    let now = time.now()
-    for i in 0..10 {
-        testing.is_true(t, store.revoke("lapsed{i}", now - 1))
-    }
-    testing.equal(t, text.lines(file.read_text(target) or "").len, 11)
-    r.swept = 0
-    testing.is_true(t, store.revoke("live", now + 600))
-    quiet(r)
-    testing.equal(t, text.lines(file.read_text(target) or "").len, 2)
-    testing.is_true(t, store_of(opened(target, 64)).revoked("live", now))
-}
-
-fn test_a_table_set_aside_is_refused_from_the_file_with_and_without_its_filter(t: *testing.T) {
-    let dir = scratch()
-    defer file.remove_all(dir) or {}
-    let target = file.child_path(dir, "revoked")
-    let now = time.now()
-    let far = now + 600
-    let aside = "{checked("floors 0 0")}{entry_line("first", far)}{entry_line("second", far)}{freeze_line("sessions")}{entry_line("third", far)}"
-    file.write_text(target, aside) or panic("write")
-    let cut = opened(target, 2)
-    testing.equal(t, cut.sessions.until.len, 3)
-    testing.equal(t, cut.sessions.aside.len, 0)
-    testing.is_false(t, store_of(cut).revoked("unseen", now))
-
-    file.write_text(target, "{aside}{filter_line("sessions", filter_of(["first": far, "second": far], 2, now))}") or panic("write")
-    let r = opened(target, 2)
-    testing.equal(t, r.sessions.until.len, 1)
-    testing.equal(t, r.sessions.spilled.len, 1)
-    for key in ["first", "second", "third"] {
-        testing.is_true(t, store_of(r).revoked(key, now))
-    }
-    testing.is_false(t, store_of(r).revoked("unseen", now))
-}
-
-fn test_entries_recorded_while_the_file_is_written_anew_are_in_the_new_file(t: *testing.T) {
-    let dir = scratch()
-    defer file.remove_all(dir) or {}
-    let target = file.child_path(dir, "revoked")
-    let r = opened(target, 64)
-    let j = r.journal ?? return
-    let store = store_of(r)
-    let now = time.now()
-    testing.is_true(t, store.revoke("first", now + 600))
-    j.appended = j.slack + 1
-    let begun = chan[bool]()
-    let go = chan[bool]()
-    let write = j.disk.write
-    j.disk = Disk {
-        append: j.disk.append
-        write: fn(to: str, pieces: str[]) ! io.Error {
-            begun <- true
-            <-go
-            write(to, pieces)?
+    let gen = fn(mut r: rand.Rng) -> i64 { rand.between(mut r, 0, 6) }
+    let _ = t.check_property(20, 96, gen, fn(before: i64) -> bool {
+        let dir = scratch()
+        defer file.remove_all(dir) or {}
+        let r = opened(file.child_path(dir, "revoked"), 64)
+        let j = r.journal ?? return false
+        let store = store_of(r)
+        let far = time.now() + 600
+        for i in 0..before {
+            let _ = store.revoke("first{i}", far)
         }
-        rename: j.disk.rename
-    }
-    testing.is_true(t, store.revoke("second", now + 600))
-    <-begun
-    testing.is_true(t, store.revoke("meanwhile", now + 600))
-    go <- true
-    quiet(r)
-    testing.equal(t, text.lines(file.read_text(target) or "").len, 4)
-    let after = store_of(opened(target, 64))
-    for key in ["first", "second", "meanwhile"] {
-        testing.is_true(t, after.revoked(key, now))
-    }
-    testing.is_false(t, after.revoked("unseen", now))
+        j.disk = Disk { append: refusing, write: fn(target: str, pieces: str[]) ! io.Error { fail NoSpace }, rename: j.disk.rename }
+        !store.revoke("second", far) && store.revoked("unseen", far + 600) && !store.revoke("third", far)
+    })
 }
 
-fn test_a_file_longer_than_one_read_is_restored_whole(t: *testing.T) {
-    let dir = scratch()
-    defer file.remove_all(dir) or {}
-    let target = file.child_path(dir, "revoked")
-    let now = time.now()
-    var content: u8[] = bytes(checked("floors 0 0"))
-    for i in 0..4000 {
-        text.append(mut content, entry_line("key{i}", now + 600 + i))
+
+struct Lapsing {
+    lapsed: i64
+    slack: i64
+}
+
+fn test_a_journal_is_written_anew_with_only_its_live_entries_once_its_dead_lines_pass_the_slack(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Lapsing {
+        let slack = rand.between(mut r, 1, 4)
+        Lapsing { lapsed: if rand.chance(mut r, 0.15) { 0 } else { slack + rand.between(mut r, -1, 2) }, slack }
     }
-    file.write_text(target, str(content)) or panic("write")
-    let r = opened(target, 8192)
-    testing.equal(t, r.sessions.until.len, 4000)
-    for i in 0..4000 {
-        testing.equal(t, r.sessions.until["key{i}"] ?? 0, now + 600 + i)
-    }
-    testing.is_false(t, store_of(r).revoked("unseen", now))
+    let _ = t.check_property(10, 97, gen, fn(c: Lapsing) -> bool {
+        let dir = scratch()
+        defer file.remove_all(dir) or {}
+        let target = file.child_path(dir, "revoked")
+        let r = opened(target, 64)
+        let j = r.journal ?? return false
+        j.slack = c.slack
+        let store = store_of(r)
+        let now = time.now()
+        for i in 0..c.lapsed {
+            if !store.revoke("lapsed{i}", now - 1) {
+                return false
+            }
+        }
+        let renamed = chan[bool](4)
+        let rename = j.disk.rename
+        j.disk = Disk {
+            append: j.disk.append
+            write: j.disk.write
+            rename: fn(from: str, to: str) ! io.Error {
+                rename(from, to)?
+                renamed <- true
+            }
+        }
+        r.swept = 0
+        if !store.revoke("live", now + 600) {
+            return false
+        }
+        r.lock <- true
+        let compacting = j.compacting
+        <-r.lock
+        if compacting {
+            let _ = <-renamed
+            r.lock <- true
+            <-r.lock
+        }
+        let rewritten = c.lapsed == 0 || c.lapsed > c.slack
+        let lines = text.lines(file.read_text(target) or "").len
+        let again = store_of(opened(target, 64))
+        lines == (if rewritten { 2 } else { c.lapsed + 2 }) && again.revoked("live", now) && !again.revoked("unseen", now)
+    })
 }

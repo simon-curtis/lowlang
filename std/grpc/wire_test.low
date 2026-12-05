@@ -1,0 +1,287 @@
+import std/io
+import std/rand
+import std/slices
+import std/testing
+import std/text
+
+fn encodings() -> Encoding[] {
+    [Encoding.Identity, Encoding.Gzip, Encoding.Deflate]
+}
+
+fn compressible(mut r: rand.Rng, n: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..n {
+        out.push(u8(97 + rand.below(mut r, 4)))
+    }
+    out
+}
+
+struct Batch {
+    messages: u8[][]
+    encoding: Encoding
+    limit: i64
+    cuts: i64[]
+}
+
+fn framed(b: Batch) -> u8[] {
+    var all: u8[] = []
+    for m in b.messages {
+        io.append(mut all, encode_message_frame(m, b.encoding))
+    }
+    all
+}
+
+fn random_batch(mut r: rand.Rng) -> Batch {
+    let limit = rand.between(mut r, 64, 6000)
+    var messages: u8[][] = []
+    for _ in 0..rand.between(mut r, 0, 60) {
+        let wide = rand.chance(mut r, 0.1)
+        messages.push(compressible(mut r, if wide { rand.between(mut r, 0, 3000) } else { rand.between(mut r, 0, 40) }))
+    }
+    var cuts: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 40) {
+        cuts.push(rand.between(mut r, 1, 9000))
+    }
+    Batch { messages, encoding: rand.pick(mut r, encodings()) ?? Identity, limit, cuts }
+}
+
+struct Taken {
+    messages: u8[][]
+    code: Code?
+    left: i64
+}
+
+fn taken_in_pieces(b: Batch) -> Taken {
+    let r = message_reader(b.limit, b.encoding)
+    let all = framed(b)
+    var out: u8[][] = []
+    var at = 0
+    var piece = 0
+    for {
+        let size = if b.cuts.len == 0 { all.len } else { b.cuts[piece % b.cuts.len] }
+        piece += 1
+        let end = if at + size > all.len { all.len } else { at + size }
+        feed(r, all[at..end])
+        at = end
+        for {
+            let m = take(r) catch {
+                e => return Taken { messages: out, code: status_of(e).code, left: pending(r) }
+            }
+            match m {
+                some(found) => out.push(found)
+                none => break
+            }
+        }
+        if at == all.len {
+            return Taken { messages: out, code: none, left: pending(r) }
+        }
+    }
+}
+
+fn test_framed_messages_come_back_in_order_however_the_bytes_are_split(t: *testing.T) {
+    let _ = t.check_property(400, 41, random_batch, fn(b: Batch) -> bool {
+        let first_over = slices.find_index(b.messages, fn(m) { m.len > b.limit }) ?? b.messages.len
+        let got = taken_in_pieces(b)
+        let want: Code? = if first_over < b.messages.len { Code.ResourceExhausted } else { none }
+        let same = got.messages.len == first_over && slices.all(slices.zip(got.messages, b.messages), fn(p) { slices.equal(p.first, p.second) })
+        got.code == want && same && (want != none || got.left == 0)
+    })
+}
+
+fn test_pending_counts_the_bytes_of_an_unfinished_message(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> Batch {
+        var b = random_batch(mut r)
+        b.encoding = Identity
+        b.limit = 1 << 20
+        b
+    }
+    let _ = t.check_property(300, 42, gen, fn(b: Batch) -> bool {
+        let all = framed(b)
+        let r = message_reader(b.limit, Identity)
+        let cut = if b.cuts.len == 0 { all.len } else { b.cuts[0] % (all.len + 1) }
+        feed(r, all[..cut])
+        var whole = 0
+        var used = 0
+        for m in b.messages {
+            if used + 5 + m.len > cut {
+                break
+            }
+            used += 5 + m.len
+            whole += 1
+        }
+        var count = 0
+        for {
+            let m = take(r) or return false
+            if m == none {
+                break
+            }
+            count += 1
+        }
+        count == whole && pending(r) == cut - used
+    })
+}
+
+fn test_a_reader_returns_the_messages_it_was_framed_with_or_a_documented_error(t: *testing.T) {
+    var seeds: u8[][] = [frame(bytes("hello"), false), frame([], false), frame(bytes("abc"), true), encode_message_frame(bytes("aaaaaaaaaaaaaaaaaaaaaa"), Gzip)]
+    seeds.push(slices.concat(frame(bytes("one"), false), frame(bytes("two"), false)))
+    let _ = t.check_bytes(3000, 43, 200, seeds, fn(data: u8[]) -> bool {
+        let r = message_reader(100, Identity)
+        feed(r, data)
+        var rebuilt: u8[] = []
+        for {
+            let m = take(r) catch {
+                e => {
+                    let code = status_of(e).code
+                    return code == Code.Internal || code == Code.ResourceExhausted
+                }
+            }
+            match m {
+                some(found) => io.append(mut rebuilt, frame(found, false))
+                none => break
+            }
+        }
+        let left = pending(r)
+        slices.equal(rebuilt, data[..data.len - left]) && (left < 5 || io.be32(data, data.len - left + 1) + 5 > left)
+    })
+}
+
+fn refused_code(r: *MessageReader) -> Code? {
+    let _ = take(r) catch {
+        e => return status_of(e).code
+    }
+    none
+}
+
+fn test_a_compressed_frame_decompresses_with_the_reader_encoding(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> u8[] { compressible(mut r, rand.between(mut r, 0, 2000)) }
+    let _ = t.check_property(200, 44, gen, fn(data: u8[]) -> bool {
+        slices.all(encodings(), fn(e: Encoding) -> bool {
+            let r = message_reader(1 << 20, e)
+            feed(r, encode_message_frame(data, e))
+            let m = take(r) or return false
+            let back = m ?? return false
+            let foreign = message_reader(1 << 20, Identity)
+            feed(foreign, encode_message_frame(data, e))
+            let expected: Code? = if e == Encoding.Identity { none } else { Code.Internal }
+            let refused = refused_code(foreign) == expected
+            slices.equal(back, data) && refused
+        })
+    })
+}
+
+fn test_a_message_that_decompresses_past_the_limit_is_refused(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 { rand.between(mut r, 64, 4000) }
+    let _ = t.check_property(200, 45, gen, fn(n: i64) -> bool {
+        let data = bytes(text.repeat("a", n))
+        slices.all([Encoding.Gzip, Encoding.Deflate], fn(e: Encoding) -> bool {
+            let within = message_reader(n, e)
+            feed(within, encode_message_frame(data, e))
+            let over = message_reader(n - 1, e)
+            feed(over, encode_message_frame(data, e))
+            let m = take(within) or return false
+            slices.equal(m ?? [], data) && refused_code(over) == Code.ResourceExhausted
+        })
+    })
+}
+
+fn unit_nanos(unit: u8) -> i64 {
+    match unit {
+        'n' => 1
+        'u' => 1000
+        'm' => 1000 * 1000
+        'S' => 1000 * 1000 * 1000
+        'M' => 60 * 1000 * 1000 * 1000
+        'H' => 60 * 60 * 1000 * 1000 * 1000
+        _ => -1
+    }
+}
+
+fn test_an_encoded_timeout_reads_back_as_at_least_the_time_in_the_finest_unit_that_fits(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> i64 {
+        let shift = rand.between(mut r, 0, 60)
+        rand.between(mut r, -5, 1 << shift)
+    }
+    let units = "numSMH"
+    let _ = t.check_property(3000, 46, gen, fn(nanos: i64) -> bool {
+        let encoded = encode_timeout(nanos) ?? return nanos <= 0
+        let place = text.index_byte(units, encoded[encoded.len - 1])
+        let unit = unit_nanos(units[place])
+        let back = parse_timeout(encoded) ?? return false
+        let finest = place == 0 || (nanos + unit_nanos(units[place - 1]) - 1) / unit_nanos(units[place - 1]) > 99999999
+        nanos > 0 && encoded.len <= 9 && back >= nanos && back - nanos < unit && finest
+    })
+}
+
+fn model_timeout(value: str) -> i64? {
+    if value.len < 2 || value.len > 9 {
+        return none
+    }
+    var n = 0
+    for i in 0..value.len - 1 {
+        let d = i64(value[i]) - 48
+        if d < 0 || d > 9 {
+            return none
+        }
+        n = n * 10 + d
+    }
+    let unit = unit_nanos(value[value.len - 1])
+    if unit < 0 { none } else { n * unit }
+}
+
+fn test_a_timeout_is_one_to_eight_digits_and_a_unit(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> str {
+        let pieces = ["0", "1", "7", "9", "n", "u", "m", "S", "M", "H", "s", "h", " ", "-", "+", "x"]
+        var out = ""
+        for _ in 0..rand.between(mut r, 0, 11) {
+            out = "{out}{rand.pick(mut r, pieces) ?? "1"}"
+        }
+        out
+    }
+    let _ = t.check_property(5000, 47, gen, fn(value: str) -> bool { parse_timeout(value) == model_timeout(value) })
+}
+
+fn cased(mut r: rand.Rng, name: str) -> str {
+    var out: u8[] = []
+    for i in 0..name.len {
+        let c = name[i]
+        out.push(if rand.chance(mut r, 0.5) && c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    let pad = rand.pick(mut r, ["", " ", "\t", "  "]) ?? ""
+    "{pad}{str(out)}{pad}"
+}
+
+struct Listed {
+    names: str[]
+    spelled: str
+    asked: Encoding
+}
+
+fn random_listed(mut r: rand.Rng) -> Listed {
+    let known = ["identity", "gzip", "deflate", "br", "zstd", "gzipx", "", "def"]
+    var names: str[] = []
+    var spelled: str[] = []
+    for _ in 0..rand.between(mut r, 0, 5) {
+        let name = rand.pick(mut r, known) ?? "gzip"
+        names.push(name)
+        spelled.push(cased(mut r, name))
+    }
+    Listed { names, spelled: text.join(spelled, ","), asked: rand.pick(mut r, encodings()) ?? Gzip }
+}
+
+fn named(name: str) -> Encoding? {
+    for e in encodings() {
+        if encoding_name(e) == name {
+            return e
+        }
+    }
+    none
+}
+
+fn test_an_encoding_list_is_read_by_name_ignoring_case_and_space(t: *testing.T) {
+    let _ = t.check_property(3000, 48, random_listed, fn(l: Listed) -> bool {
+        let named_first = slices.find(l.names, fn(n) { named(n) != none }) ?? "identity"
+        let accepted = l.asked == Encoding.Identity || slices.contains(l.names, encoding_name(l.asked))
+        let parsed = slices.all(text.split(l.spelled, ','), fn(part) { parse_encoding(part) == named(text.lower(text.trim(part))) })
+        accepts(l.spelled, l.asked) == accepted && first_encoding(l.spelled) == (named(named_first) ?? Identity) && parsed
+    })
+}

@@ -1,0 +1,248 @@
+import std/header
+import std/io
+import std/math
+import std/rand
+import std/slices
+import std/testing
+import std/text
+
+struct Tape {
+    input: u8[]
+    at: i64
+    piece: i64
+    output: u8[]
+}
+
+fn tape_of(input: u8[], piece: i64) -> *Tape {
+    new(Tape { input, at: 0, piece, output: [] })
+}
+
+fn tape_stream(tape: *Tape) -> io.Stream {
+    io.Stream {
+        read: fn(buf: u8[]) -> i64 ! io.Error {
+            let n = math.min(math.min(buf.len, tape.input.len - tape.at), tape.piece)
+            let _ = io.copy(buf, tape.input[tape.at..tape.at + n])
+            tape.at += n
+            n
+        }
+        write: fn(data: u8[]) -> i64 ! io.Error {
+            io.append(mut tape.output, data)
+            data.len
+        }
+        close: fn() {}
+    }
+}
+
+fn echoed(req: Request) -> u8[] {
+    var out = bytes("{req.method} {req.target} {req.body.len}:")
+    io.append(mut out, req.body)
+    out
+}
+
+fn echo(req: Request) -> Response {
+    let body = echoed(req)
+    let headers = [header.Header { name: "x-method", value: req.method }]
+    if !text.starts_with(req.path, "/stream") {
+        return Response { status: 200, headers, body }
+    }
+    let chunks = chan[u8[]](body.len + 1)
+    var at = 0
+    for at < body.len {
+        let end = math.min(at + 3, body.len)
+        chunks <- body[at..end]
+        at = end
+    }
+    close(chunks)
+    Response { status: 200, headers, body: [], stream: some(chunks) }
+}
+
+fn plain_echo(req: Request) -> Response {
+    Response { status: 200, headers: [header.Header { name: "x-method", value: req.method }], body: echoed(req) }
+}
+
+struct Asked {
+    method: str
+    path: str
+    body: u8[]
+    chunked: bool
+    split: i64
+    expect: bool
+}
+
+fn random_bytes(mut r: rand.Rng, most: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, most) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn random_asked(mut r: rand.Rng, i: i64) -> Asked {
+    let method = rand.pick(mut r, ["GET", "POST", "PUT", "HEAD", "DELETE"]) ?? "GET"
+    let base = if rand.chance(mut r, 0.4) { "/stream" } else { "/p" }
+    let query = if rand.chance(mut r, 0.3) { "?q={i}" } else { "" }
+    Asked { method, path: "{base}{i}{query}", body: random_bytes(mut r, 300), chunked: rand.chance(mut r, 0.4), split: rand.between(mut r, 1, 40), expect: rand.chance(mut r, 0.2) }
+}
+
+fn framed_body(body: u8[], chunked: bool, split: i64) -> u8[] {
+    if !chunked {
+        return body
+    }
+    var out: u8[] = []
+    var at = 0
+    for at < body.len {
+        let end = math.min(at + split, body.len)
+        put_chunk(mut out, body[at..end])
+        at = end
+    }
+    text.append(mut out, last_chunk)
+    out
+}
+
+fn request_bytes(c: Asked, last: bool) -> u8[] {
+    var out = bytes("{c.method} {c.path} HTTP/1.1\r\nhost: t\r\n")
+    if last {
+        text.append(mut out, "connection: close\r\n")
+    }
+    if c.expect {
+        text.append(mut out, "expect: 100-continue\r\n")
+    }
+    if c.chunked {
+        text.append(mut out, "transfer-encoding: chunked\r\n")
+    } else if c.body.len > 0 {
+        text.append(mut out, "content-length: {c.body.len}\r\n")
+    }
+    text.append(mut out, "\r\n")
+    io.append(mut out, framed_body(c.body, c.chunked, c.split))
+    out
+}
+
+fn served(input: u8[], piece: i64, limits: Limits, handler: fn(Request) -> Response) -> u8[] {
+    let tape = tape_of(input, piece)
+    serve_stream_with(tape_stream(tape), limits, handler) or {}
+    tape.output
+}
+
+fn echo_of(c: Asked) -> u8[] {
+    if c.method == "HEAD" {
+        return []
+    }
+    var out = bytes("{c.method} {c.path} {c.body.len}:")
+    io.append(mut out, c.body)
+    out
+}
+
+struct Session {
+    calls: Asked[]
+    piece: i64
+}
+
+fn random_session(mut r: rand.Rng) -> Session {
+    var calls: Asked[] = []
+    for i in 0..rand.between(mut r, 1, 6) {
+        calls.push(random_asked(mut r, i))
+    }
+    let last = calls.len - 1
+    calls[last].path = "/p{last}"
+    Session { calls, piece: rand.pick(mut r, [1, 5, 64, 100000]) ?? 64 }
+}
+
+fn session_input(calls: Asked[]) -> u8[] {
+    var input: u8[] = []
+    for i, c in calls {
+        io.append(mut input, request_bytes(c, i == calls.len - 1))
+    }
+    input
+}
+
+fn test_pipelined_requests_are_answered_in_order_whether_whole_or_streamed(t: *testing.T) {
+    let _ = t.check_property(300, 141, random_session, fn(s: Session) -> bool {
+        let r = io.bytes_reader(served(session_input(s.calls), s.piece, Limits {}, echo))
+        for c in s.calls {
+            let resp = read_response(r, c.method) or return false
+            let streamed = text.starts_with(c.path, "/stream") && c.method != "HEAD"
+            if resp.status != 200 || !slices.equal(resp.body, echo_of(c)) || chunked(resp.headers) != streamed {
+                return false
+            }
+        }
+        io.buffered(r) == 0
+    })
+}
+
+struct Sized {
+    limit: i64
+    size: i64
+    chunked: bool
+    split: i64
+    piece: i64
+}
+
+fn random_sized(mut r: rand.Rng, base: i64) -> Sized {
+    let limit = rand.between(mut r, 0, 3000)
+    let size = math.max(0, base + limit + rand.between(mut r, -40, 40))
+    Sized { limit, size, chunked: rand.chance(mut r, 0.5), split: rand.between(mut r, 1, 5000), piece: rand.between(mut r, 1, 20000) }
+}
+
+fn upload_of(s: Sized) -> Asked {
+    var body: u8[] = []
+    for i in 0..s.size {
+        body.push(u8(i % 251))
+    }
+    Asked { method: "POST", path: "/u", body, chunked: s.chunked, split: s.split, expect: false }
+}
+
+fn upload_then_close(s: Sized) -> u8[] {
+    let upload = upload_of(s)
+    let after = Asked { method: "GET", path: "/after", body: [], chunked: false, split: 1, expect: false }
+    session_input([upload, after])
+}
+
+fn answered_or_refused(output: u8[], s: Sized, over: bool, refusal: i64) -> bool {
+    let r = io.bytes_reader(output)
+    let first = read_response(r, "POST") or return false
+    if over {
+        return first.status == refusal && header.get(first.headers, "connection") == "close" && io.buffered(r) == 0
+    }
+    let second = read_response(r, "GET") or return false
+    first.status == 200 && slices.equal(first.body, echo_of(upload_of(s))) && second.status == 200 && io.buffered(r) == 0
+}
+
+fn test_a_body_within_max_body_is_served_and_one_over_it_gets_413(t: *testing.T) {
+    let _ = t.check_property(300, 142, fn(mut r: rand.Rng) -> Sized { random_sized(mut r, 0) }, fn(s: Sized) -> bool {
+        let output = served(upload_then_close(s), s.piece, Limits { max_body: s.limit }, echo)
+        answered_or_refused(output, s, s.size > s.limit, 413)
+    })
+}
+
+fn test_a_body_within_max_bodies_past_the_allowance_is_served_and_one_past_it_gets_503(t: *testing.T) {
+    let _ = t.check_property(60, 143, fn(mut r: rand.Rng) -> Sized { random_sized(mut r, body_allowance) }, fn(s: Sized) -> bool {
+        let output = served(upload_then_close(s), s.piece, Limits { max_bodies: s.limit }, echo)
+        answered_or_refused(output, s, s.size - body_allowance > s.limit, 503)
+    })
+}
+
+fn well_formed_responses(output: u8[]) -> bool {
+    let r = io.bytes_reader(output)
+    for io.buffered(r) > 0 {
+        let status = parse_status_line(io.read_line(r) or return false) or return false
+        let headers = read_headers(r, max_response_head) or return false
+        if status == 100 {
+            continue
+        }
+        if !slices.contains([200, 400, 413, 503, 505], status) {
+            return false
+        }
+        let method = header.get(headers, "x-method") ?? "GET"
+        let shape = body_framing(method, status, headers) or return false
+        let _ = read_body(framing_of(r, shape), none) or return false
+    }
+    true
+}
+
+fn test_any_request_bytes_are_answered_with_whole_responses_or_nothing(t: *testing.T) {
+    let seeds = [
+        session_input([Asked { method: "POST", path: "/a", body: bytes("hello"), chunked: true, split: 2, expect: true }]),
+        session_input([Asked { method: "GET", path: "/b", body: bytes("xy"), chunked: false, split: 1, expect: false }, Asked { method: "HEAD", path: "/c", body: [], chunked: false, split: 1, expect: false }]),
+    ]
+    let _ = t.check_bytes(1500, 144, 200, seeds, fn(data: u8[]) -> bool { well_formed_responses(served(data, 7, Limits { max_body: 64 }, plain_echo)) })
+}

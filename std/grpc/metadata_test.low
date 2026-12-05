@@ -1,0 +1,218 @@
+import std/header
+import std/rand
+import std/slices
+import std/testing
+import std/text
+
+enum Edit {
+    Add(key: str, value: str)
+    AddBin(key: str, value: u8[])
+    Set(key: str, value: str)
+    Remove(key: str)
+}
+
+fn random_key(mut r: rand.Rng) -> str {
+    let pieces = ["a", "B", "k", "x-", "-bin", "grpc-", "te", ":p", "host", "7", "_", ".", "é", " ", "content-type", "-BIN", "upgrade", "=", "keep-alive"]
+    var out = ""
+    for _ in 0..rand.between(mut r, 0, 3) {
+        out = "{out}{rand.pick(mut r, pieces) ?? "a"}"
+    }
+    out
+}
+
+fn random_value(mut r: rand.Rng) -> str {
+    let pieces = ["v", " ", "a b", "~", "\t", "\u{7f}", "é", ",", "%", "x"]
+    var out = ""
+    for _ in 0..rand.between(mut r, 0, 4) {
+        out = "{out}{rand.pick(mut r, pieces) ?? "v"}"
+    }
+    out
+}
+
+fn random_bytes(mut r: rand.Rng) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, 12) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn random_edit(mut r: rand.Rng) -> Edit {
+    match rand.below(mut r, 4) {
+        0 => Edit.Add(random_key(mut r), random_value(mut r))
+        1 => Edit.AddBin(random_key(mut r), random_bytes(mut r))
+        2 => {
+            let key = random_key(mut r)
+            let value = random_value(mut r)
+            if refusal(key, false, value) == none { Edit.Set(key, value) } else { Edit.Add(key, value) }
+        }
+        _ => Edit.Remove(random_key(mut r))
+    }
+}
+
+fn owned_by_protocol(name: str) -> bool {
+    let fixed = ["content-type", "te", "content-length", "host", "connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection"]
+    text.starts_with(name, ":") || text.starts_with(name, "grpc-") || slices.contains(fixed, name)
+}
+
+fn plain_key(name: str) -> bool {
+    var ok = name.len > 0
+    for i in 0..name.len {
+        let c = name[i]
+        ok = ok && (text.index_byte("abcdefghijklmnopqrstuvwxyz0123456789-_.", c) >= 0)
+    }
+    ok
+}
+
+fn printable(value: str) -> bool {
+    var ok = !text.starts_with(value, " ") && !text.ends_with(value, " ")
+    for i in 0..value.len {
+        ok = ok && value[i] >= 0x20 && value[i] < 0x7F
+    }
+    ok
+}
+
+fn refusal(key: str, binary: bool, value: str) -> MetadataError? {
+    let name = text.lower(key)
+    if owned_by_protocol(name) {
+        return MetadataError.ReservedKey(name)
+    }
+    if !plain_key(name) {
+        return MetadataError.InvalidKey(name)
+    }
+    if text.ends_with(name, "-bin") != binary {
+        return MetadataError.WrongKind(name)
+    }
+    if !binary && !printable(value) {
+        return MetadataError.InvalidValue(name)
+    }
+    none
+}
+
+struct Pairing {
+    key: str
+    value: u8[]
+}
+
+fn without(model: Pairing[], name: str) -> Pairing[] {
+    slices.filter(model, fn(p) { p.key != name })
+}
+
+fn applied(mut m: Metadata, model: Pairing[], e: Edit) -> Pairing[] ! MetadataError {
+    match e {
+        Add(key, value) => {
+            add(mut m, key, value)?
+            slices.concat(model, [Pairing { key: text.lower(key), value: bytes(value) }])
+        }
+        AddBin(key, value) => {
+            add_bin(mut m, key, value)?
+            slices.concat(model, [Pairing { key: text.lower(key), value }])
+        }
+        Set(key, value) => {
+            set(mut m, key, value)?
+            slices.concat(without(model, text.lower(key)), [Pairing { key: text.lower(key), value: bytes(value) }])
+        }
+        Remove(key) => {
+            remove(mut m, key)
+            without(model, text.lower(key))
+        }
+    }
+}
+
+fn expected_refusal(e: Edit) -> MetadataError? {
+    match e {
+        Add(key, value) => refusal(key, false, value)
+        AddBin(key, _) => refusal(key, true, "")
+        Set(key, value) => refusal(key, false, value)
+        Remove(_) => none
+    }
+}
+
+fn agrees(m: Metadata, model: Pairing[]) -> bool {
+    if m.entries.len != model.len || count(m) != model.len {
+        return false
+    }
+    var distinct: str[] = []
+    for i, p in model {
+        if m.entries[i].key != p.key || !slices.equal(m.entries[i].value, p.value) {
+            return false
+        }
+        if !slices.contains(distinct, p.key) {
+            distinct.push(p.key)
+        }
+    }
+    slices.all(distinct, fn(k) {
+        let held = slices.filter(model, fn(p) { p.key == k })
+        let upper = text.upper(k)
+        let texts = slices.map(held, fn(p: Pairing) -> str { str(p.value) })
+        slices.equal(values(m, upper), texts) && get(m, upper) == texts[0] && slices.equal(get_bin(m, k) ?? [], held[0].value) && values_bin(m, k).len == held.len
+    }) && slices.equal(keys(m), distinct) && get(m, "absent") == none && get_bin(m, "absent-bin") == none
+}
+
+fn test_metadata_follows_a_list_of_entries_and_refuses_what_the_protocol_forbids(t: *testing.T) {
+    let _ = t.check_commands(1000, 61, 25, random_edit, fn(edits: Edit[]) -> bool {
+        var m = Metadata {}
+        var model: Pairing[] = []
+        for e in edits {
+            let want = expected_refusal(e)
+            let next = applied(mut m, model, e) catch {
+                err => {
+                    if want != err {
+                        return false
+                    }
+                    continue
+                }
+            }
+            if want != none {
+                return false
+            }
+            model = next
+            if !agrees(m, model) {
+                return false
+            }
+        }
+        true
+    })
+}
+
+fn valid_metadata(mut r: rand.Rng) -> Metadata {
+    var m = Metadata {}
+    for _ in 0..rand.between(mut r, 0, 8) {
+        let key = rand.pick(mut r, ["a", "b-c", "x.y_z", "d-bin", "e-bin"]) ?? "a"
+        if text.ends_with(key, "-bin") {
+            add_bin(mut m, key, random_bytes(mut r)) or {}
+        } else {
+            add(mut m, key, random_value(mut r)) or {}
+        }
+    }
+    m
+}
+
+fn test_metadata_read_from_its_headers_is_the_metadata(t: *testing.T) {
+    let _ = t.check_property(1000, 62, valid_metadata, fn(m: Metadata) -> bool {
+        let fields = to_headers(m)
+        let back = from_headers(fields)
+        let names_lowered = slices.all(fields, fn(h) { h.name == text.lower(h.name) })
+        back.entries.len == m.entries.len && names_lowered && slices.all(slices.zip(back.entries, m.entries), fn(p) { p.first.key == p.second.key && slices.equal(p.first.value, p.second.value) })
+    })
+}
+
+fn test_headers_the_protocol_owns_never_become_metadata(t: *testing.T) {
+    let gen = fn(mut r: rand.Rng) -> header.Header[] {
+        var out: header.Header[] = []
+        for _ in 0..rand.between(mut r, 0, 6) {
+            out.push(header.Header { name: random_key(mut r), value: random_value(mut r) })
+        }
+        out
+    }
+    let _ = t.check_property(2000, 63, gen, fn(fields: header.Header[]) -> bool {
+        let m = from_headers(fields)
+        let kept = slices.filter(fields, fn(h) {
+            let name = text.lower(h.name)
+            !owned_by_protocol(name) && plain_key(name) && !text.ends_with(name, "-bin")
+        })
+        let ascii = slices.filter(m.entries, fn(e) { !text.ends_with(e.key, "-bin") })
+        let merged = merge(m, m)
+        ascii.len == kept.len && slices.all(slices.zip(ascii, kept), fn(p) { p.first.key == text.lower(p.second.name) && str(p.first.value) == p.second.value }) && slices.all(m.entries, fn(e) { !owned_by_protocol(e.key) }) && count(merged) == 2 * count(m)
+    })
+}
