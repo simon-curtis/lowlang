@@ -1,0 +1,310 @@
+import diag
+import std/atomic
+import std/slices
+import std/sync
+
+/// What became of a mutant.
+pub enum Class {
+    Killed = 0
+    Survived = 1
+    TimedOut = 2
+    NoBuild = 3
+}
+
+/// The end of one test's run: `NotRun` is a test whose process could not start.
+pub enum Verdict {
+    Passed
+    Failed
+    TimedOut
+    NotRun
+}
+
+/// A source file of a module: `name` is the path the compiler reads it under, `shown` the path reports print.
+pub struct Source {
+    pub name: str
+    pub shown: str
+    pub text: str
+    pub privileged: bool = false
+}
+
+pub struct Module {
+    pub label: str
+    pub sources: []Source
+}
+
+/// The text of one source file that a build reads in place of the file.
+pub struct Edit {
+    pub name: str
+    pub text: str
+}
+
+/// A test program, or the message of the build that failed. `digest` names the program's bytes.
+pub struct Built {
+    pub binary: str = ""
+    pub digest: str = ""
+    pub message: str = ""
+}
+
+pub struct Ran {
+    pub verdict: Verdict
+    pub elapsed_ms: i64
+    pub detail: str = ""
+}
+
+/// How a module's tests are built, listed and run. `build` names its program after `number`, which no other build of the run shares.
+pub struct Harness {
+    pub build: fn(Module, Edit?, i64) -> Built
+    pub tests: fn(Module, Built) -> []str ! Failure
+    pub run: fn(Module, Built, str, i64) -> Ran
+    pub discard: fn(Built)
+}
+
+pub enum Failure {
+    Failed(message: str)
+}
+
+pub struct Config {
+    pub modules: []Module
+    pub count: i64
+    pub seed: i64
+    pub jobs: i64
+    /// The milliseconds a mutant's test may always take; a test may also take ten times its unchanged run.
+    pub floor_ms: i64
+    /// The milliseconds an unchanged test may take, 0 for no limit.
+    pub baseline_ms: i64
+    pub harness: Harness
+    pub note: fn(str)
+}
+
+pub struct Mutant {
+    pub site: Site
+    pub shown: str
+    pub source_line: str
+    pub class: Class = Class.NoBuild
+    pub same_program: bool = false
+}
+
+/// The outcome of one module: `failure` is set when its unchanged tests do not build or do not pass, and then no mutant runs.
+pub struct Outcome {
+    pub label: str
+    pub failure: str? = none
+    pub sites: i64 = 0
+    pub mutants: []*Mutant = []
+}
+
+const timeout_factor = 10
+
+struct Test {
+    name: str
+    limit_ms: i64
+    kills: atomic.Int
+}
+
+struct Plan {
+    config: Config
+    module: Module
+    baseline: Built
+    tests: []*Test
+    turn: sync.Mutex
+    next: atomic.Int
+    numbers: atomic.Int
+    mutants: []*Mutant
+    texts: [str: str]
+    unrun: str? = none
+}
+
+/// Runs the mutants of every module of `config` and returns the outcome of each, in the order of `config.modules`.
+pub fn run(config: Config) -> []Outcome {
+    var outcomes: []Outcome = []
+    let numbers = atomic.int(0)
+    for m in config.modules {
+        outcomes.push(run_module(config, m, numbers))
+    }
+    outcomes
+}
+
+fn run_module(config: Config, m: Module, numbers: atomic.Int) -> Outcome {
+    var outcome = Outcome { label: m.label }
+    let all = module_sites(m) catch {
+        e => {
+            outcome.failure = diag.message(e)
+            return outcome
+        }
+    }
+    outcome.sites = all.len
+    let picked = pick(all, config.count, config.seed)
+    let plan = plan_module(config, m, numbers, picked) catch {
+        Failed(message) => {
+            outcome.failure = message
+            return outcome
+        }
+    }
+    let note = config.note
+    note("{m.label}: {plan.mutants.len} of {all.len} mutants")
+    run_plan(plan)
+    plan.discard(plan.baseline)
+    match plan.unrun {
+        some(message) => {
+            outcome.failure = message
+        }
+        none => {
+            outcome.mutants = plan.mutants
+        }
+    }
+    outcome
+}
+
+fn module_sites(m: Module) -> []Site ! diag.Error {
+    var all: []Site = []
+    for source in m.sources {
+        let found = sites(source.name, source.text, source.privileged)?
+        for site in found {
+            all.push(site)
+        }
+    }
+    all
+}
+
+fn plan_module(config: Config, m: Module, numbers: atomic.Int, picked: []Site) -> *Plan ! Failure {
+    let build = config.harness.build
+    let baseline = build(m, none, atomic.add_int(numbers, 1))
+    if baseline.binary == "" {
+        fail Failure.Failed("the unchanged tests do not build: {baseline.message}")
+    }
+    let list = config.harness.tests
+    let names = list(m, baseline)?
+    if names.len == 0 {
+        fail Failure.Failed("{m.label} has no tests")
+    }
+    let tests = timed_tests(config, m, baseline, names)?
+    let texts: [str: str] = [:]
+    let shown: [str: str] = [:]
+    for source in m.sources {
+        texts[source.name] = source.text
+        shown[source.name] = source.shown
+    }
+    var mutants: []*Mutant = []
+    for site in picked {
+        let text = texts[site.file] ?? ""
+        mutants.push(new(Mutant { site, shown: shown[site.file] ?? site.file, source_line: line_of(text, site.start) }))
+    }
+    new(Plan { config, module: m, baseline, tests, turn: sync.mutex(), next: atomic.int(0), numbers, mutants, texts })
+}
+
+fn timed_tests(config: Config, m: Module, baseline: Built, names: []str) -> []*Test ! Failure {
+    let run_test = config.harness.run
+    var tests: []*Test = []
+    for name in names {
+        let ran = run_test(m, baseline, name, config.baseline_ms)
+        if ran.verdict != Verdict.Passed {
+            fail Failure.Failed("the unchanged test {name} does not pass: {ran.detail}")
+        }
+        let limit_ms = if ran.elapsed_ms * timeout_factor > config.floor_ms { ran.elapsed_ms * timeout_factor } else { config.floor_ms }
+        tests.push(new(Test { name, limit_ms, kills: atomic.int(0) }))
+    }
+    tests
+}
+
+fn line_of(text: str, at: i64) -> str {
+    var start = at
+    for start > 0 && text[start - 1] != '\n' {
+        start -= 1
+    }
+    var end = at
+    for end < text.len && text[end] != '\n' {
+        end += 1
+    }
+    text[start..end]
+}
+
+fn run_plan(plan: *Plan) {
+    var workers = plan.config.jobs
+    if plan.mutants.len < workers {
+        workers = plan.mutants.len
+    }
+    let done = sync.wait_group()
+    sync.add(done, workers)
+    for _ in 0..workers {
+        spawn work(plan, done)
+    }
+    sync.wait(done)
+}
+
+fn work(plan: *Plan, done: sync.WaitGroup) {
+    for {
+        let at = atomic.add_int(plan.next, 1) - 1
+        if at >= plan.mutants.len {
+            break
+        }
+        plan.classify(plan.mutants[at])
+    }
+    sync.done(done)
+}
+
+fn classify(plan: *Plan, mutant: *Mutant) {
+    let source = plan.texts[mutant.site.file] ?? ""
+    let edit = Edit { name: mutant.site.file, text: apply(source, mutant.site) }
+    let build = plan.config.harness.build
+    let built = build(plan.module, edit, atomic.add_int(plan.numbers, 1))
+    if built.binary == "" {
+        mutant.class = Class.NoBuild
+        return
+    }
+    defer plan.discard(built)
+    if built.digest != "" && built.digest == plan.baseline.digest {
+        mutant.class = Class.Survived
+        mutant.same_program = true
+        return
+    }
+    mutant.class = Class.Survived
+    let run_test = plan.config.harness.run
+    for test in plan.killers_first() {
+        let ran = run_test(plan.module, built, test.name, test.limit_ms)
+        match ran.verdict {
+            Passed => {}
+            Failed => {
+                mutant.class = Class.Killed
+                let _ = atomic.add_int(test.kills, 1)
+                return
+            }
+            TimedOut => {
+                mutant.class = Class.TimedOut
+            }
+            NotRun => {
+                plan.record_unrun("the test {test.name} of a mutant could not run: {ran.detail}")
+                return
+            }
+        }
+    }
+}
+
+fn record_unrun(plan: *Plan, message: str) {
+    sync.lock(plan.turn)
+    if plan.unrun == none {
+        plan.unrun = message
+    }
+    sync.unlock(plan.turn)
+}
+
+fn discard(plan: *Plan, built: Built) {
+    let discard_program = plan.config.harness.discard
+    discard_program(built)
+}
+
+struct Ranked {
+    test: *Test
+    kills: i64
+}
+
+fn killers_first(plan: *Plan) -> []*Test {
+    var ranked: []Ranked = []
+    for test in plan.tests {
+        ranked.push(Ranked { test, kills: atomic.load_int(test.kills) })
+    }
+    slices.sort_stable_by(mut ranked, fn(a: Ranked, b: Ranked) -> bool { a.kills > b.kills })
+    var ordered: []*Test = []
+    for r in ranked {
+        ordered.push(r.test)
+    }
+    ordered
+}

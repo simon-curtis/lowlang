@@ -1,0 +1,227 @@
+import compiler
+import exec
+import mutate
+import target
+import std/file
+import std/io
+import std/os
+import std/path
+import std/text
+import std/time
+import std/time/duration
+
+const mutate_operands = "<module|dir/...>..."
+const default_seed = 1
+const default_floor_ms = 2000
+const mutant_errors = 1
+const first_start_wait_ms = 10
+const last_start_wait_ms = 1280
+
+const mutate_about = "Builds and runs the tests of each module once for every mutant, its source with one token changed, and reports the mutants the tests miss and the score, killed / (killed + survived), where timeout and no-build count for neither. A mutant swaps == and !=, < and <=, > and >=, && and ||, + and -, or true and false, turns * into + or an integer n into n+1, outside imports and const declarations, and modules are named as for low test."
+
+fn mutate_option_table() -> []Option {
+    [
+        Option { name: "count", hint: "n", help: "Mutants per module, chosen by the seed; 0 runs every one", fallback: "0" }
+        Option { name: "seed", hint: "n", help: "The seed that chooses the mutants", fallback: "{default_seed}" }
+        Option { name: "jobs", letter: "j", hint: "n", help: "Mutants built and tested at once", fallback: "{os.cpu_count()}" }
+        Option { name: "min", hint: "percent", help: "Exit with status 1 when a module scores below this" }
+        Option { name: "min-timeout", hint: "ms", help: "Milliseconds a mutant's test may always take before it times out; it may also take ten times its unchanged run", fallback: "{default_floor_ms}" }
+        Option { name: "floors", hint: "file", help: "Exit with status 1 when a module scores below its line of this file, one '<module> <percent>' per line in module order; a module with no line falls back to --min" }
+        Option { name: "write-floors", hint: "file", help: "Write each module's floor to this file: its score with one more surviving mutant, rounded down to one decimal" }
+        Option { name: "json", help: "Write every mutant and its class as one JSON document" }
+        config_option("release")
+    ]
+}
+
+struct Mutating {
+    selector: Selector
+    live: *Live
+    std: *compiler.Std
+    modules: [str: Module]
+}
+
+struct MutateOptions {
+    min: f64?
+    floors: mutate.Floors
+    write_floors: str?
+    count: i64
+    seed: i64
+    jobs: i64
+    floor_ms: i64
+    json: bool
+    config: Configuration
+}
+
+fn parse_mutate_options(p: Parsed) -> MutateOptions ! Error {
+    MutateOptions {
+        min: minimum_score(p)?
+        floors: floors_option(p)?
+        write_floors: given(p, "write-floors")
+        count: at_least(p, "count", 0, 0)?
+        seed: number_option(p, "seed", default_seed)?
+        jobs: at_least(p, "jobs", os.cpu_count(), 1)?
+        floor_ms: at_least(p, "min-timeout", default_floor_ms, 0)?
+        json: is_set(p, "json")
+        config: configuration(p)?
+    }
+}
+
+fn mutate_main(p: Parsed) ! Error {
+    let options = parse_mutate_options(p)?
+    let selector = host_selector(mutant_errors, options.config)?
+    let selected = select_modules(selector, p.operands)?
+    let dir = scratch_directory("low-mutate-")?
+    defer remove_directory(dir)
+    let disk = selector.disk
+    let live = new(Live { children: exec.children(), dir, tests: test_slots(disk.cache), builds: build_slots(disk.cache) })
+    watch_interrupts(live)
+    let host = new(Mutating { selector, live, std: compiler.new_std(), modules: [:] })
+    var modules: []mutate.Module = []
+    for m in selected {
+        modules.push(host.mutated_module(m)?)
+    }
+    let config = mutate.Config { modules, count: options.count, seed: options.seed, jobs: options.jobs, floor_ms: options.floor_ms, baseline_ms: default_timeout_ms, harness: host.harness(), note: note_stderr }
+    let outcomes = mutate.run(config)
+    let shown = if options.json { mutate.report_json(outcomes) } else { mutate.report_text(outcomes) }
+    write_all(1, bytes(shown))
+    match options.write_floors {
+        some(written) => file.write_text(written, mutate.written_floors(outcomes)) catch {
+            e => fail Error.Failed("low mutate: write {written}: {e}")
+        }
+        none => {}
+    }
+    var short = false
+    for o in outcomes {
+        short = short || o.failure != none
+        let message = mutate.shortfall(o, options.floors, options.min) ?? continue
+        note_stderr(message)
+        short = true
+    }
+    if short {
+        fail Exit(1)
+    }
+}
+
+fn floors_option(p: Parsed) -> mutate.Floors ! Error {
+    let named = given(p, "floors") ?? return mutate.no_floors()
+    let content = file.read_text(named) catch {
+        e => fail option_error(p.command, "floors", "cannot read {named}: {e}")
+    }
+    let floors = mutate.read_floors(content) catch {
+        Failed(message) => fail option_error(p.command, "floors", "{named}: {message}")
+    }
+    floors
+}
+
+fn minimum_score(p: Parsed) -> f64? ! Error {
+    let raw = given(p, "min") ?? return none
+    let percent = text.parse_float(raw) or fail invalid_value(p.command, "min", raw)
+    if percent < 0.0 || percent > 100.0 {
+        fail option_error(p.command, "min", "needs a percentage from 0 to 100")
+    }
+    some(percent)
+}
+
+fn mutated_module(host: *Mutating, m: Module) -> mutate.Module ! Error {
+    let s = host.selector
+    let place = if m.dir == "" { m.place } else { m.dir }
+    let found = compiler.module_sources(s.projects.docs, host.std, place, s.platform) catch {
+        e => fail Error.Failed("low mutate: {m.label}: {compiler.message(e)}")
+    }
+    var sources: []mutate.Source = []
+    for f in found {
+        sources.push(mutate.Source { name: f.name, shown: shown(s, f.name), text: f.text, privileged: compiler.is_std(place) })
+    }
+    s.fetch_project(m.place)?
+    host.modules[m.label] = m
+    mutate.Module { label: m.label, sources }
+}
+
+fn harness(host: *Mutating) -> mutate.Harness {
+    mutate.Harness {
+        build: fn(m: mutate.Module, edit: mutate.Edit?, number: i64) -> mutate.Built { host.build_mutant(m, edit, number) }
+        tests: fn(m: mutate.Module, built: mutate.Built) -> []str ! mutate.Failure { host.list_mutant(m, built)? }
+        run: fn(m: mutate.Module, built: mutate.Built, test: str, limit_ms: i64) -> mutate.Ran { host.run_mutant(m, built, test, limit_ms) }
+        discard: fn(built: mutate.Built) { file.remove(built.binary) or {} }
+    }
+}
+
+fn tested(host: *Mutating, m: mutate.Module) -> Module {
+    host.modules[m.label] ?? panic("module {m.label} was never selected")
+}
+
+fn build_mutant(host: *Mutating, m: mutate.Module, edit: mutate.Edit?, number: i64) -> mutate.Built {
+    let s = host.selector
+    let docs = compiler.overlay_copy(s.projects.docs)
+    match edit {
+        some(changed) => compiler.overlay_put(docs, changed.name, changed.text)
+        none => {}
+    }
+    let binary = path.join([host.live.dir, target.executable(s.platform, "mutant{number}")])
+    match host.compile_mutant(docs, tested(host, m), binary) {
+        some(message) => mutate.Built { message }
+        none => mutate.Built { binary, digest: digest_binary(binary) }
+    }
+}
+
+fn compile_mutant(host: *Mutating, docs: *compiler.Overlay, m: Module, binary: str) -> str? {
+    let s = host.selector
+    var request = s.tests_of(docs, m.place) catch {
+        e => return describe(e)
+    }
+    request.std = host.std
+    compile_program(host.live, request, binary, s.config.profile(s.platform, s.max_errors)) catch {
+        e => return describe(e)
+    }
+    none
+}
+
+fn list_mutant(host: *Mutating, m: mutate.Module, built: mutate.Built) -> []str ! mutate.Failure {
+    let held = new(Built { module: tested(host, m), state: BuildState.Ready, binary: built.binary, message: "", tests: [], jobs: [] })
+    let listed = list_names(host.live, held) catch {
+        e => fail mutate.Failure.Failed(describe(e))
+    }
+    listed
+}
+
+fn list_names(live: *Live, held: *Built) -> []str ! Error {
+    let output = list_output(live, held, default_timeout_ms)?
+    var names: []str = []
+    for listed in parse_listings(output)? {
+        names.push(listed.name)
+    }
+    names
+}
+
+fn run_mutant(host: *Mutating, m: mutate.Module, built: mutate.Built, test: str, limit_ms: i64) -> mutate.Ran {
+    let args = ["-one", test, "-timeout", "0"]
+    let ran = host.started_test(built.binary, tested(host, m).dir, args, limit_ms) catch {
+        e => return mutate.Ran { verdict: mutate.Verdict.NotRun, elapsed_ms: 0, detail: "{e}" }
+    }
+    let elapsed_ms = ran.elapsed_ns / 1000000
+    if ran.ending == exec.Ending.TimedOut {
+        return mutate.Ran { verdict: mutate.Verdict.TimedOut, elapsed_ms, detail: "timed out after {limit_ms}ms" }
+    }
+    match verdict_of(ran.exit) {
+        Passed => mutate.Ran { verdict: mutate.Verdict.Passed, elapsed_ms }
+        Skipped => mutate.Ran { verdict: mutate.Verdict.Passed, elapsed_ms }
+        _ => mutate.Ran { verdict: mutate.Verdict.Failed, elapsed_ms, detail: describe_exit(ran.exit) }
+    }
+}
+
+fn started_test(host: *Mutating, binary: str, dir: str, args: []str, limit_ms: i64) -> exec.Outcome ! io.Error {
+    var wait_ms = first_start_wait_ms
+    for wait_ms <= last_start_wait_ms {
+        match host.try_start(binary, dir, args, limit_ms) {
+            some(ran) => return ran
+            none => {}
+        }
+        time.sleep_for(duration.milliseconds(wait_ms))
+        wait_ms = wait_ms * 2
+    }
+    run_slotted(host.live, binary, dir, args, limit_ms)?
+}
+
+fn try_start(host: *Mutating, binary: str, dir: str, args: []str, limit_ms: i64) -> exec.Outcome? {
+    run_slotted(host.live, binary, dir, args, limit_ms) or return none
+}
