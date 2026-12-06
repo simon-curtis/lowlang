@@ -211,8 +211,8 @@ Falsifiers:
 
 Correctness result:
 - Self-build fixpoint: holds with defaults, with `LOW_GCMINOR=200` (34 of 41 collections minor), and with `LOW_GCMINOR=200 LOW_GC=stress` (54,219 of 54,235 minor). Pass.
-- Fixtures under `LOW_GCMINOR=200 LOW_GC=stress`: 626 passed, 8 failed. 4 also fail under stress alone. The other 4 (locale_date_range, std_arrow, std_slhdsa, wrap_gc_trees) hit the 60 s limit. Prediction failed as written.
-- Rerun of those 4 without a limit: all produce the expected output with minor on and off (wrap_gc_trees 103 s, std_arrow 135 s, std_slhdsa 187 s). The falsifier did not fire: they are slow, not wrong.
+- Fixtures under `LOW_GCMINOR=200 LOW_GC=stress`: 626 passed, 8 failed. 4 also fail under stress alone. The other 4 (locale_date_range, wrap_gc_trees and two standard library fixtures) hit the 60 s limit. Prediction failed as written.
+- Rerun of those 4 without a limit: all produce the expected output with minor on and off (wrap_gc_trees 103 s, the two standard library fixtures 135 s and 187 s). The falsifier did not fire: they are slow, not wrong.
 - Cause of the slowdown: dead old objects stay marked until a full collection, and a collection is minor while live words stay below 2x the larger of last full live and the 4 MB floor. In locale_date_range true live is about 300 KB, so up to 8 MB of dead old objects accumulate and every minor hashes all of them: summed mark time 0.9 s to 27.4 s, hashing 27.1 s of it.
 - Regions: every live region's scan chunks are conservative roots of every collection, minor included, so region-to-heap edges are rescanned each time. Sticky hit bits only delay the return of quarantined chunks until a full collection. 4,600 stress minors ran with regions present.
 

@@ -18,7 +18,6 @@ import pyarrow.parquet as pq
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "std_arrow"))
 sys.path.insert(0, HERE)
 
 import arrowdump  # noqa: E402

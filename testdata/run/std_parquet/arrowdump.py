@@ -1,8 +1,7 @@
-"""Formats pyarrow tables in the lines that main.low prints for std/arrow.
+"""Formats pyarrow schemas, batches and arrays in the lines that main.low prints.
 
 Everything here reads values through pyarrow's public scalar and type API, never through Low.
 """
-import gzip
 import hashlib
 import json
 import struct
@@ -225,47 +224,4 @@ def batch_lines(batch, digest=False):
     for i, f in enumerate(batch.schema):
         col = batch.column(i)
         out.append(f"  {f.name} {type_name(f.type)} {column_text(array_line(col), digest)}")
-    return out
-
-
-def table_lines(schema, batches, digest=False):
-    out = schema_lines(schema)
-    out.append(f"batches {len(batches)}")
-    for b in batches:
-        out.extend(batch_lines(b, digest))
-    return out
-
-
-def json_value(kind, unit, v):
-    if v is None:
-        return "null"
-    if kind == "duration":
-        return f"duration:{v}"
-    if unit == "YEAR_MONTH":
-        return f"interval:{v}"
-    return f"interval:{v['days']},{v['milliseconds']}"
-
-
-def json_interval_lines(path):
-    """Expected lines for the integration file generated_interval, from its JSON golden values (pyarrow cannot wrap its month and day-time interval arrays)."""
-    with gzip.open(path, "rt") as f:
-        doc = json.load(f)
-    names = {"SECOND": "s", "MILLISECOND": "ms", "MICROSECOND": "us", "NANOSECOND": "ns"}
-    fields = doc["schema"]["fields"]
-    out = ["schema"]
-    types = []
-    for f in fields:
-        t = f["type"]
-        if t["name"] == "duration":
-            types.append(f"duration[{names[t['unit']]}]")
-        else:
-            types.append("month_interval" if t["unit"] == "YEAR_MONTH" else "day_time_interval")
-        out.append(f"  field {f['name']}: {types[-1]} {'nullable' if f['nullable'] else 'required'}")
-    out.append(f"batches {len(doc['batches'])}")
-    for b in doc["batches"]:
-        out.append(f"batch rows {b['count']}")
-        for i, c in enumerate(b["columns"]):
-            t = fields[i]["type"]
-            values = [json_value(t["name"], t.get("unit"), v if valid else None) for v, valid in zip(c["DATA"], c["VALIDITY"])]
-            out.append(f"  {c['name']} {types[i]} [{', '.join(values)}]")
     return out
