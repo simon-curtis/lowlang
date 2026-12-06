@@ -1046,7 +1046,7 @@ These functions take a `Handle`:
 | `tick` | Gives the `*Assoc` the time. |
 | `poll_transmit`, `poll_event`, `read` | The caller drains them. |
 | `next_timeout` | Says when `tick` is next due. |
-| `connect` | Sends the INIT. |
+| `connect` | Sends the INIT, retransmitting it up to 8 times. |
 | `send` | Queues one message on a stream with a `Delivery`. |
 | `reset_stream` | Asks the peer to restart a stream's sequence numbers. |
 | `shutdown`, `abort` | End the association. |
