@@ -56,6 +56,8 @@ These functions let a shell run each job in its own process group and hand it th
 
 `Launch.process_group` places the child in a group before the program runs, and `Launch.foreground` gives that group the terminal.
 
+On Windows a process group of `0` or more is a job object that holds the child and every process it starts. `kill_group` suspends the job for `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU`, and `SIGCONT` resumes it. A child with no foreground terminal starts a new console process group, so it ignores Ctrl-C.
+
 ### Error numbers
 
 | Function | Description |
@@ -3489,7 +3491,7 @@ A `Command` also takes these settings:
 - a `process_group` to start or join, as a job-control shell places each job. Unlike `group`, it does not end the child with the parent.
 - a `foreground` terminal, whose foreground process group becomes the child's group before the program runs
 
-On Windows, a `Session` other than `Same`, `Credentials`, a `root`, a `program_fd`, a `process_group` and a `foreground` fail with `Unsupported`.
+On Windows, a `Session` other than `Same`, `Credentials`, a `root` and a `program_fd` fail with `Unsupported`. A `process_group` there is a job object, and a child with no `foreground` ignores Ctrl-C.
 
 | Function | What it does |
 | --- | --- |

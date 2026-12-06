@@ -38,6 +38,11 @@ extern "kernel32" {
     fn CreateProcessW(application: ptr, command: ptr, process_attributes: ptr, thread_attributes: ptr, inherit: i32, flags: u32, environment: ptr, dir: ptr, mut startup: StartupInfo, mut info: ProcessInformation) -> i32
 }
 
+extern "ntdll" {
+    fn NtSuspendProcess(process: i64) -> i32
+    fn NtResumeProcess(process: i64) -> i32
+}
+
 extern "shell32" {
     fn CommandLineToArgvW(line: i64, mut count: i32) -> i64
 }
@@ -73,7 +78,10 @@ extern struct ProcessInformation {
 
 const infinite: u32 = 0xFFFFFFFF
 const terminated_code: u32 = 1
-const terminate_access: u32 = 0x101001
+const terminate_access: u32 = 0x101801
+const suspend_access: u32 = 0x800
+const process_id_list_class: i32 = 3
+const continue_signal = 18
 
 fn memory(address: i64, size: i64) -> ptr {
     __slice_ptr(__str_raw(address, size))
@@ -431,6 +439,10 @@ pub fn handler_installed(n: i64, handler: i64) -> bool {
     true
 }
 
+fn is_stop(signal: i64) -> bool {
+    signal >= 19 && signal <= 22
+}
+
 fn terminate(process: i64, signal: i64) ! io.Error {
     if WaitForSingleObject(process, 0) == 0 {
         fail NotFound
@@ -438,12 +450,75 @@ fn terminate(process: i64, signal: i64) ! io.Error {
     if signal == 0 {
         return
     }
+    if is_stop(signal) {
+        status_checked(NtSuspendProcess(process))?
+        return
+    }
+    if signal == continue_signal {
+        status_checked(NtResumeProcess(process))?
+        return
+    }
     checked(TerminateProcess(process, terminated_code))?
+}
+
+fn status_checked(status: i32) ! io.Error {
+    if status < 0 {
+        fail Os(i64(status))
+    }
+}
+
+/// The ids of the processes in the job object `job`.
+fn job_members(job: i64) -> i64[] ! io.Error {
+    var room = 64
+    for {
+        let buf = io.buffer(8 + 8 * room)
+        if QueryInformationJobObject(job, process_id_list_class, __slice_ptr(buf), u32(buf.len), null) != 0 {
+            let listed = i64(io.le32(buf, 4))
+            var out: i64[] = []
+            for i in 0..listed {
+                out.push(io.le64(buf, 8 + 8 * i))
+            }
+            return out
+        }
+        let e = last_error()
+        if i64(io.le32(buf, 0)) <= room {
+            fail e
+        }
+        room = i64(io.le32(buf, 0)) + 16
+    }
+}
+
+/// Suspends or resumes every process of the job object `job`, again until no process joins the job meanwhile.
+fn pause_job(job: i64, stop: bool) ! io.Error {
+    var done: i64[] = []
+    for {
+        var fresh = false
+        for pid in job_members(job)? {
+            if done.contains(pid) {
+                continue
+            }
+            fresh = true
+            done.push(pid)
+            let process = OpenProcess(suspend_access, 0, u32(pid))
+            if process == 0 {
+                continue
+            }
+            if stop {
+                NtSuspendProcess(process)
+            } else {
+                NtResumeProcess(process)
+            }
+            CloseHandle(process)
+        }
+        if !fresh {
+            return
+        }
+    }
 }
 
 /// Sends signal number `signal` to the process `pid`, or to the process group `-pid` when `pid` is negative.
 ///
-/// On Windows it fails with `NotFound` when the process has exited, including while another handle keeps its process object open.
+/// On Windows it fails with `NotFound` when the process has exited, including while another handle keeps its process object open. There `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` suspend the process, and `SIGCONT` resumes it. Any other signal but `0` ends it with status 1.
 pub fn kill(pid: i64, signal: i64) ! io.Error {
     let target = if pid < 0 { -pid } else { pid }
     let process = opened(OpenProcess(terminate_access, 0, u32(target)))?
@@ -458,12 +533,16 @@ pub fn kill(pid: i64, signal: i64) ! io.Error {
 
 /// Sends signal number `signal` to every process of the group that `fork_exec` started for the child `pid`.
 ///
-/// On Linux that is the process group `pid`, and `group` is not used. On Windows it is the job object `group`. The job object ends every process in it with status 1 for any signal other than `0`. The call fails with `NotConnected` once `group` is closed.
+/// On Linux that is the process group `pid`, and `group` is not used. On Windows it is the job object `group`. There `SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` suspend every process of the job, and `SIGCONT` resumes them. Any other signal but `0` ends every process with status 1. The call fails with `NotConnected` once `group` is closed.
 pub fn kill_group(group: FdHandle, pid: i64, signal: i64) ! io.Error {
     if signal == 0 {
         return
     }
     using lease = enter(group)?
+    if is_stop(signal) || signal == continue_signal {
+        pause_job(group.fd, is_stop(signal))?
+        return
+    }
     checked(TerminateJobObject(group.fd, terminated_code))?
 }
 
@@ -643,7 +722,7 @@ fn unshare(handles: i64[]) {
     }
 }
 
-fn create_process(path: str, argv: str[], envp: str[], dir: str, group: bool, windowless: bool, handles: i64[], shared_handles: i64[]) -> ProcessInformation ! io.Error {
+fn create_process(path: str, argv: str[], envp: str[], dir: str, suspended: bool, console_group: bool, windowless: bool, handles: i64[], shared_handles: i64[]) -> ProcessInformation ! io.Error {
     let application = wide(path)
     let command = command_line(argv)
     let environment = environment_block(envp)
@@ -669,9 +748,10 @@ fn create_process(path: str, argv: str[], envp: str[], dir: str, group: bool, wi
         input: handles[0], output: handles[1], error: handles[2], attributes: __slice_ptr(list),
     }
     var info = ProcessInformation { process: 0, thread: 0, pid: 0, tid: 0 }
-    let grouped: u32 = if group { 0x204 } else { 0 }
+    let paused: u32 = if suspended { 0x4 } else { 0 }
+    let grouped: u32 = if console_group { 0x200 } else { 0 }
     let hidden: u32 = if windowless { 0x8000000 } else { 0 }
-    let flags = 0x80400 | grouped | hidden
+    let flags = 0x80400 | paused | grouped | hidden
     let inherits: i32 = if inherited.len > 0 { 1 } else { 0 }
     let ok = CreateProcessW(__slice_ptr(application), __slice_ptr(command), null, null, inherits, flags, __slice_ptr(environment), directory_ptr, mut startup, mut info)
     let code = GetLastError()
@@ -683,14 +763,16 @@ fn create_process(path: str, argv: str[], envp: str[], dir: str, group: bool, wi
     info
 }
 
-fn join_group(info: ProcessInformation) -> i64 ! io.Error {
+fn join_group(info: ProcessInformation, ends_with_caller: bool) -> i64 ! io.Error {
     let job = opened(CreateJobObjectW(null, null))?
-    let limits = io.buffer(extended_limit_size)
-    io.set_le32(limits, 16, limit_kill_on_job_close)
-    if SetInformationJobObject(job, job_extended_limit_class, __slice_ptr(limits), u32(extended_limit_size)) == 0 {
-        let e = last_error()
-        CloseHandle(job)
-        fail e
+    if ends_with_caller {
+        let limits = io.buffer(extended_limit_size)
+        io.set_le32(limits, 16, limit_kill_on_job_close)
+        if SetInformationJobObject(job, job_extended_limit_class, __slice_ptr(limits), u32(extended_limit_size)) == 0 {
+            let e = last_error()
+            CloseHandle(job)
+            fail e
+        }
     }
     if AssignProcessToJobObject(job, info.process) == 0 {
         let e = last_error()
@@ -726,11 +808,13 @@ fn abandon(info: ProcessInformation) {
 ///
 /// A step that fails ends the child before the program runs. So the program never runs with the caller's credentials when the caller asked for others. The caller waits for the child to report on a pipe that closes when the program is executed. So the call parks the green thread until then.
 ///
-/// Fails with the system error when the pipe, the fork or, on Windows, the start fails. On Linux a failed step in the child comes back in `Spawned.failure`. The value is `Denied` when the caller may not take the credentials, or the error of `chroot`, `chdir`, `execve` or `execveat`. On Windows `Spawned.failure` is always `none`. On Windows a `Session` other than `Same`, an identity, a root, a program descriptor, a process group or a foreground terminal fails with `Unsupported`.
+/// Fails with the system error when the pipe, the fork or, on Windows, the start fails. On Linux a failed step in the child comes back in `Spawned.failure`. The value is `Denied` when the caller may not take the credentials, or the error of `chroot`, `chdir`, `execve` or `execveat`. On Windows `Spawned.failure` is always `none`. On Windows a `Session` other than `Same`, an identity, a root or a program descriptor fails with `Unsupported`.
 pub fn fork_exec(l: Launch) -> Spawned ! io.Error {
-    if l.session != Session.Same || l.identity != none || l.root.len > 0 || l.program >= 0 || l.process_group >= 0 || l.foreground >= 0 {
+    if l.session != Session.Same || l.identity != none || l.root.len > 0 || l.program >= 0 {
         fail Unsupported
     }
+    let job = l.group || l.process_group >= 0
+    let console_group = l.group || (l.process_group >= 0 && l.foreground < 0)
     record("exec", l.path)
     var handles: i64[] = []
     for stream, fd in [l.stdin, l.stdout, l.stderr] {
@@ -743,7 +827,7 @@ pub fn fork_exec(l: Launch) -> Spawned ! io.Error {
         handles.push(h)
     }
     let kept = shared(l.keep)
-    let info = create_process(l.path, l.argv, l.envp, l.dir, l.group, l.windowless, handles, kept) catch {
+    let info = create_process(l.path, l.argv, l.envp, l.dir, job, console_group, l.windowless, handles, kept) catch {
         e => {
             unshare(kept)
             close_all(handles)
@@ -753,14 +837,14 @@ pub fn fork_exec(l: Launch) -> Spawned ! io.Error {
     unshare(kept)
     close_all(handles)
     var members = wrap(-1)
-    if l.group {
-        let job = join_group(info) catch {
+    if job {
+        let made = join_group(info, l.group) catch {
             e => {
                 abandon(info)
                 fail e
             }
         }
-        members = wrap(job)
+        members = wrap(made)
     }
     CloseHandle(info.thread)
     Spawned { pid: i64(info.pid), pidfd: wrap(info.process), group: members, failure: none }
