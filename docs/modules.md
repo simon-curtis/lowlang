@@ -2319,8 +2319,6 @@ The context string is at most 255 bytes. WOTS+, XMSS, the hypertree and FORS are
 
 Secret seeds only enter hash inputs, so signing branches on no secret and indexes no table with one. An `s` set signs in a few seconds and key generation costs a full top-layer tree.
 
-Its fixtures hold NIST ACVP key generation, signature generation and signature verification vectors and vectors generated with OpenSSL.
-
 ## std/crypto/falcon
 
 `std/crypto/falcon` does not implement FIPS 206, whose hashing and encodings may differ.
@@ -3929,14 +3927,7 @@ The module follows `include.path` up to ten deep. It reads a relative path from 
 
 So an exported tree always holds the bytes that the commit holds.
 
-`testdata/git` holds what `testdata/git/make.sh` writes with git:
-
-- a pack with offset deltas
-- a thin pack whose reference deltas have their bases in the first pack
-- a `packed-refs` file
-- the objects, references and revisions that git lists for them
-
-`git_test.low` indexes both packs and requires the same listings. Some tests compare written objects with `git fsck` and `git write-tree`. Other tests compare `export` with `git archive`. These tests skip when `git` is not available. `testdata/windows/git_system_config.low` lays out Git for Windows installs and checks which system file `user_config` reads for each.
+`git_test.low` builds random histories with `git fast-import` and writes a pack and a thin pack of them with git. It requires every object, reference and revision to read back as git lists them. Other tests compare written objects with `git fsck` and `git write-tree`, `export` with `git archive`, and configuration with `git config`. They also check `discover`, damaged packs and indexes, and the reference names git accepts. These tests skip when `git` is not available. `testdata/windows/git_system_config.low` lays out Git for Windows installs and checks which system file `user_config` reads for each.
 
 ## std/git/remote
 
@@ -3960,7 +3951,7 @@ TLS checks the server against the system roots.
 
 `http_handler` serves a repository to Git clients over smart HTTP. It answers `GET info/refs?service=git-upload-pack` and `POST git-upload-pack` with protocol version 2 under any path prefix. It answers a fetch with every object that the wanted ids reach but the haves of the client and their root trees do not reach. It stores each object whole.
 
-`remote_test.low` fetches from `http_handler` over HTTP, clones from it with `git clone`, and fetches from `git daemon` over `git://`. The last two tests skip when `git` is not available.
+`remote_test.low` checks pkt-line framing and side-band packets against models, and the parsing of SSH locations, `insteadOf` rules and SSH host configuration. One test runs random fetches over HTTP from `http_handler`, over `git://` from `git daemon`, and from a local path. It also clones from `http_handler` with `git clone`. Every result must follow the source repository. That test skips when `git` is not available.
 
 ## std/testing
 
@@ -4002,7 +3993,17 @@ The ten checks from `equal` to `close_to` record a failure and return nothing, s
 
 `-inputs <file>` with `-one` creates the file and starts `sys.record_inputs` on it just before the test runs. So the log does not hold the runner's own reads. A file that cannot be created leaves the test running without a log.
 
-The module also has `bench`, `bench_for` and `blackhole`. `golden` rewrites its file when `Settings.update_golden` is set, and `-update` sets it. `check_property`, `check_shrunk` and `check_ints` print the seed of a failing run. `check_shrunk` shrinks the input with the function you pass, and `check_ints` shrinks integers. `check_property` does not shrink.
+The module also has `bench`, `bench_for` and `blackhole`. `golden` rewrites its file when `Settings.update_golden` is set, and `-update` sets it.
+
+The property checks draw their inputs from a generator seeded by the `seed` you pass. A `seed` of `0` picks one from the clock. Each check prints the seed of a failing run:
+
+- `check_property` checks a property and does not shrink the input.
+- `check_shrunk` shrinks a failing input with the function you pass.
+- `check_ints` draws integers from a range and shrinks them with `shrink_int`.
+- `check_commands` applies a sequence of commands to a subject and its model. It shrinks a failing sequence with `shrink_slice`.
+- `check_bytes` starts each input from one of the byte strings in `seeds` and makes up to eight random edits. It shrinks a failing input with `shrink_slice`.
+
+`shrink_slice` returns the first half of a slice, its second half, and up to 64 copies that each leave out one element.
 
 ## std/arrow
 
