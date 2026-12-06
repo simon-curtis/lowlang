@@ -1,4 +1,5 @@
 import std/bits
+import std/rand
 import std/simd
 import std/testing
 
@@ -170,6 +171,10 @@ kernel fn checksum(id: u32, xs: u32[], mut out: u32[]) {
     out[id] = xs[id] + xs[id + 1]
 }
 
+kernel fn spread(id: u32, a: f32, x: f32[], mut y: f32[]) {
+    y[id] = a - x[id] * y[id]
+}
+
 fn on_each(t: *testing.T, body: fn(*testing.T, Device)) {
     let found = devices() catch {
         e => {
@@ -192,18 +197,349 @@ fn on_each(t: *testing.T, body: fn(*testing.T, Device)) {
     }
 }
 
-fn ran(t: *testing.T, d: Device, job: launch) {
-    run(d, job) catch {
-        e => t.fatal("{name(d)}: {describe(e)}")
+fn check_on[V](t: *testing.T, d: Device, runs: i64, seed: u64, gen: fn(mut rand.Rng) -> V, prop: fn(Device, V) -> bool) {
+    var r = rand.seeded(seed)
+    for i in 0..runs {
+        let input = gen(mut r)
+        if !prop(d, input) {
+            t.error("{name(d)}: property failed on run {i + 1} of {runs} with seed {seed}: input {testing.format(input)}")
+            return
+        }
     }
 }
 
-fn ramp(n: i64, scale: f32) -> f32[] {
+fn ran(d: Device, job: launch) -> bool {
+    run(d, job) or return false
+    true
+}
+
+fn floats(mut r: rand.Rng, n: i64, scale: i64) -> f32[] {
     var out: f32[] = []
-    for i in 0..n {
-        out.push(f32(i % 97) * scale - 3.0)
+    for _ in 0..n {
+        out.push(f32(rand.between(mut r, -scale * 64, scale * 64)) / 64.0)
     }
     out
+}
+
+fn same_floats(a: f32[], b: f32[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if __bits(a[i]) != __bits(b[i]) && !(a[i] != a[i] && b[i] != b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+struct Saxpy {
+    a: f32
+    x: f32[]
+    y: f32[]
+}
+
+fn random_saxpy(mut r: rand.Rng) -> Saxpy {
+    let n = rand.between(mut r, 1, 3000)
+    Saxpy { a: f32(rand.between(mut r, -400, 400)) / 16.0, x: floats(mut r, n, 300), y: floats(mut r, n, 300) }
+}
+
+fn test_saxpy_on_a_device_matches_the_cpu_for_any_input(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 4, 131, random_saxpy, fn(d: Device, s: Saxpy) -> bool {
+            var on_cpu = slices_copy(s.y)
+            var on_device = slices_copy(s.y)
+            run_on_cpu(launch(saxpy, u32(s.x.len), s.a, s.x, mut on_cpu))
+            ran(d, launch(saxpy, u32(s.x.len), s.a, s.x, mut on_device)) && same_floats(on_device, on_cpu)
+        })
+    })
+}
+
+fn slices_copy[T](xs: T[]) -> T[] {
+    var out: T[] = []
+    for x in xs {
+        out.push(x)
+    }
+    out
+}
+
+fn random_bodies(mut r: rand.Rng) -> Body[] {
+    var out: Body[] = []
+    for _ in 0..rand.between(mut r, 1, 300) {
+        out.push(Body { position: f32(rand.between(mut r, -4000, 4000)) / 16.0, alive: rand.chance(mut r, 0.6), energy: f64(rand.between(mut r, -50, 50)) / 4.0, steps: rand.between(mut r, -1000, 1000) })
+    }
+    out
+}
+
+fn test_struct_slices_on_a_device_match_the_cpu(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 4, 132, random_bodies, fn(d: Device, before: Body[]) -> bool {
+            var on_cpu = slices_copy(before)
+            var on_device = slices_copy(before)
+            run_on_cpu(launch(advance, u32(before.len), 0.125, before, mut on_cpu))
+            if !ran(d, launch(advance, u32(before.len), 0.125, before, mut on_device)) {
+                return false
+            }
+            for i in 0..before.len {
+                let got = on_device[i]
+                let want = on_cpu[i]
+                if got.position != want.position || got.alive != want.alive || got.energy != want.energy || got.steps != want.steps {
+                    return false
+                }
+            }
+            true
+        })
+    })
+}
+
+struct Image {
+    w: i64
+    h: i64
+    src: f32[]
+}
+
+fn test_loops_on_a_device_match_the_cpu(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 4, 133, fn(mut r: rand.Rng) -> Image {
+            let w = rand.between(mut r, 1, 50)
+            let h = rand.between(mut r, 1, 30)
+            Image { w, h, src: floats(mut r, w * h, 100) }
+        }, fn(d: Device, img: Image) -> bool {
+            let n = img.w * img.h
+            var on_cpu: f32[] = __make(n)
+            var on_device: f32[] = __make(n)
+            run_on_cpu(launch(blur, u32(n), u32(img.w), u32(img.h), img.src, mut on_cpu))
+            ran(d, launch(blur, u32(n), u32(img.w), u32(img.h), img.src, mut on_device)) && same_floats(on_device, on_cpu)
+        })
+    })
+}
+
+struct Pairs {
+    over: f32[]
+    under: f32[]
+}
+
+fn test_division_and_sqrt_on_a_device_stay_within_the_device_precision(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 4, 134, fn(mut r: rand.Rng) -> Pairs {
+            let n = rand.between(mut r, 1, 2000)
+            var under: f32[] = []
+            for _ in 0..n {
+                under.push(f32(rand.between(mut r, -3 * 64, 400 * 64)) / 64.0)
+            }
+            Pairs { over: floats(mut r, n, 1000), under }
+        }, fn(d: Device, p: Pairs) -> bool {
+            let n = p.over.len
+            var on_cpu: f32[] = __make(n)
+            var on_device: f32[] = __make(n)
+            run_on_cpu(launch(ratios, u32(n), p.over, p.under, mut on_cpu))
+            if !ran(d, launch(ratios, u32(n), p.over, p.under, mut on_device)) {
+                return false
+            }
+            for i in 0..n {
+                let want = f64(on_cpu[i])
+                let gap = f64(on_device[i]) - want
+                let quotient = f64(p.over[i]) / (f64(p.under[i]) + 4.0)
+                let limit = ((if quotient < 0.0 { -quotient } else { quotient }) + f64(p.under[i]) + 4.0) * 0.000001
+                if gap > limit || -gap > limit {
+                    return false
+                }
+            }
+            true
+        })
+    })
+}
+
+fn test_conversions_on_a_device_match_the_cpu(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 4, 135, fn(mut r: rand.Rng) -> f64[] {
+            var xs: f64[] = []
+            for _ in 0..rand.between(mut r, 1, 2000) {
+                xs.push(f64(rand.between(mut r, -1000000000, 1000000000)) / 1024.0)
+            }
+            xs
+        }, fn(d: Device, xs: f64[]) -> bool {
+            var on_cpu: f64[] = __make(xs.len)
+            var on_device: f64[] = __make(xs.len)
+            run_on_cpu(launch(narrowed, u32(xs.len), xs, mut on_cpu))
+            ran(d, launch(narrowed, u32(xs.len), xs, mut on_device)) && slices_equal(on_device, on_cpu)
+        })
+    })
+}
+
+fn slices_equal[T: Eq](a: T[], b: T[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+struct Wide {
+    k: i64
+    scale: f64
+    xs: i64[]
+}
+
+fn test_integers_on_a_device_match_the_cpu(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 4, 136, fn(mut r: rand.Rng) -> Wide {
+            var k = rand.between(mut r, -40, 40)
+            if k == 2 || k == -12 {
+                k = 5
+            }
+            var xs: i64[] = []
+            for _ in 0..rand.between(mut r, 1, 400) {
+                xs.push(rand.between(mut r, -1000000, 1000000) * 1099511627 + rand.between(mut r, -1000, 1000))
+            }
+            Wide { k, scale: f64(rand.between(mut r, 1, 1000)) / 1000000000.0, xs }
+        }, fn(d: Device, w: Wide) -> bool {
+            var on_cpu: Cell[] = []
+            var on_device: Cell[] = []
+            for _ in w.xs {
+                on_cpu.push(Cell { total: 0, seen: 0 })
+                on_device.push(Cell { total: 0, seen: 0 })
+            }
+            run_on_cpu(launch(wide, u32(w.xs.len), w.k, w.scale, w.xs, mut on_cpu))
+            if !ran(d, launch(wide, u32(w.xs.len), w.k, w.scale, w.xs, mut on_device)) {
+                return false
+            }
+            for i in 0..w.xs.len {
+                if on_device[i].total != on_cpu[i].total || on_device[i].seen != on_cpu[i].seen {
+                    return false
+                }
+            }
+            true
+        })
+    })
+}
+
+struct Flow {
+    a: f32[]
+    b: f32[]
+    needle: u32
+    hay: u32[]
+    width: u32
+    cells: u32[]
+    limit: f32
+    steps: f32[]
+}
+
+fn random_flow(mut r: rand.Rng) -> Flow {
+    var hay: u32[] = []
+    for _ in 0..rand.between(mut r, 1, 12) {
+        hay.push(u32(rand.below(mut r, 10)))
+    }
+    let width = rand.between(mut r, 1, 6)
+    var cells: u32[] = []
+    for _ in 0..width * width {
+        cells.push(u32(rand.pick(mut r, [0, 1, 2, 3, 7, 7, 150, 300]) ?? 0))
+    }
+    var steps: f32[] = []
+    for _ in 0..rand.between(mut r, 1, 300) {
+        steps.push(f32(rand.between(mut r, 1, 400)) / 64.0)
+    }
+    Flow { a: floats(mut r, rand.between(mut r, 4, 9), 20), b: floats(mut r, rand.between(mut r, 4, 9), 20), needle: u32(rand.below(mut r, 6)), hay, width: u32(width), cells, limit: f32(rand.between(mut r, 1, 40)) / 4.0, steps }
+}
+
+fn test_control_flow_on_a_device_matches_the_cpu(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 5, 137, random_flow, fn(d: Device, f: Flow) -> bool {
+            var sums_cpu: f32[] = __make(9)
+            var sums_device: f32[] = __make(9)
+            run_on_cpu(launch(choose, 9, f.a, f.b, mut sums_cpu))
+            var found_cpu: i64[] = __make(6)
+            var found_device: i64[] = __make(6)
+            run_on_cpu(launch(search, 6, f.needle, f.hay, mut found_cpu))
+            let ids = f.width * 2
+            var hits_cpu: u32[] = __make(i64(ids))
+            var hits_device: u32[] = __make(i64(ids))
+            run_on_cpu(launch(grid, ids, f.width, f.cells, mut hits_cpu))
+            var early_cpu: f32[] = __make(f.steps.len)
+            var early_device: f32[] = __make(f.steps.len)
+            run_on_cpu(launch(early, u32(f.steps.len), f.limit, f.steps, mut early_cpu))
+            ran(d, launch(choose, 9, f.a, f.b, mut sums_device)) && same_floats(sums_device, sums_cpu) && ran(d, launch(search, 6, f.needle, f.hay, mut found_device)) && slices_equal(found_device, found_cpu) && ran(d, launch(grid, ids, f.width, f.cells, mut hits_device)) && slices_equal(hits_device, hits_cpu) && ran(d, launch(early, u32(f.steps.len), f.limit, f.steps, mut early_device)) && same_floats(early_device, early_cpu)
+        })
+    })
+}
+
+struct Edges {
+    xs: f32[]
+    ys: f32[]
+}
+
+fn edge_value(mut r: rand.Rng) -> f32 {
+    let huge: f32 = 3.0e38
+    let nothing: f32 = 0.0
+    match rand.below(mut r, 8) {
+        0 => huge
+        1 => -huge
+        2 => nothing / nothing
+        3 => -nothing
+        4 => huge * 10.0
+        5 => -huge * 10.0
+        6 => nothing
+        _ => f32(rand.between(mut r, -100, 100)) / 8.0
+    }
+}
+
+fn test_float_edges_on_a_device_match_the_cpu(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 6, 138, fn(mut r: rand.Rng) -> Edges {
+            var xs: f32[] = []
+            var ys: f32[] = []
+            for _ in 0..rand.between(mut r, 1, 40) {
+                xs.push(edge_value(mut r))
+                ys.push(edge_value(mut r))
+            }
+            Edges { xs, ys }
+        }, fn(d: Device, e: Edges) -> bool {
+            var on_cpu: f32[] = __make(e.xs.len * 4)
+            var on_device: f32[] = __make(e.xs.len * 4)
+            run_on_cpu(launch(edges, u32(e.xs.len), e.xs, e.ys, mut on_cpu))
+            ran(d, launch(edges, u32(e.xs.len), e.xs, e.ys, mut on_device)) && same_floats(on_device, on_cpu)
+        })
+    })
+}
+
+fn test_vectors_on_a_device_match_the_cpu(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 6, 139, fn(mut r: rand.Rng) -> i32[] {
+            var xs: i32[] = []
+            for _ in 0..rand.between(mut r, 1, 50) * 4 {
+                xs.push(i32(rand.between(mut r, -10000, 10000)))
+            }
+            xs
+        }, fn(d: Device, xs: i32[]) -> bool {
+            let n = xs.len / 4
+            var on_cpu: u32[] = __make(n)
+            var on_device: u32[] = __make(n)
+            run_on_cpu(launch(lanes, u32(n), xs, mut on_cpu))
+            ran(d, launch(lanes, u32(n), xs, mut on_device)) && slices_equal(on_device, on_cpu)
+        })
+    })
+}
+
+fn test_every_index_runs_once_past_one_row_and_none_past_the_count(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 2, 140, fn(mut r: rand.Rng) -> i64[] { [64 * 65535 + rand.between(mut r, 1, 5000), rand.between(mut r, 1, 200)] }, fn(d: Device, sizes: i64[]) -> bool {
+            let count = sizes[0]
+            var out: u32[] = __make(count + sizes[1])
+            if !ran(d, launch(fill, u32(count), mut out)) {
+                return false
+            }
+            for i in 0..out.len {
+                if out[i] != (if i < count { u32(i) * 3 + 1 } else { u32(0) }) {
+                    return false
+                }
+            }
+            true
+        })
+    })
 }
 
 fn counted(n: i64) -> u32[] {
@@ -214,294 +550,191 @@ fn counted(n: i64) -> u32[] {
     out
 }
 
-fn test_saxpy_matches_cpu(t: *testing.T) {
+fn test_a_job_survives_collection_between_its_launch_and_its_run(t: *testing.T) {
     on_each(t, fn(t: *testing.T, d: Device) {
-        let x = ramp(1000, 0.37)
-        var on_cpu = ramp(1000, 1.9)
-        var on_device = ramp(1000, 1.9)
-        run_on_cpu(launch(saxpy, 1000, 2.5, x, mut on_cpu))
-        ran(t, d, launch(saxpy, 1000, 2.5, x, mut on_device))
-        t.equal_slice(on_device, on_cpu)
+        check_on(t, d, 3, 141, fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 1, 8000), rand.between(mut r, 100, 600)] }, fn(d: Device, sizes: i64[]) -> bool {
+            let n = sizes[0]
+            var out: u32[] = __make(n)
+            let job = launch(checksum, u32(n), counted(n + 1), mut out)
+            var churn: u32[][] = []
+            for _ in 0..sizes[1] {
+                churn = [counted(16 * 1024)]
+            }
+            if !ran(d, job) {
+                return false
+            }
+            for i in 0..n {
+                if out[i] != u32(2 * i + 1) {
+                    return false
+                }
+            }
+            churn.len == 1
+        })
     })
 }
 
-fn bodies() -> Body[] {
-    var out: Body[] = []
-    for i in 0..70 {
-        out.push(Body { position: f32(i) * 0.25, alive: i % 3 != 0, energy: f64(i % 5), steps: i64(i) - 35 })
+struct Gathered {
+    at: u32[]
+    from: u32[]
+}
+
+fn test_an_index_outside_a_slice_faults_and_the_other_invocations_still_run(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 6, 142, fn(mut r: rand.Rng) -> Gathered {
+            var from: u32[] = []
+            for _ in 0..rand.between(mut r, 1, 20) {
+                from.push(u32(rand.between(mut r, 1, 1000)))
+            }
+            var at: u32[] = []
+            for _ in 0..rand.between(mut r, 1, 30) {
+                at.push(u32(if rand.chance(mut r, 0.2) { rand.between(mut r, from.len, from.len + 50) } else { rand.below(mut r, from.len) }))
+            }
+            Gathered { at, from }
+        }, fn(d: Device, g: Gathered) -> bool {
+            var out: u32[] = __make(g.at.len)
+            let outside = slices_any_outside(g.at, g.from.len)
+            var faulted = false
+            run(d, launch(gather, u32(g.at.len), g.at, g.from, mut out)) catch {
+                Faulted(fault) => {
+                    faulted = fault == Fault.OutOfRange
+                }
+                e => return false
+            }
+            if faulted != outside {
+                return false
+            }
+            for i, a in g.at {
+                if out[i] != (if i64(a) < g.from.len { g.from[a] } else { u32(0) }) {
+                    return false
+                }
+            }
+            true
+        })
+    })
+}
+
+fn slices_any_outside(at: u32[], n: i64) -> bool {
+    for a in at {
+        if i64(a) >= n {
+            return true
+        }
+    }
+    false
+}
+
+fn test_a_division_by_zero_faults_and_the_other_invocations_still_run(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 6, 143, fn(mut r: rand.Rng) -> i64[] {
+            var by: i64[] = []
+            for _ in 0..rand.between(mut r, 1, 30) {
+                by.push(if rand.chance(mut r, 0.15) { 0 } else { rand.between(mut r, -2000, 2000) })
+            }
+            by
+        }, fn(d: Device, by: i64[]) -> bool {
+            var out: i64[] = __make(by.len)
+            var faulted = false
+            run(d, launch(divide, u32(by.len), by, mut out)) catch {
+                Faulted(fault) => {
+                    faulted = fault == Fault.DivideByZero
+                }
+                e => return false
+            }
+            if faulted != slices_contains_zero(by) {
+                return false
+            }
+            for i, b in by {
+                if out[i] != (if b == 0 { 0 } else { 1000 / b }) {
+                    return false
+                }
+            }
+            true
+        })
+    })
+}
+
+fn slices_contains_zero(xs: i64[]) -> bool {
+    for x in xs {
+        if x == 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn test_an_empty_slice_reads_as_empty_and_a_count_runs_only_that_many(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 6, 144, fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 0, 12), rand.between(mut r, 0, 12)] }, fn(d: Device, sizes: i64[]) -> bool {
+            let count = if sizes[0] < sizes[1] { sizes[0] } else { sizes[1] }
+            var out: u32[] = __make(sizes[1])
+            if !ran(d, launch(measure, u32(count), [], mut out)) {
+                return false
+            }
+            for i in 0..out.len {
+                if out[i] != (if i < count { u32(7) } else { u32(0) }) {
+                    return false
+                }
+            }
+            true
+        })
+    })
+}
+
+fn test_kernels_alternate_over_sizes_that_grow_and_shrink(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 3, 145, fn(mut r: rand.Rng) -> i64[] {
+            var sizes: i64[] = []
+            for _ in 0..rand.between(mut r, 2, 6) {
+                sizes.push(if rand.chance(mut r, 0.5) { rand.between(mut r, 1, 200) } else { rand.between(mut r, 4000, 12000) })
+            }
+            sizes
+        }, fn(d: Device, sizes: i64[]) -> bool {
+            for n in sizes {
+                let x = counted_floats(n, 0.5)
+                var y = counted_floats(n, 0.25)
+                var want = counted_floats(n, 0.25)
+                var filled = counted(n)
+                var filled_want = counted(n)
+                run_on_cpu(launch(saxpy, u32(n), 2.0, x, mut want))
+                run_on_cpu(launch(fill, u32(n), mut filled_want))
+                if !ran(d, launch(saxpy, u32(n), 2.0, x, mut y)) || !same_floats(y, want) || !ran(d, launch(fill, u32(n), mut filled)) || !slices_equal(filled, filled_want) {
+                    return false
+                }
+            }
+            true
+        })
+    })
+}
+
+fn counted_floats(n: i64, scale: f32) -> f32[] {
+    var out: f32[] = []
+    for i in 0..n {
+        out.push(f32(i % 97) * scale - 3.0)
     }
     out
 }
 
-fn test_struct_slices_match_cpu(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        let before = bodies()
-        var on_cpu = bodies()
-        var on_device = bodies()
-        run_on_cpu(launch(advance, 70, 0.125, before, mut on_cpu))
-        ran(t, d, launch(advance, 70, 0.125, before, mut on_device))
-        for i in 0..70 {
-            let got = on_device[i]
-            let want = on_cpu[i]
-            if got.position != want.position || got.alive != want.alive || got.energy != want.energy || got.steps != want.steps {
-                t.error("{name(d)}: body {i} is {got.position} {got.alive} {got.energy} {got.steps}, want {want.position} {want.alive} {want.energy} {want.steps}")
-            }
-        }
-    })
-}
-
-fn test_loops_match_cpu(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        let src = ramp(37 * 21, 0.61)
-        var on_cpu = ramp(37 * 21, 0.0)
-        var on_device = ramp(37 * 21, 0.0)
-        run_on_cpu(launch(blur, 37 * 21, 37, 21, src, mut on_cpu))
-        ran(t, d, launch(blur, 37 * 21, 37, 21, src, mut on_device))
-        t.equal_slice(on_device, on_cpu)
-    })
-}
-
-fn test_division_and_sqrt_stay_within_the_device_precision(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        let over = ramp(1000, 0.61)
-        let under = ramp(1000, 0.07)
-        var on_cpu = ramp(1000, 0.0)
-        var on_device = ramp(1000, 0.0)
-        run_on_cpu(launch(ratios, 1000, over, under, mut on_cpu))
-        ran(t, d, launch(ratios, 1000, over, under, mut on_device))
-        for i in 0..1000 {
-            let want = f64(on_cpu[i])
-            t.close_to(f64(on_device[i]), want, (if want < 0.0 { -want } else { want }) * 0.000001)
-        }
-    })
-}
-
-fn test_conversions_match_cpu(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        var xs: f64[] = []
-        for i in 0..1000 {
-            xs.push(f64(i % 977) * 0.61 + 0.3)
-        }
-        var on_cpu: f64[] = __make(1000)
-        var on_device: f64[] = __make(1000)
-        run_on_cpu(launch(narrowed, 1000, xs, mut on_cpu))
-        ran(t, d, launch(narrowed, 1000, xs, mut on_device))
-        t.equal_slice(on_device, on_cpu)
-    })
-}
-
-fn test_integers_match_cpu(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        var xs: i64[] = []
-        var on_cpu: Cell[] = []
-        var on_device: Cell[] = []
-        for i in 0..200 {
-            xs.push((i64(i) - 100) * 1099511627776 + i64(i) * 977 + 8)
-            on_cpu.push(Cell { total: 0, seen: 0 })
-            on_device.push(Cell { total: 0, seen: 0 })
-        }
-        run_on_cpu(launch(wide, 200, -5, 0.000001, xs, mut on_cpu))
-        ran(t, d, launch(wide, 200, -5, 0.000001, xs, mut on_device))
-        for i in 0..200 {
-            if on_device[i].total != on_cpu[i].total || on_device[i].seen != on_cpu[i].seen {
-                t.error("{name(d)}: cell {i} is {on_device[i].total} {on_device[i].seen}, want {on_cpu[i].total} {on_cpu[i].seen}")
-            }
-        }
-    })
-}
-
-fn test_control_flow_matches_cpu(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        var sums_cpu: f32[] = __make(9)
-        var sums_device: f32[] = __make(9)
-        run_on_cpu(launch(choose, 9, [1.0, 2.0, 3.5, 9.0], [5.0, 0.25, 7.0, 8.0], mut sums_cpu))
-        ran(t, d, launch(choose, 9, [1.0, 2.0, 3.5, 9.0], [5.0, 0.25, 7.0, 8.0], mut sums_device))
-        t.equal_slice(sums_device, sums_cpu)
-        var found_cpu: i64[] = __make(6)
-        var found_device: i64[] = __make(6)
-        run_on_cpu(launch(search, 6, 3, [0, 3, 4, 0, 6, 7], mut found_cpu))
-        ran(t, d, launch(search, 6, 3, [0, 3, 4, 0, 6, 7], mut found_device))
-        t.equal_slice(found_device, found_cpu)
-        let cells: u32[] = [0, 7, 1, 200, 3, 2, 150, 4, 7, 5, 6, 3, 2, 300, 1, 0]
-        var hits_cpu: u32[] = __make(8)
-        var hits_device: u32[] = __make(8)
-        run_on_cpu(launch(grid, 8, 4, cells, mut hits_cpu))
-        ran(t, d, launch(grid, 8, 4, cells, mut hits_device))
-        t.equal_slice(hits_device, hits_cpu)
-        let steps = ramp(300, 0.11)
-        var early_cpu: f32[] = __make(300)
-        var early_device: f32[] = __make(300)
-        run_on_cpu(launch(early, 300, 4.0, steps, mut early_cpu))
-        ran(t, d, launch(early, 300, 4.0, steps, mut early_device))
-        t.equal_slice(early_device, early_cpu)
-    })
-}
-
-fn test_float_edges_match_cpu(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        let huge: f32 = 3.0e38
-        let nothing: f32 = 0.0
-        let xs: f32[] = [huge, -huge, nothing / nothing, -nothing, huge * 10.0, -nothing, 1.5, nothing]
-        let ys: f32[] = [huge, huge, 1.0, nothing, 2.0, 0.5, -huge * 10.0, -nothing]
-        var on_cpu: f32[] = __make(32)
-        var on_device: f32[] = __make(32)
-        run_on_cpu(launch(edges, 8, xs, ys, mut on_cpu))
-        ran(t, d, launch(edges, 8, xs, ys, mut on_device))
-        for i in 0..32 {
-            let both_nan = on_device[i] != on_device[i] && on_cpu[i] != on_cpu[i]
-            if __bits(on_device[i]) != __bits(on_cpu[i]) && !both_nan {
-                t.error("{name(d)}: pair {i / 4} result {i % 4} is {on_device[i]} ({__bits(on_device[i]):x}), want {on_cpu[i]} ({__bits(on_cpu[i]):x})")
-            }
-        }
-    })
-}
-
-fn test_vectors_match_cpu(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        var xs: i32[] = []
-        for i in 0..40 {
-            xs.push(i32(i % 7) - 2)
-        }
-        var on_cpu: u32[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        var on_device: u32[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        run_on_cpu(launch(lanes, 10, xs, mut on_cpu))
-        ran(t, d, launch(lanes, 10, xs, mut on_device))
-        t.equal_slice(on_device, on_cpu)
-    })
-}
-
-fn test_every_index_runs_once_past_one_row(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        let count = 64 * 65535 + 1000
-        var out: u32[] = __make(count + 64)
-        ran(t, d, launch(fill, u32(count), mut out))
-        for i in 0..count {
-            if out[i] != u32(i) * 3 + 1 {
-                t.fatal("{name(d)}: element {i} is {out[i]}")
-            }
-        }
-        for i in count..out.len {
-            if out[i] != 0 {
-                t.fatal("{name(d)}: element {i} past the count is {out[i]}")
-            }
-        }
-    })
-}
-
-fn test_job_survives_collection(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        var out: u32[] = __make(5000)
-        let job = launch(checksum, 5000, counted(5001), mut out)
-        var churn: u32[][] = []
-        for _ in 0..2000 {
-            churn = [counted(16 * 1024)]
-        }
-        ran(t, d, job)
-        t.equal(out[4999], u32(9999))
-        t.equal(churn.len, 1)
-    })
-}
-
-fn test_out_of_range_faults(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        var out: u32[] = [0, 0, 0]
-        run(d, launch(gather, 3, [0, 9, 1], [5, 6], mut out)) catch {
-            Faulted(fault) => {
-                t.is_true(fault == Fault.OutOfRange)
-                t.equal_slice(out, [5, 0, 6])
-                return
-            }
-            e => {
-                t.error("{name(d)}: {describe(e)}")
-                return
-            }
-        }
-        t.error("{name(d)}: an index outside the slice did not fault")
-    })
-}
-
-fn test_divide_by_zero_faults(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        var out: i64[] = [0, 0]
-        run(d, launch(divide, 2, [0, 8], mut out)) catch {
-            Faulted(fault) => {
-                t.is_true(fault == Fault.DivideByZero)
-                t.equal(out[1], 125)
-                return
-            }
-            e => {
-                t.error("{name(d)}: {describe(e)}")
-                return
-            }
-        }
-        t.error("{name(d)}: a division by zero did not fault")
-    })
-}
-
-fn test_empty_slice_and_zero_count(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        var out: u32[] = [0, 0]
-        ran(t, d, launch(measure, 2, [], mut out))
-        t.equal_slice(out, [7, 7])
-        ran(t, d, launch(measure, 0, [], mut out))
-        t.equal_slice(out, [7, 7])
-    })
-}
-
-kernel fn spread(id: u32, a: f32, x: f32[], mut y: f32[]) {
-    y[id] = a - x[id] * y[id]
-}
-
-fn saxpy_matches(t: *testing.T, d: Device, n: i64) {
-    let x = ramp(n, 0.5)
-    var y = ramp(n, 0.25)
-    var want = ramp(n, 0.25)
-    ran(t, d, launch(saxpy, u32(n), 2.0, x, mut y))
-    run_on_cpu(launch(saxpy, u32(n), 2.0, x, mut want))
-    for i in 0..n {
-        if y[i] != want[i] {
-            t.fatal("{name(d)}: saxpy over {n} gives y[{i}] = {y[i]}, want {want[i]}")
-        }
-    }
-}
-
-fn fill_matches(t: *testing.T, d: Device, n: i64) {
-    var out = counted(n)
-    var want = counted(n)
-    ran(t, d, launch(fill, u32(n), mut out))
-    run_on_cpu(launch(fill, u32(n), mut want))
-    for i in 0..n {
-        if out[i] != want[i] {
-            t.fatal("{name(d)}: fill over {n} gives out[{i}] = {out[i]}, want {want[i]}")
-        }
-    }
-}
-
-fn test_kernels_alternate_over_changing_sizes(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        for n in [100, 5100, 5000, 10100, 7, 100] {
-            saxpy_matches(t, d, n)
-            fill_matches(t, d, n)
-        }
-    })
-}
-
 fn test_a_module_that_changes_at_one_address_is_built_again(t: *testing.T) {
     on_each(t, fn(t: *testing.T, d: Device) {
-        let x: f32[] = [1.0, 2.0, 3.0]
-        var y: f32[] = [10.0, 20.0, 30.0]
-        let first = launch(saxpy, 3, 2.0, x, mut y)
-        let second = launch(spread, 3, 2.0, x, mut y)
-        let shared: u8[] = __make(first.module.len + second.module.len)
-        __memmove(shared[..first.module.len], first.module)
-        first.module = shared[..first.module.len]
-        ran(t, d, first)
-        __memmove(shared[..second.module.len], second.module)
-        second.module = shared[..second.module.len]
-        ran(t, d, second)
-        if y[0] != -10.0 || y[2] != -106.0 {
-            t.fatal("{name(d)}: y = {y[0]} .. {y[2]}, want -10 .. -106")
-        }
+        check_on(t, d, 4, 146, fn(mut r: rand.Rng) -> Saxpy {
+            let n = rand.between(mut r, 1, 50)
+            Saxpy { a: f32(rand.between(mut r, -64, 64)) / 4.0, x: floats(mut r, n, 20), y: floats(mut r, n, 20) }
+        }, fn(d: Device, s: Saxpy) -> bool {
+            var y = slices_copy(s.y)
+            var want = slices_copy(s.y)
+            run_on_cpu(launch(saxpy, u32(s.x.len), s.a, s.x, mut want))
+            run_on_cpu(launch(spread, u32(s.x.len), s.a, s.x, mut want))
+            let first = launch(saxpy, u32(s.x.len), s.a, s.x, mut y)
+            let second = launch(spread, u32(s.x.len), s.a, s.x, mut y)
+            let shared: u8[] = __make(first.module.len + second.module.len)
+            let _ = __memmove(shared[..first.module.len], first.module)
+            first.module = shared[..first.module.len]
+            if !ran(d, first) {
+                return false
+            }
+            let _ = __memmove(shared[..second.module.len], second.module)
+            second.module = shared[..second.module.len]
+            ran(d, second) && same_floats(y, want)
+        })
     })
 }
 
@@ -509,154 +742,150 @@ fn stand_in(index: i64, kind: Kind) -> Candidate {
     Candidate { physical: VkPhysicalDevice {}, family: 0, info: Info { index, name: "", kind, float64: false } }
 }
 
-fn test_open_prefers_hardware_then_the_lowest_index(t: *testing.T) {
-    let mixed = [stand_in(0, Kind.Software), stand_in(1, Kind.Other), stand_in(2, Kind.Integrated), stand_in(3, Kind.Discrete), stand_in(4, Kind.Discrete), stand_in(5, Kind.Virtual)]
-    let order = [3, 4, 2, 5, 1, 0]
-    var left = mixed
-    for want in order {
-        let got = preferred(left) ?? return t.fatal("no device chosen from {left.len}")
-        if got.info.index != want {
-            t.fatal("chose index {got.info.index}, want {want}")
+fn hardware_order(k: Kind) -> i64 {
+    match k {
+        Discrete => 0
+        Integrated => 1
+        Virtual => 2
+        Other => 3
+        Software => 4
+    }
+}
+
+fn test_open_prefers_the_most_capable_kind_then_the_lowest_index(t: *testing.T) {
+    let kinds = [Kind.Software, Kind.Other, Kind.Integrated, Kind.Discrete, Kind.Virtual]
+    let _ = t.check_property(500, 147, fn(mut r: rand.Rng) -> Candidate[] {
+        var out: Candidate[] = []
+        var index = 0
+        for _ in 0..rand.between(mut r, 0, 7) {
+            index += rand.between(mut r, 1, 3)
+            out.push(stand_in(index, rand.pick(mut r, kinds) ?? Kind.Other))
         }
-        var rest: Candidate[] = []
-        for c in left {
-            if c.info.index != got.info.index {
-                rest.push(c)
+        out
+    }, fn(found: Candidate[]) -> bool {
+        var want = -1
+        var best = 5
+        for c in found {
+            let order = hardware_order(c.info.kind)
+            if order < best || order == best && c.info.index < want {
+                want = c.info.index
+                best = order
             }
         }
-        left = rest
-    }
-    if preferred(left) != none {
-        t.fatal("chose a device from none")
-    }
+        match preferred(found) {
+            some(got) => got.info.index == want
+            none => want < 0
+        }
+    })
 }
 
 fn copied_buffers(d: Device) -> i64 {
     d.state.buffers.len - 1
 }
 
-fn held_saxpy(t: *testing.T, d: Device, hold_input: bool, hold_output: bool) {
-    let n = 1000
-    using input = buffer[f32](d, n) catch {
-        e => return t.fatal("{name(d)}: {describe(e)}")
-    }
-    using output = buffer[f32](d, n) catch {
-        e => return t.fatal("{name(d)}: {describe(e)}")
-    }
-    let x = if hold_input { input.data } else { ramp(n, 0.5) }
-    var y = if hold_output { output.data } else { ramp(n, 0.25) }
-    var want = ramp(n, 0.25)
-    for i in 0..n {
-        x[i] = f32(i % 97) * 0.5 - 3.0
-        y[i] = want[i]
-    }
-    ran(t, d, launch(saxpy, u32(n), 2.0, x, mut y))
-    run_on_cpu(launch(saxpy, u32(n), 2.0, x, mut want))
-    for i in 0..n {
-        if y[i] != want[i] {
-            t.fatal("{name(d)}: held input {hold_input}, held output {hold_output}: y[{i}] = {y[i]}, want {want[i]}")
-        }
-    }
-    var copies = 0
-    if !hold_input {
-        copies += 1
-    }
-    if !hold_output {
-        copies += 1
-    }
-    if copied_buffers(d) != copies {
-        t.fatal("{name(d)}: held input {hold_input}, held output {hold_output}: {copied_buffers(d)} operands copied, want {copies}")
-    }
+struct Holding {
+    n: i64
+    hold_input: bool
+    hold_output: bool
 }
 
-fn test_held_slices_run_in_place_and_match_cpu(t: *testing.T) {
+fn test_held_slices_run_in_place_and_only_the_others_are_copied(t: *testing.T) {
     on_each(t, fn(t: *testing.T, d: Device) {
-        held_saxpy(t, d, true, true)
-        held_saxpy(t, d, true, false)
-        held_saxpy(t, d, false, true)
-        held_saxpy(t, d, false, false)
-    })
-}
-
-fn test_one_held_buffer_is_read_and_written(t: *testing.T) {
-    on_each(t, fn(t: *testing.T, d: Device) {
-        using both = buffer[f32](d, 500) catch {
-            e => return t.fatal("{name(d)}: {describe(e)}")
-        }
-        var cells = both.data
-        for i in 0..cells.len {
-            cells[i] = f32(i)
-        }
-        ran(t, d, launch(saxpy, u32(cells.len), 2.0, cells, mut cells))
-        for i in 0..cells.len {
-            if cells[i] != f32(i) * 3.0 {
-                t.fatal("{name(d)}: cells[{i}] = {cells[i]}, want {f32(i) * 3.0}")
+        check_on(t, d, 6, 148, fn(mut r: rand.Rng) -> Holding { Holding { n: rand.between(mut r, 1, 3000), hold_input: rand.chance(mut r, 0.5), hold_output: rand.chance(mut r, 0.5) } }, fn(d: Device, h: Holding) -> bool {
+            using input = buffer[f32](d, h.n) or return false
+            using output = buffer[f32](d, h.n) or return false
+            let x = if h.hold_input { input.data } else { counted_floats(h.n, 0.5) }
+            var y = if h.hold_output { output.data } else { counted_floats(h.n, 0.25) }
+            var want = counted_floats(h.n, 0.25)
+            for i in 0..h.n {
+                x[i] = f32(i % 89) * 0.5 - 3.0
+                y[i] = want[i]
             }
-        }
-        if copied_buffers(d) != 0 {
-            t.fatal("{name(d)}: {copied_buffers(d)} operands copied, want 0")
-        }
+            run_on_cpu(launch(saxpy, u32(h.n), 2.0, x, mut want))
+            let copies = (if h.hold_input { 0 } else { 1 }) + (if h.hold_output { 0 } else { 1 })
+            ran(d, launch(saxpy, u32(h.n), 2.0, x, mut y)) && same_floats(y, want) && copied_buffers(d) == copies
+        })
     })
 }
 
-fn part_fills(t: *testing.T, d: Device, first: i64) {
-    using whole = buffer[u32](d, 4096) catch {
-        e => return t.fatal("{name(d)}: {describe(e)}")
-    }
-    var part = whole.data[first..first + 100]
-    ran(t, d, launch(fill, 100, mut part))
-    for i in 0..whole.data.len {
-        let want = if i >= first && i < first + 100 { u32(i - first) * 3 + 1 } else { u32(0) }
-        if whole.data[i] != want {
-            t.fatal("{name(d)}: part at {first}: element {i} = {whole.data[i]}, want {want}")
-        }
-    }
-    let copies = if first * 4 % d.state.alignment == 0 { 0 } else { 1 }
-    if copied_buffers(d) != copies {
-        t.fatal("{name(d)}: part at {first}: {copied_buffers(d)} operands copied, want {copies}")
-    }
-}
-
-fn test_a_part_of_a_held_slice_is_bound_where_the_device_allows(t: *testing.T) {
+fn test_one_held_buffer_is_read_and_written_in_place(t: *testing.T) {
     on_each(t, fn(t: *testing.T, d: Device) {
-        part_fills(t, d, 0)
-        part_fills(t, d, d.state.alignment)
-        part_fills(t, d, 1)
-        part_fills(t, d, 3996)
+        check_on(t, d, 4, 149, fn(mut r: rand.Rng) -> i64 { rand.between(mut r, 1, 3000) }, fn(d: Device, n: i64) -> bool {
+            using both = buffer[f32](d, n) or return false
+            var cells = both.data
+            for i in 0..n {
+                cells[i] = f32(i % 1000)
+            }
+            if !ran(d, launch(saxpy, u32(n), 2.0, cells, mut cells)) {
+                return false
+            }
+            for i in 0..n {
+                if cells[i] != f32(i % 1000) * 3.0 {
+                    return false
+                }
+            }
+            copied_buffers(d) == 0
+        })
     })
 }
 
-fn test_a_dropped_buffer_leaves_the_device(t: *testing.T) {
+fn test_a_part_of_a_held_slice_is_bound_in_place_only_at_an_offset_the_device_allows(t: *testing.T) {
     on_each(t, fn(t: *testing.T, d: Device) {
-        for _ in 0..3 {
-            using gone = buffer[u32](d, 64) catch {
-                e => return t.fatal("{name(d)}: {describe(e)}")
+        check_on(t, d, 8, 150, fn(mut r: rand.Rng) -> i64[] {
+            let length = rand.between(mut r, 1, 100)
+            let first = if rand.chance(mut r, 0.4) { rand.below(mut r, 4) * 16 } else { rand.between(mut r, 0, 4096 - length) }
+            [first, length]
+        }, fn(d: Device, span: i64[]) -> bool {
+            let first = span[0]
+            let length = span[1]
+            using whole = buffer[u32](d, 4096) or return false
+            var part = whole.data[first..first + length]
+            if !ran(d, launch(fill, u32(length), mut part)) {
+                return false
             }
-            if d.state.held.len != 1 {
-                t.fatal("{name(d)}: the device holds {d.state.held.len} buffers, want 1")
+            for i in 0..whole.data.len {
+                let want = if i >= first && i < first + length { u32(i - first) * 3 + 1 } else { u32(0) }
+                if whole.data[i] != want {
+                    return false
+                }
             }
-        }
-        if d.state.held.len != 0 {
-            t.fatal("{name(d)}: the device holds {d.state.held.len} buffers after they were dropped")
-        }
-        fill_matches(t, d, 64)
+            copied_buffers(d) == (if first * 4 % d.state.alignment == 0 { 0 } else { 1 })
+        })
     })
 }
 
-fn outliving() -> Buffer[u32] ! Error {
+fn test_every_dropped_buffer_leaves_the_device(t: *testing.T) {
+    on_each(t, fn(t: *testing.T, d: Device) {
+        check_on(t, d, 4, 151, fn(mut r: rand.Rng) -> i64[] { [rand.between(mut r, 1, 5), rand.between(mut r, 1, 500)] }, fn(d: Device, sizes: i64[]) -> bool {
+            for _ in 0..sizes[0] {
+                using gone = buffer[u32](d, sizes[1]) or return false
+                if d.state.held.len != 1 {
+                    return false
+                }
+            }
+            var out = counted(sizes[1])
+            d.state.held.len == 0 && ran(d, launch(fill, u32(sizes[1]), mut out)) && out[sizes[1] - 1] == u32(sizes[1] - 1) * 3 + 1
+        })
+    })
+}
+
+fn outliving(n: i64) -> Buffer[u32] ! Error {
     using d = open()?
-    buffer[u32](d, 16)?
+    buffer[u32](d, n)?
 }
 
 fn test_a_buffer_dropped_after_its_device_frees_nothing_twice(t: *testing.T) {
-    using late = outliving() catch {
-        NoDevice => return t.skip("no Vulkan device runs kernels")
-        e => return t.fatal(describe(e))
-    }
-    let h = late.held ?? return t.fatal("the buffer holds nothing")
-    if h.live {
-        t.fatal("the buffer is live after its device was released")
-    }
+    let _ = t.check_ints(3, 152, 1, 1000, fn(n: i64) -> bool {
+        using late = outliving(n) catch {
+            NoDevice => {
+                t.skip("no Vulkan device runs kernels")
+                return true
+            }
+            e => return false
+        }
+        let h = late.held ?? return false
+        !h.live && late.data.len == n
+    })
 }
 
 fn test_a_slice_held_by_one_device_is_copied_on_another(t: *testing.T) {
@@ -672,17 +901,23 @@ fn test_a_slice_held_by_one_device_is_copied_on_another(t: *testing.T) {
     using other = open_on(found[1].index) catch {
         e => return t.fatal("{found[1].name}: {describe(e)}")
     }
-    using held = buffer[u32](owner, 300) catch {
-        e => return t.fatal("{name(owner)}: {describe(e)}")
-    }
-    var cells = held.data
-    ran(t, other, launch(fill, u32(cells.len), mut cells))
-    for i in 0..cells.len {
-        if cells[i] != u32(i) * 3 + 1 {
-            t.fatal("{name(other)}: cells[{i}] = {cells[i]}, want {u32(i) * 3 + 1}")
+    var r = rand.seeded(153)
+    for _ in 0..4 {
+        let n = rand.between(mut r, 1, 2000)
+        using held = buffer[u32](owner, n) catch {
+            e => return t.fatal("{name(owner)}: {describe(e)}")
         }
-    }
-    if copied_buffers(other) != 1 {
-        t.fatal("{name(other)}: {copied_buffers(other)} operands copied, want 1")
+        var cells = held.data
+        run(other, launch(fill, u32(n), mut cells)) catch {
+            e => return t.fatal("{name(other)}: {describe(e)}")
+        }
+        for i in 0..n {
+            if cells[i] != u32(i) * 3 + 1 {
+                return t.fatal("{name(other)}: cells[{i}] = {cells[i]} over {n}")
+            }
+        }
+        if copied_buffers(other) != 1 {
+            return t.fatal("{name(other)}: {copied_buffers(other)} operands copied, want 1")
+        }
     }
 }

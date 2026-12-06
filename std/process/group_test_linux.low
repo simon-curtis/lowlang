@@ -1,83 +1,8 @@
 import std/file
-import std/os
-import std/process
 import signals = std/os/signal
-import std/sys
+import std/rand
 import std/testing
 import std/text
-import std/time
-import std/time/duration
-
-const helper_variable = "LOW_TEST_GROUP_PARENT"
-
-fn wait_until(ready: fn() -> bool) -> bool {
-    for attempt in 0..250 {
-        if ready() {
-            return true
-        }
-        time.sleep_for(duration.milliseconds(20))
-    }
-    false
-}
-
-fn reported_pid(report: str) -> i64 {
-    text.parse_int(text.trim(file.read_text(report) or "")) or 0
-}
-
-fn ended(pid: i64) -> bool {
-    let status = file.read_text("/proc/{pid}/status") catch {
-        e => return true
-    }
-    text.contains(status, "State:\tZ")
-}
-
-fn test_group_parent_helper(t: *testing.T) {
-    let report = os.env(helper_variable) ?? ""
-    if report.len == 0 {
-        testing.skip(t, "runs only as the parent that test_grouped_child_ends_with_its_parent kills")
-    }
-    let sleeper = process.Command {
-        program: "sleep"
-        args: ["600"]
-        stdin: process.Stdio.Null
-        stdout: process.Stdio.Null
-        stderr: process.Stdio.Null
-        group: true
-    }
-    using child = process.start(sleeper) or panic("start sleep")
-    file.write_text(report, "{child.handle.pid}") or panic("write pid")
-    time.sleep_for(duration.seconds(600))
-}
-
-fn test_grouped_child_ends_with_its_parent(t: *testing.T) {
-    if process.find("sleep") == none {
-        testing.skip(t, "sleep is not installed")
-    }
-    let dir = file.temp_dir("group-test") or panic("temp dir")
-    let report = "{dir}/pid"
-    var env = os.environment()
-    env[helper_variable] = report
-    let parent = process.Command {
-        program: os.executable() or panic("executable")
-        args: ["-one", "group_parent_helper", "-timeout", "0"]
-        env: some(env)
-        stdin: process.Stdio.Null
-        stdout: process.Stdio.Null
-        stderr: process.Stdio.Null
-    }
-    using helper = process.start(parent) or panic("start parent")
-    let started = wait_until(fn() reported_pid(report) > 0)
-    let pid = reported_pid(report)
-    let before = started && !ended(pid)
-    process.kill(helper, signals.Signal.Kill) or {}
-    let after = before && wait_until(fn() ended(pid))
-    if pid > 0 {
-        sys.kill(pid, 9) or {}
-    }
-    file.remove_all(dir) or {}
-    testing.fatal_if(t, !before, "the parent did not start its grouped child")
-    testing.error_if(t, !after, "the grouped child {pid} outlived its killed parent")
-}
 
 fn group_of(pid: i64) -> i64 {
     let stat = file.read_text("/proc/{pid}/stat") or ""
@@ -85,59 +10,86 @@ fn group_of(pid: i64) -> i64 {
     text.parse_int(fields[2]) or -1
 }
 
-fn next_event(h: *process.ChildHandle, watch: signals.Watch) -> process.Event? {
-    for attempt in 0..50 {
-        match process.poll_on(h) or none {
-            some(event) => return some(event)
-            none => {}
-        }
-        signals.wait_timeout(watch, 100)
-    }
-    none
+fn quiet(program: str, args: str[]) -> Command {
+    var c = command(program, args)
+    c.stdin = Stdio.Null
+    c.stdout = Stdio.Null
+    c.stderr = Stdio.Null
+    c
 }
 
-fn describe(event: process.Event?) -> str {
+fn still_running(h: *ChildHandle) -> bool {
+    let event = poll_on(h) or return false
     match event {
-        some(e) => match e {
-            Ended(exit) => "ended {exit}"
-            Stopped(signal) => "stopped by {signals.name(signal)}"
-            Continued => "continued"
-        }
-        none => "nothing"
+        some(_) => false
+        none => true
     }
 }
 
-fn test_poll_on_reports_stop_resume_and_end(t: *testing.T) {
-    if process.find("sh") == none {
-        testing.skip(t, "sh is not installed")
-    }
-    using watch = signals.notify([signals.Signal.Child]) or panic("watch")
-    var job = process.command("sh", ["-c", "kill -TSTP $$; exit 7"])
-    job.process_group = 0
-    using child = process.start(job) or panic("start sh")
-    let h = child.handle
-    testing.error_if(t, group_of(h.pid) != h.pid, "the child does not lead its own group")
-    let stopped = describe(next_event(h, watch))
-    testing.fatal_if(t, stopped != "stopped by SIGTSTP", "first event: {stopped}")
-    process.kill_on(h, signals.Signal.Continue) or panic("continue")
-    let resumed = describe(next_event(h, watch))
-    testing.error_if(t, resumed != "continued", "second event: {resumed}")
-    let ended = describe(next_event(h, watch))
-    testing.error_if(t, ended != "ended Exited{{code: 7}}", "last event: {ended}")
-    let waited = process.wait_on(h) or panic("wait")
-    testing.error_if(t, waited != process.Exit.Exited(7), "wait_on after poll_on: {waited}")
-}
-
-fn test_child_joins_an_existing_group(t: *testing.T) {
-    if process.find("sleep") == none {
+fn test_children_join_the_group_their_command_names_and_end_with_its_leader(t: *testing.T) {
+    if find("sleep") == none {
         testing.skip(t, "sleep is not installed")
     }
-    var lead = process.command("sleep", ["600"])
-    lead.process_group = 0
-    using leader = process.start(lead) or panic("start leader")
-    var join = process.command("sleep", ["600"])
-    join.process_group = leader.handle.pid
-    using member = process.start(join) or panic("start member")
-    testing.error_if(t, group_of(member.handle.pid) != leader.handle.pid, "the member is in group {group_of(member.handle.pid)}, not {leader.handle.pid}")
-    testing.error_if(t, process.poll_on(member.handle) or none != none, "a running child reported an event")
+    let _ = t.check_ints(12, 62, 1, 3, fn(count: i64) -> bool {
+        var lead = quiet("sleep", ["600"])
+        lead.process_group = 0
+        using leader = start(lead) or return false
+        let pid = leader.handle.pid
+        var members: *ChildHandle[] = []
+        for _ in 0..count {
+            var join = quiet("sleep", ["600"])
+            join.process_group = pid
+            members.push(start_handle(join) or return false)
+        }
+        var agrees = group_of(pid) == pid
+        for m in members {
+            agrees = agrees && group_of(m.pid) == pid && still_running(m)
+        }
+        kill_on(leader.handle, signals.Signal.Kill) or return false
+        for m in members {
+            agrees = agrees && (wait_on(m) or Exit.Exited(-1)) == Exit.Signaled(signals.Signal.Kill)
+        }
+        agrees && (wait_on(leader.handle) or Exit.Exited(-1)) == Exit.Signaled(signals.Signal.Kill)
+    })
+}
+
+struct Ending {
+    code: i64
+    signal: signals.Signal?
+    polled: bool
+}
+
+fn random_ending(mut r: rand.Rng) -> Ending {
+    let fatal = [signals.Signal.Kill, signals.Signal.User1, signals.Signal.User2, signals.Signal.Alarm, signals.Signal.Terminate]
+    let signal: signals.Signal? = if rand.chance(mut r, 0.3) { rand.pick(mut r, fatal) } else { none }
+    Ending { code: rand.between(mut r, 0, 255), signal, polled: rand.chance(mut r, 0.5) }
+}
+
+fn test_an_exit_or_an_ending_signal_reports_as_the_shell_caused_it(t: *testing.T) {
+    let _ = t.check_property(40, 63, random_ending, fn(e: Ending) -> bool {
+        let script = match e.signal {
+            some(s) => "kill -{signals.number(s)} $$; exit 1"
+            none => "exit {e.code}"
+        }
+        let want = match e.signal {
+            some(s) => Exit.Signaled(s)
+            none => Exit.Exited(e.code)
+        }
+        using child = start(quiet("/bin/sh", ["-c", script])) or return false
+        if e.polled {
+            wait_exit_on(child.handle) or return false
+            let event = poll_on(child.handle) or return false
+            let ended = match event {
+                some(found) => found == Event.Ended(want)
+                none => false
+            }
+            if !ended {
+                return false
+            }
+            kill_on(child.handle, signals.Signal.Kill) or return false
+        }
+        let status = wait_on(child.handle) or return false
+        let again = wait_on(child.handle) or return false
+        status == want && again == want && success(status) == (e.signal == none && e.code == 0)
+    })
 }

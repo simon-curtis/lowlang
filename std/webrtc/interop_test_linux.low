@@ -1,259 +1,287 @@
-import std/datachannel
-import std/ice
-import std/io
-import std/process
-import std/rtp
+import std/rand
 import std/sdp
 import std/slices
 import std/testing
-import std/text
 
-const peer_source = "testdata/webrtc/pion"
-
-struct Lines {
-    stream: io.Stream
-    pending: str
-}
-
-fn read_line(l: *Lines) -> str {
-    let buf = io.buffer(65536)
-    for {
-        let at = text.index_byte(l.pending, '\n')
-        if at >= 0 {
-            let line = l.pending[..at]
-            l.pending = l.pending[at + 1..]
-            return line
-        }
-        let n = l.stream.read(buf) or 0
-        if n == 0 {
-            panic("the pion peer ended before writing a description")
-        }
-        l.pending = "{l.pending}{str(buf[..n])}"
+fn without_candidates(s: sdp.Session) -> sdp.Session {
+    var out = s
+    var media: sdp.Media[] = []
+    for m in s.media {
+        var copy = m
+        copy.attributes = slices.filter(m.attributes, fn(a: sdp.Attribute) -> bool { a.name != "candidate" && a.name != "end-of-candidates" })
+        media.push(copy)
     }
-}
-
-fn write_description(stream: io.Stream, s: sdp.Session) {
-    stream.write(bytes("{text.encode_hex(bytes(sdp.format(s)))}\n")) or panic("write description")
-}
-
-fn read_description(l: *Lines) -> sdp.Session {
-    let raw = text.decode_hex(read_line(l)) or panic("hex")
-    sdp.parse(str(raw)) or panic("the pion description does not parse")
-}
-
-fn write_command(stream: io.Stream, command: str, s: sdp.Session) {
-    stream.write(bytes("{command} {text.encode_hex(bytes(sdp.format(s)))}\n")) or panic("write {command}")
-}
-
-fn watch(h: Handle, tracks: chan[RemoteTrack], selected: chan[ice.Kind]) {
-    for {
-        let e = (<-h.events) ?? break
-        match e {
-            Track(t) => {
-                tracks <- t
-            }
-            Selected(local, _) => {
-                selected <- local.kind
-            }
-            _ => {}
-        }
-    }
-}
-
-fn next_track(tracks: chan[RemoteTrack]) -> RemoteTrack? {
-    select {
-        r = <-tracks => r
-        after(10000) => none
-    }
-}
-
-fn ping(t: *testing.T, channel: datachannel.Channel, message: str) {
-    datachannel.send_text(channel, message) or panic("send {message}")
-    echo_of(t, channel, message)
-}
-
-fn echo_of(t: *testing.T, channel: datachannel.Channel, message: str) {
-    let pong: datachannel.Message? = select {
-        m = <-channel.messages => m
-        after(10000) => none
-    }
-    let got = pong ?? {
-        testing.error(t, "no echo of {message}")
-        return
-    }
-    testing.error_if(t, str(got.data) != "echo: {message}", "echo {str(got.data)}")
-}
-
-fn ufrag(s: sdp.Session) -> str {
-    sdp.ice_ufrag(s, s.media[0]) ?? ""
-}
-
-fn pattern(n: i64, seed: i64) -> u8[] {
-    var out: u8[] = []
-    for i in 0..n {
-        out.push(u8((i * 13 + seed) % 256))
-    }
+    out.media = media
     out
 }
 
-fn exchange(t: *testing.T, binary: str, low_offers: bool) {
-    let command = process.Command {
-        program: "timeout"
-        args: ["60", binary, if low_offers { "answer" } else { "offer" }]
-        stdin: process.Stdio.Piped
-        stdout: process.Stdio.Piped
-        stderr: process.Stdio.Null
+fn transport_ufrag(s: sdp.Session) -> str {
+    for m in s.media {
+        if m.port != 0 {
+            return sdp.ice_ufrag(s, m) ?? ""
+        }
     }
-    using child = process.start(command) or panic("start the pion peer")
-    let stdin = child.handle.stdin ?? panic("no stdin")
-    let lines = new(Lines { stream: child.handle.stdout ?? panic("no stdout"), pending: "" })
-    using peer = open(Config { bind: ["127.0.0.1"] }) or panic("open")
-    let microphone = add_track(peer.handle, Kind.Audio, [opus()]) or panic("track")
-    let tracks = chan[RemoteTrack](4)
-    let selected = chan[ice.Kind](16)
-    spawn watch(peer.handle, tracks, selected)
-    var local_ufrag = ""
-    var remote_ufrag = ""
-    if low_offers {
-        let offer = create_offer(peer.handle) or panic("offer")
-        write_description(stdin, offer)
-        let answer = read_description(lines)
-        apply_answer(peer.handle, answer) or panic("apply the pion answer")
-        local_ufrag = ufrag(offer)
-        remote_ufrag = ufrag(answer)
-    } else {
-        let offer = read_description(lines)
-        let answer = create_answer(peer.handle, offer) or panic("answer the pion offer")
-        write_description(stdin, answer)
-        local_ufrag = ufrag(answer)
-        remote_ufrag = ufrag(offer)
-    }
-    wait_connected(peer.handle) or panic("connect")
-
-    let opened: datachannel.Channel? = select {
-        c = <-peer.handle.channels => c
-        after(10000) => none
-    }
-    let theirs = opened ?? panic("pion opened no channel")
-    let hello = datachannel.receive(theirs) or panic("receive hello")
-    testing.error_if(t, theirs.label != "pion" || str(hello.data) != "hello from pion", "pion channel {theirs.label}")
-    let ours = create_data_channel(peer.handle, datachannel.Options { label: "low" }) or panic("channel")
-    ping(t, ours, "ping")
-    let block = pattern(30000, 1)
-    datachannel.send_binary(ours, block) or panic("send binary")
-    let returned = datachannel.receive(ours) or panic("receive binary echo")
-    testing.error_if(t, returned.text || !slices.equal(returned.data, block), "binary echo of {returned.data.len} bytes")
-
-    let remote = next_track(tracks) ?? panic("pion announced no track")
-    testing.error_if(t, remote.kind != Kind.Audio || remote.ssrc == 0, "remote track {remote.ssrc}")
-    let echoed = arrives(t, microphone, remote, 1000, 120, 5)
-    testing.error_if(t, echoed != 5, "{echoed} of 5 packets echoed")
-
-    let camera = add_track(peer.handle, Kind.Video, [vp8()]) or panic("video track")
-    let with_video = create_offer(peer.handle) or panic("offer video")
-    write_command(stdin, "offer", with_video)
-    let video_answer = read_description(lines)
-    apply_answer(peer.handle, video_answer) or panic("apply the video answer")
-    testing.error_if(t, sdp.mid(video_answer.media[2]) != some("2") || sdp.direction(video_answer, video_answer.media[2]) != sdp.Direction.RecvOnly, "pion answered the video section {sdp.format(video_answer)}")
-    let video_echoed = arrives(t, camera, remote, 2000, 700, 5)
-    testing.error_if(t, video_echoed != 5, "{video_echoed} of 5 video packets echoed")
-    ping(t, ours, "after adding video")
-
-    stdin.write(bytes("add-video\n")) or panic("ask pion for video")
-    let pion_video = read_description(lines)
-    let video_back = create_answer(peer.handle, pion_video) or panic("answer the pion video offer")
-    write_command(stdin, "answer", video_back)
-    let added = pion_video.media.len - 1
-    testing.error_if(t, sdp.mid(pion_video.media[2]) != some("2") || sdp.direction(video_back, video_back.media[added]) == sdp.Direction.Inactive, "pion's video offer {sdp.format(pion_video)}")
-    let seen = next_track(tracks) ?? panic("pion's video track was not announced")
-    testing.error_if(t, seen.kind != Kind.Video, "pion's new track is {kind_name(seen.kind)}")
-    let frame: rtp.Packet? = select {
-        p = <-seen.packets => p
-        after(10000) => none
-    }
-    testing.error_if(t, frame == none, "no packet on pion's video track")
-    ping(t, ours, "after pion added video")
-
-    if low_offers {
-        restart_ice(peer.handle) or panic("restart ice")
-        let restart = create_offer(peer.handle) or panic("restart offer")
-        write_command(stdin, "offer", restart)
-        datachannel.send_text(ours, "during the restart") or panic("send during the restart")
-        let restarted = read_description(lines)
-        forget_selections(selected)
-        apply_answer(peer.handle, restarted) or panic("apply the restart answer")
-        echo_of(t, ours, "during the restart")
-        testing.error_if(t, ufrag(restart) == local_ufrag || ufrag(restarted) == remote_ufrag, "credentials kept across the restart")
-    } else {
-        stdin.write(bytes("restart\n")) or panic("ask pion to restart")
-        let restart = read_description(lines)
-        forget_selections(selected)
-        let restarted = create_answer(peer.handle, restart) or panic("answer the restart")
-        write_command(stdin, "answer", restarted)
-        ping(t, ours, "during the restart")
-        testing.error_if(t, ufrag(restart) == remote_ufrag || ufrag(restarted) == local_ufrag, "credentials kept across the restart")
-    }
-    let reselected: ice.Kind? = select {
-        s = <-selected => s
-        after(15000) => none
-    }
-    testing.error_if(t, reselected == none, "no pair selected after the ICE restart")
-    ping(t, ours, "after the restart")
-    let after_restart = arrives(t, microphone, remote, 3000, 80, 5)
-    testing.error_if(t, after_restart != 5, "{after_restart} of 5 packets echoed after the restart")
-    stdin.close()
+    ""
 }
 
-fn refuses_channel(h: Handle) -> bool {
-    let opened = create_data_channel(h, datachannel.Options { label: "refused" }) catch {
-        _ => return true
-    }
-    datachannel.close_channel(opened)
-    false
+fn sending_in(d: sdp.Direction) -> bool {
+    d == sdp.Direction.SendRecv || d == sdp.Direction.SendOnly
 }
 
-fn test_data_channel_section_added_later(t: *testing.T) {
-    let binary = pion_helper(t, peer_source, "pionpeer") ?? return
-    let command = process.Command {
-        program: "timeout"
-        args: ["60", binary, "offer-media"]
-        stdin: process.Stdio.Piped
-        stdout: process.Stdio.Piped
-        stderr: process.Stdio.Null
-    }
-    using child = process.start(command) or panic("start the pion peer")
-    let stdin = child.handle.stdin ?? panic("no stdin")
-    let lines = new(Lines { stream: child.handle.stdout ?? panic("no stdout"), pending: "" })
-    using peer = open(Config { bind: ["127.0.0.1"] }) or panic("open")
-    add_track(peer.handle, Kind.Audio, [opus()]) or panic("track")
-    let answer = create_answer(peer.handle, read_description(lines)) or panic("answer the pion offer")
-    write_description(stdin, answer)
-    testing.error_if(t, answer.media.len != 1, "the first answer has {answer.media.len} sections")
-    wait_connected(peer.handle) or panic("connect")
-    testing.error_if(t, !refuses_channel(peer.handle), "a data channel opened without a data channel section")
-    let offer = create_offer(peer.handle) or panic("offer the data channel section")
-    testing.error_if(t, offer.media.len != 2 || !sdp.is_data_channel(offer.media[1]), "the offer is {sdp.format(offer)}")
-    write_command(stdin, "offer", offer)
-    apply_answer(peer.handle, read_description(lines)) or panic("apply the pion answer")
-    let ours = create_data_channel(peer.handle, datachannel.Options { label: "low" }) or panic("channel after the data channel section")
-    ping(t, ours, "over the added section")
-    stop_section(peer.handle, "1") or panic("stop the data channel section")
-    write_command(stdin, "offer", create_offer(peer.handle) or panic("offer without the data channel section"))
-    apply_answer(peer.handle, read_description(lines)) or panic("apply the answer without the data channel section")
-    let ended: bool = select {
-        m = <-ours.messages => m == none
-        after(3000) => false
-    }
-    testing.error_if(t, !ended, "the channel did not end within 3 seconds of the section stopping")
-    stdin.close()
+fn receiving_in(d: sdp.Direction) -> bool {
+    d == sdp.Direction.SendRecv || d == sdp.Direction.RecvOnly
 }
 
-fn test_low_offers_and_pion_answers(t: *testing.T) {
-    let binary = pion_helper(t, peer_source, "pionpeer") ?? return
-    exchange(t, binary, true)
+fn reversed(d: sdp.Direction) -> sdp.Direction {
+    match d {
+        SendOnly => sdp.Direction.RecvOnly
+        RecvOnly => sdp.Direction.SendOnly
+        _ => d
+    }
 }
 
-fn test_pion_offers_and_low_answers(t: *testing.T) {
-    let binary = pion_helper(t, peer_source, "pionpeer") ?? return
-    exchange(t, binary, false)
+enum Move {
+    AddTrack(side: i64, video: bool)
+    DropTrack(side: i64)
+    Restart(side: i64)
+    Exchange(offerer: i64)
+    OfferOnly(side: i64)
+    Withdraw(side: i64)
+    AnswerTooEarly(side: i64)
+    ApplyStale(side: i64)
+}
+
+fn random_move(mut r: rand.Rng) -> Move {
+    let side = rand.below(mut r, 2)
+    match rand.below(mut r, 21) {
+        < 5 => Move.AddTrack(side, rand.chance(mut r, 0.4))
+        < 6 => Move.DropTrack(side)
+        < 8 => Move.Restart(side)
+        < 15 => Move.Exchange(side)
+        < 17 => Move.OfferOnly(side)
+        < 19 => Move.Withdraw(side)
+        < 20 => Move.AnswerTooEarly(side)
+        _ => Move.ApplyStale(side)
+    }
+}
+
+struct Party {
+    tracks: Track[]
+    has_lines: bool
+    restart: bool
+    ufrag: str
+    remote: str
+    pending: sdp.Session?
+    seen: sdp.Session?
+}
+
+fn party() -> *Party {
+    new(Party { tracks: [], has_lines: false, restart: false, ufrag: "", remote: "", pending: none, seen: none })
+}
+
+fn live(p: *Party, video: bool) -> i64 {
+    slices.count(p.tracks, fn(t: Track) -> bool { (t.kind == Kind.Video) == video })
+}
+
+fn rtp_sending(s: sdp.Session, kind: str) -> i64 {
+    var n = 0
+    for m in s.media {
+        if m.port != 0 && m.kind == kind && sending_in(sdp.direction(s, m)) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn data_sections(s: sdp.Session) -> i64 {
+    slices.count(s.media, fn(m: sdp.Media) -> bool { m.port != 0 && sdp.is_data_channel(m) })
+}
+
+fn refused_with(e: Error, want: Error) -> bool {
+    match e {
+        WrongState => match want {
+            WrongState => true
+            _ => false
+        }
+        Invalid(_) => match want {
+            Invalid(_) => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+fn sections_agree(offer: sdp.Session, answer: sdp.Session, o: Handle, a: Handle) -> bool {
+    if answer.media.len != offer.media.len {
+        return false
+    }
+    let mine = transceivers(o) or return false
+    let theirs = transceivers(a) or return false
+    if mine.len < offer.media.len || theirs.len < offer.media.len {
+        return false
+    }
+    for i, m in offer.media {
+        let reply = answer.media[i]
+        if sdp.mid(m) != sdp.mid(reply) || mine[i].mid != (sdp.mid(m) ?? "") || theirs[i].mid != (sdp.mid(m) ?? "") {
+            return false
+        }
+        if m.port == 0 && reply.port != 0 {
+            return false
+        }
+        if m.port == 0 || reply.port == 0 || sdp.is_data_channel(m) {
+            continue
+        }
+        let asked = sdp.direction(offer, m)
+        let answered = sdp.direction(answer, reply)
+        if reply.kind != m.kind || sending_in(answered) && !receiving_in(asked) || receiving_in(answered) && !sending_in(asked) {
+            return false
+        }
+        if theirs[i].current != answered || mine[i].current != reversed(answered) {
+            return false
+        }
+    }
+    true
+}
+
+fn offer_agrees(p: *Party, offer: sdp.Session, data: bool) -> bool {
+    let offered_ufrag = transport_ufrag(offer)
+    var agrees = p.ufrag.len == 0 || (offered_ufrag != p.ufrag) == p.restart
+    agrees = agrees && rtp_sending(offer, "audio") == live(p, false) && rtp_sending(offer, "video") == live(p, true)
+    agrees = agrees && data_sections(offer) == (if data { 1 } else { 0 })
+    if p.restart {
+        p.remote = ""
+    }
+    p.restart = false
+    p.ufrag = offered_ufrag
+    p.has_lines = true
+    p.seen = offer
+    agrees
+}
+
+fn answer_agrees(peers: Handle[], parties: *Party[], o: i64, offer: sdp.Session, data: bool) -> bool {
+    let a = 1 - o
+    let po = parties[o]
+    let pa = parties[a]
+    let offered_ufrag = transport_ufrag(offer)
+    let answer = create_answer(peers[a], without_candidates(offer)) or return false
+    let answered_ufrag = transport_ufrag(answer)
+    let remote_restarted = pa.remote.len > 0 && offered_ufrag != pa.remote
+    var agrees = pa.ufrag.len == 0 || (answered_ufrag != pa.ufrag) == remote_restarted
+    agrees = agrees && rtp_sending(answer, "audio") <= live(pa, false) && rtp_sending(answer, "video") <= live(pa, true)
+    agrees = agrees && data_sections(answer) == (if data { 1 } else { 0 })
+    apply_answer(peers[o], without_candidates(answer)) or return false
+    agrees = agrees && sections_agree(offer, answer, peers[o], peers[a])
+    agrees = agrees && (signaling(peers[o]) or Signaling.HaveLocalOffer) == Signaling.Stable && (signaling(peers[a]) or Signaling.HaveLocalOffer) == Signaling.Stable
+    po.pending = none
+    po.remote = answered_ufrag
+    pa.ufrag = answered_ufrag
+    pa.remote = offered_ufrag
+    pa.has_lines = true
+    pa.seen = answer
+    agrees
+}
+
+fn exchange_agrees(peers: Handle[], parties: *Party[], o: i64, data: bool) -> bool {
+    let a = 1 - o
+    let po = parties[o]
+    let pa = parties[a]
+    if po.pending != none {
+        let _ = create_offer(peers[o]) catch {
+            e => return refused_with(e, Error.WrongState)
+        }
+        return false
+    }
+    match pa.pending {
+        some(waiting) => return answer_agrees(peers, parties, a, waiting, data)
+        none => {}
+    }
+    let offer = create_offer(peers[o]) catch {
+        e => return !po.has_lines && !data && refused_with(e, Error.Invalid(""))
+    }
+    let made = (po.has_lines || data) && offer_agrees(po, offer, data) && (signaling(peers[o]) or Signaling.Stable) == Signaling.HaveLocalOffer
+    made && answer_agrees(peers, parties, o, offer, data)
+}
+
+fn step_agrees(peers: Handle[], parties: *Party[], m: Move, data: bool) -> bool {
+    match m {
+        AddTrack(side, video) => {
+            let codecs = if video { [vp8()] } else { [opus()] }
+            let track = add_track(peers[side], if video { Kind.Video } else { Kind.Audio }, codecs) or return false
+            parties[side].tracks.push(track)
+            parties[side].has_lines = true
+            true
+        }
+        DropTrack(side) => {
+            let p = parties[side]
+            if p.tracks.len == 0 {
+                return true
+            }
+            remove_track(p.tracks[0]) or return false
+            p.tracks = p.tracks[1..]
+            true
+        }
+        Restart(side) => {
+            restart_ice(peers[side]) or return false
+            parties[side].restart = true
+            true
+        }
+        Exchange(offerer) => exchange_agrees(peers, parties, offerer, data)
+        OfferOnly(side) => {
+            let p = parties[side]
+            let made = create_offer(peers[side]) catch {
+                e => return refused_with(e, if p.pending != none { Error.WrongState } else { Error.Invalid("") }) && (p.pending != none || !p.has_lines && !data)
+            }
+            if p.pending != none || !offer_agrees(p, made, data) {
+                return false
+            }
+            p.pending = made
+            (signaling(peers[side]) or Signaling.Stable) == Signaling.HaveLocalOffer
+        }
+        Withdraw(side) => {
+            let p = parties[side]
+            rollback(peers[side]) catch {
+                e => return p.pending == none && refused_with(e, Error.WrongState)
+            }
+            if p.pending == none {
+                return false
+            }
+            p.pending = none
+            (signaling(peers[side]) or Signaling.HaveLocalOffer) == Signaling.Stable
+        }
+        AnswerTooEarly(side) => {
+            let p = parties[side]
+            let offer = p.pending ?? return true
+            let _ = create_answer(peers[side], without_candidates(offer)) catch {
+                e => return refused_with(e, Error.WrongState)
+            }
+            false
+        }
+        ApplyStale(side) => {
+            let p = parties[side]
+            let stale = p.seen ?? return true
+            if p.pending != none {
+                return true
+            }
+            apply_answer(peers[side], stale) catch {
+                e => return refused_with(e, Error.WrongState)
+            }
+            false
+        }
+    }
+}
+
+fn test_offers_and_answers_follow_a_model_of_the_exchange(t: *testing.T) {
+    let _ = t.check_commands(40, 121, 10, random_move, fn(moves: Move[]) -> bool {
+        let data = moves.len % 3 != 0
+        using first = open(Config { bind: ["127.0.0.1"], data_channels: data }) or return false
+        using second = open(Config { bind: ["127.0.0.1"], data_channels: data }) or return false
+        let peers = [first.handle, second.handle]
+        let parties = [party(), party()]
+        for m in moves {
+            if !step_agrees(peers, parties, m, data) {
+                return false
+            }
+        }
+        true
+    })
 }

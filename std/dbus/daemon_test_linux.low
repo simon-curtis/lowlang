@@ -1,6 +1,8 @@
 import std/file
 import std/io
 import std/process
+import std/rand
+import std/slices
 import std/sys
 import std/testing
 import std/text
@@ -21,6 +23,10 @@ struct Tool {
     ok: bool
 }
 
+struct Counter {
+    n: i64
+}
+
 fn python_service() -> str {
     text.join([
         "import sys",
@@ -38,27 +44,28 @@ fn python_service() -> str {
         "    <signal name='Tick'><arg type='u' name='n'/></signal>",
         "  </interface>",
         "</node>'''",
-        "labels = dict(current='start')",
+        "state = dict(label='start', ticks=0)",
         "",
         "def on_call(conn, sender, path, iface, method, params, invocation):",
         "    if method == 'Echo':",
-        "        conn.emit_signal(None, path, iface, 'Tick', GLib.Variant('(u)', (7,)))",
+        "        state['ticks'] += 1",
+        "        conn.emit_signal(None, path, iface, 'Tick', GLib.Variant('(u)', (state['ticks'],)))",
         "        invocation.return_value(GLib.Variant('(s)', ('py: ' + params.unpack()[0],)))",
         "    elif method == 'Sum':",
         "        invocation.return_value(GLib.Variant('(x)', (sum(params.unpack()[0]),)))",
         "    elif method == 'Details':",
-        "        details = dict(name=GLib.Variant('s', 'python'), count=GLib.Variant('u', 5))",
+        "        details = dict(name=GLib.Variant('s', state['label']), count=GLib.Variant('u', state['ticks']))",
         "        invocation.return_value(GLib.Variant('(a{{sv}})', (details,)))",
         "    elif method == 'Fail':",
-        "        invocation.return_dbus_error('org.example.Py.Failed', 'python says no')",
+        "        invocation.return_dbus_error('org.example.Py.Failed', 'python says no ' + str(state['ticks']))",
         "",
         "def on_get(conn, sender, path, iface, name):",
         "    if name == 'Count':",
-        "        return GLib.Variant('u', 5)",
-        "    return GLib.Variant('s', labels['current'])",
+        "        return GLib.Variant('u', state['ticks'])",
+        "    return GLib.Variant('s', state['label'])",
         "",
         "def on_set(conn, sender, path, iface, name, value):",
-        "    labels['current'] = value.unpack()",
+        "    state['label'] = value.unpack()",
         "    return True",
         "",
         "flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION",
@@ -154,10 +161,6 @@ fn connect(t: *testing.T, d: Daemon) -> *ConnectionHandle {
 }
 
 fn run_tool(t: *testing.T, program: str, args: str[]) -> Tool {
-    let found = process.find(program) ?? ""
-    if found.len == 0 {
-        t.skip("{program} is not installed")
-    }
     let out = process.run(process.command(program, args), []) catch {
         e => {
             t.error("{program}: {e}")
@@ -165,6 +168,29 @@ fn run_tool(t: *testing.T, program: str, args: str[]) -> Tool {
         }
     }
     Tool { out: str(out.stdout), err: str(out.stderr), ok: process.success(out.status) }
+}
+
+fn need_tool(t: *testing.T, program: str) {
+    if (process.find(program) ?? "").len == 0 {
+        t.skip("{program} is not installed")
+    }
+}
+
+fn letters(mut r: rand.Rng, least: i64, most: i64) -> str {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, least, most) {
+        let c = u8(rand.below(mut r, 26))
+        out.push(if rand.chance(mut r, 0.5) { 'a' + c } else { 'A' + c })
+    }
+    str(out)
+}
+
+fn random_bytes(mut r: rand.Rng, most: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, most) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
 }
 
 fn echo(c: Call) -> Value[] ! Error {
@@ -176,7 +202,7 @@ fn add(c: Call) -> Value[] ! Error {
 }
 
 fn explode(c: Call) -> Value[] ! Error {
-    fail Error.Remote("org.example.Low.Exploded", "boom")
+    fail Error.Remote("org.example.Low.Exploded", "boom {string_of(c.message.body[0])?}")
 }
 
 fn describe(c: Call) -> Value[] ! Error {
@@ -184,16 +210,27 @@ fn describe(c: Call) -> Value[] ! Error {
 }
 
 fn size_of_descriptor(c: Call) -> Value[] ! Error {
-    let buf = io.buffer(64)
-    let n = sys.read(c.message.fds[0], buf) catch {
-        e => fail Error.Io(e)
+    var all: u8[] = []
+    let buf = io.buffer(4096)
+    for {
+        let n = sys.read(c.message.fds[0], buf) catch {
+            e => fail Error.Io(e)
+        }
+        if n == 0 {
+            break
+        }
+        io.append(mut all, buf[..n])
     }
     sys.close_fd(c.message.fds[0])
-    [Value.String(str(buf[..n]))]
+    [Value.Bytes(all)]
 }
 
 fn echo_bytes(c: Call) -> Value[] ! Error {
     [Value.Bytes(bytes_of(c.message.body[0])?)]
+}
+
+fn mirror(c: Call) -> Value[] ! Error {
+    c.message.body
 }
 
 fn low_spec(level: *Level) -> InterfaceSpec {
@@ -203,9 +240,10 @@ fn low_spec(level: *Level) -> InterfaceSpec {
             MethodSpec { name: "Echo", in_signature: "s", out_signature: "s", in_names: ["text"], out_names: ["reply"], handler: echo },
             MethodSpec { name: "Add", in_signature: "ii", out_signature: "i", handler: add },
             MethodSpec { name: "Describe", out_signature: "a{{sv}}", handler: describe },
-            MethodSpec { name: "Explode", handler: explode },
-            MethodSpec { name: "ReadDescriptor", in_signature: "h", out_signature: "s", handler: size_of_descriptor },
+            MethodSpec { name: "Explode", in_signature: "s", handler: explode },
+            MethodSpec { name: "ReadDescriptor", in_signature: "h", out_signature: "ay", handler: size_of_descriptor },
             MethodSpec { name: "EchoBytes", in_signature: "ay", out_signature: "ay", handler: echo_bytes },
+            MethodSpec { name: "Mirror", in_signature: "v", out_signature: "v", handler: mirror },
         ],
         properties: [
             read_write_property("Volume", "i", fn() -> Value ! Error { Value.Int32(i32(level.value)) }, fn(v) ! Error {
@@ -233,90 +271,511 @@ fn serve_low(t: *testing.T, d: Daemon, level: *Level) -> *ConnectionHandle {
     h
 }
 
-fn test_hello_and_name_ownership(t: *testing.T) {
-    with_daemon(t, fn(t, d) {
-        let a_handle = connect(t, d)
-        using a = adopt(a_handle)
-        let b_handle = connect(t, d)
-        using b = adopt(b_handle)
-        t.is_true(text.starts_with(unique_name(a), ":1."))
-        t.not_equal(unique_name(a), unique_name(b))
-        t.is_true(passes_fds(a))
-        let addresses = parse_addresses(d.address) or []
-        t.equal(server_guid(a), address_guid(addresses[0]))
-        t.equal(request_name(a, "org.example.Name", 0) or NameReply.Exists, NameReply.PrimaryOwner)
-        t.equal(request_name(a, "org.example.Name", 0) or NameReply.Exists, NameReply.AlreadyOwner)
-        t.equal(request_name(b, "org.example.Name", name_do_not_queue) or NameReply.PrimaryOwner, NameReply.Exists)
-        t.equal(request_name(b, "org.example.Name", 0) or NameReply.PrimaryOwner, NameReply.InQueue)
-        t.is_true(name_has_owner(b, "org.example.Name") or false)
-        t.is_false(name_has_owner(b, "org.example.Unowned") or true)
-        t.equal(release_name(b, "org.example.Unowned") or ReleaseReply.Released, ReleaseReply.NonExistent)
-        t.equal(release_name(a, "org.example.Name") or ReleaseReply.NonExistent, ReleaseReply.Released)
-        t.is_true(name_has_owner(a, "org.example.Name") or false)
-        t.equal(release_name(b, "org.example.Name") or ReleaseReply.NonExistent, ReleaseReply.Released)
-        t.is_false(name_has_owner(a, "org.example.Name") or true)
-        request_name(a, "org.example.Replaceable", name_allow_replacement) or panic("request")
-        t.equal(request_name(b, "org.example.Replaceable", name_replace_existing) or NameReply.Exists, NameReply.PrimaryOwner)
-        request_name(a, "nodots", 0) catch {
-            e => {
-                t.equal("{e}", "{Error.Name("invalid bus name \"nodots\"")}")
-                return
-            }
+fn refusal(h: *ConnectionHandle, m: Message) -> str {
+    let _ = call_on(h, m) catch {
+        e => return match e {
+            Remote(name, message) => "{name}: {message}"
+            _ => "{e}"
         }
-        t.error("a bus name without a dot was accepted")
-    })
+    }
+    ""
 }
 
-fn test_calls_to_an_unknown_name_fail_with_the_daemon_error(t: *testing.T) {
+fn low_call(member: str, body: Value[]) -> Message {
+    method_call("org.example.Low", "/org/example/Low", "org.example.Low", member, body)
+}
+
+enum NameOp {
+    Ask(who: i64, name: i64, flags: i64)
+    Give(who: i64, name: i64)
+    Owned(who: i64, name: i64)
+}
+
+fn random_name_op(mut r: rand.Rng) -> NameOp {
+    let who = rand.below(mut r, 3)
+    let name = rand.below(mut r, 2)
+    match rand.below(mut r, 5) {
+        < 3 => NameOp.Ask(who, name, rand.below(mut r, 8))
+        < 4 => NameOp.Give(who, name)
+        _ => NameOp.Owned(who, name)
+    }
+}
+
+struct Holder {
+    who: i64
+    flags: i64
+}
+
+struct Queue {
+    holders: Holder[]
+}
+
+fn ask_model(q: *Queue, who: i64, flags: i64) -> NameReply {
+    if q.holders.len == 0 {
+        q.holders.push(Holder { who, flags })
+        return NameReply.PrimaryOwner
+    }
+    let owner = q.holders[0]
+    if owner.who == who {
+        q.holders[0] = Holder { who, flags }
+        return NameReply.AlreadyOwner
+    }
+    let replaceable = owner.flags & name_allow_replacement != 0
+    let replacing = flags & name_replace_existing != 0
+    let no_queue = flags & name_do_not_queue != 0
+    var rest: Holder[] = []
+    for h in q.holders[1..] {
+        if h.who != who {
+            rest.push(h)
+        }
+    }
+    if no_queue && (!replaceable || !replacing) {
+        q.holders = slices.concat([owner], rest)
+        return NameReply.Exists
+    }
+    if replaceable && replacing {
+        var next = [Holder { who, flags }]
+        if owner.flags & name_do_not_queue == 0 {
+            next.push(owner)
+        }
+        q.holders = slices.concat(next, rest)
+        return NameReply.PrimaryOwner
+    }
+    var queued = false
+    for i in 1..q.holders.len {
+        if q.holders[i].who == who {
+            q.holders[i] = Holder { who, flags }
+            queued = true
+        }
+    }
+    if !queued {
+        q.holders.push(Holder { who, flags })
+    }
+    NameReply.InQueue
+}
+
+fn give_model(q: *Queue, who: i64) -> ReleaseReply {
+    if q.holders.len == 0 {
+        return ReleaseReply.NonExistent
+    }
+    var kept: Holder[] = []
+    for h in q.holders {
+        if h.who != who {
+            kept.push(h)
+        }
+    }
+    if kept.len == q.holders.len {
+        return ReleaseReply.NotOwner
+    }
+    q.holders = kept
+    ReleaseReply.Released
+}
+
+fn test_name_requests_answer_as_a_model_of_the_owner_queue_says(t: *testing.T) {
     with_daemon(t, fn(t, d) {
-        let c_handle = connect(t, d)
-        using c = adopt(c_handle)
-        let _ = call(c, method_call("org.example.Nobody", "/", "org.example.I", "M", [])) catch {
-            e => {
-                match e {
-                    Remote(name, _) => t.equal(name, "org.freedesktop.DBus.Error.ServiceUnknown")
-                    _ => t.error("wrong error {e}")
+        var conns: *ConnectionHandle[] = []
+        for _ in 0..3 {
+            conns.push(connect(t, d))
+        }
+        let round = new(Counter { n: 0 })
+        let _ = t.check_commands(60, 101, 14, random_name_op, fn(ops: NameOp[]) -> bool {
+            round.n += 1
+            let names = ["org.example.R{round.n}.First", "org.example.R{round.n}.Second"]
+            let queues = [new(Queue { holders: [] }), new(Queue { holders: [] })]
+            for op in ops {
+                let ok = match op {
+                    Ask(who, name, flags) => {
+                        let got = request_name_on(conns[who], names[name], flags) or return false
+                        got == ask_model(queues[name], who, flags)
+                    }
+                    Give(who, name) => {
+                        let got = release_name_on(conns[who], names[name]) or return false
+                        got == give_model(queues[name], who)
+                    }
+                    Owned(who, name) => {
+                        let got = name_has_owner_on(conns[who], names[name]) or return false
+                        got == (queues[name].holders.len > 0)
+                    }
                 }
-                return
+                if !ok {
+                    return false
+                }
             }
+            for i, q in queues {
+                for h in q.holders {
+                    let _ = release_name_on(conns[h.who], names[i]) or ReleaseReply.NotOwner
+                }
+            }
+            true
+        })
+        for c in conns {
+            shutdown_on(c)
         }
-        t.error("the call succeeded")
     })
 }
 
-fn test_low_client_and_low_service_through_the_daemon(t: *testing.T) {
+fn valid_name_model(s: str) -> bool {
+    if s.len == 0 || s.len > 255 || s[0] == ':' {
+        return false
+    }
+    let parts = text.split(s, u8('.'))
+    if parts.len < 2 {
+        return false
+    }
+    for part in parts {
+        if part.len == 0 || part[0] >= '0' && part[0] <= '9' {
+            return false
+        }
+        for i in 0..part.len {
+            let c = part[i]
+            if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn test_a_well_known_name_is_owned_exactly_when_a_model_of_the_name_rules_accepts_it(t: *testing.T) {
+    with_daemon(t, fn(t, d) {
+        let h = connect(t, d)
+        let _ = t.check_property(150, 102, fn(mut r: rand.Rng) -> str {
+            let alphabet: u8[] = ['a', 'Z', '0', '_', '-', '.', '.', ':', '/', ' ']
+            var out: u8[] = []
+            if rand.chance(mut r, 0.5) {
+                io.append(mut out, bytes("x{rand.below(mut r, 1000000)}."))
+            }
+            for _ in 0..rand.between(mut r, 0, 8) {
+                out.push(rand.pick(mut r, alphabet) ?? 'a')
+            }
+            if rand.chance(mut r, 0.02) {
+                for _ in 0..250 {
+                    out.push('a')
+                }
+            }
+            str(out)
+        }, fn(name: str) -> bool {
+            let reply = request_name_on(h, name, name_do_not_queue) catch {
+                e => return !valid_name_model(name) && match e {
+                    Name(_) => true
+                    _ => false
+                }
+            }
+            let owned = name_has_owner_on(h, name) or return false
+            let released = release_name_on(h, name) or return false
+            let gone = name_has_owner_on(h, name) or return false
+            valid_name_model(name) && reply == NameReply.PrimaryOwner && owned && released == ReleaseReply.Released && !gone
+        })
+        shutdown_on(h)
+    })
+}
+
+fn test_each_connection_gets_its_own_unique_name_and_unknown_names_fail(t: *testing.T) {
+    with_daemon(t, fn(t, d) {
+        let addresses = parse_addresses(d.address) or []
+        let _ = t.check_property(8, 103, fn(mut r: rand.Rng) -> i64[] {
+            var picks: i64[] = []
+            for _ in 0..rand.between(mut r, 1, 4) {
+                picks.push(rand.below(mut r, 1000000))
+            }
+            picks
+        }, fn(picks: i64[]) -> bool {
+            var seen: str[] = []
+            var agrees = true
+            for pick in picks {
+                let h = connect(t, d)
+                let name = unique_name_on(h)
+                agrees = agrees && text.starts_with(name, ":1.") && !slices.contains(seen, name) && passes_fds_on(h) && server_guid_on(h) == address_guid(addresses[0])
+                seen.push(name)
+                let refused = refusal(h, method_call("org.example.Nobody{pick}", "/", "org.example.I", "M", []))
+                agrees = agrees && text.starts_with(refused, "org.freedesktop.DBus.Error.ServiceUnknown: ")
+                shutdown_on(h)
+            }
+            agrees
+        })
+    })
+}
+
+fn random_path(mut r: rand.Rng) -> str {
+    if rand.chance(mut r, 0.2) {
+        return "/"
+    }
+    var parts: str[] = []
+    for _ in 0..rand.between(mut r, 1, 3) {
+        parts.push(rand.pick(mut r, ["a", "B_c", "x9"]) ?? "a")
+    }
+    "/{text.join(parts, "/")}"
+}
+
+fn random_value(mut r: rand.Rng, depth: i64) -> Value {
+    let top = if depth > 2 { 12 } else { 17 }
+    match rand.below(mut r, top) {
+        0 => Value.Byte(u8(rand.below(mut r, 256)))
+        1 => Value.Boolean(rand.chance(mut r, 0.5))
+        2 => Value.Int16(rand.between(mut r, -32768, 32767))
+        3 => Value.UInt16(u16(rand.below(mut r, 65536)))
+        4 => Value.Int32(i32(rand.between(mut r, -2147483648, 2147483647)))
+        5 => Value.UInt32(u32(rand.below(mut r, 4294967296)))
+        6 => Value.Int64(i64(rand.next(mut r) >> 1) - 4611686018427387904)
+        7 => Value.UInt64(rand.next(mut r))
+        8 => Value.Double(f64(rand.between(mut r, -1000000, 1000000)) / 64.0)
+        9 => Value.String(letters(mut r, 0, 12))
+        10 => Value.ObjectPath(random_path(mut r))
+        11 => Value.Signature(rand.pick(mut r, ["", "s", "ai", "a{{sv}}", "(ix)", "v"]) ?? "")
+        12 => Value.Bytes(random_bytes(mut r, 12))
+        13 => {
+            let kind = rand.below(mut r, 3)
+            var items: Value[] = []
+            for _ in 0..rand.between(mut r, 0, 3) {
+                items.push(match kind {
+                    0 => Value.Int32(i32(rand.between(mut r, -1000, 1000)))
+                    1 => Value.String(letters(mut r, 0, 5))
+                    _ => variant(random_value(mut r, depth + 1))
+                })
+            }
+            Value.Array(["i", "s", "v"][kind], items)
+        }
+        14 => {
+            var fields: Value[] = []
+            for _ in 0..rand.between(mut r, 1, 3) {
+                fields.push(random_value(mut r, depth + 1))
+            }
+            Value.Struct(fields)
+        }
+        15 => variant(random_value(mut r, depth + 1))
+        _ => {
+            let entries: [str: Value] = [:]
+            for _ in 0..rand.between(mut r, 0, 3) {
+                entries[letters(mut r, 1, 4)] = random_value(mut r, depth + 1)
+            }
+            dict(entries)
+        }
+    }
+}
+
+fn same_values(a: Value[], b: Value[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if !same_value(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_value(a: Value, b: Value) -> bool {
+    match a {
+        Variant(x) => match b {
+            Variant(y) => same_value(*x, *y)
+            _ => false
+        }
+        DictEntry(k, v) => match b {
+            DictEntry(k2, v2) => same_value(*k, *k2) && same_value(*v, *v2)
+            _ => false
+        }
+        Struct(xs) => match b {
+            Struct(ys) => same_values(xs, ys)
+            _ => false
+        }
+        Array(e, xs) => match b {
+            Array(e2, ys) => e == e2 && same_values(xs, ys)
+            _ => false
+        }
+        Bytes(xs) => match b {
+            Bytes(ys) => slices.equal(xs, ys)
+            _ => false
+        }
+        _ => "{a}" == "{b}"
+    }
+}
+
+enum Spoiled {
+    Clean
+    Nul
+    BadPath
+    Wide16
+    BadSignature
+}
+
+struct Mirrored {
+    value: Value
+    spoiled: Spoiled
+}
+
+fn spoil(v: Value, how: Spoiled) -> Value {
+    let bad = match how {
+        Nul => Value.String("a\0b")
+        BadPath => Value.ObjectPath("/a//b")
+        Wide16 => Value.Int16(40000)
+        BadSignature => Value.Signature("a{{")
+        Clean => return v
+    }
+    Value.Struct([v, bad])
+}
+
+fn test_any_value_crosses_the_daemon_unchanged_and_a_spoiled_one_is_refused_before_sending(t: *testing.T) {
+    with_daemon(t, fn(t, d) {
+        let level = new(Level { value: 1 })
+        let service_handle = serve_low(t, d, level)
+        using service = adopt(service_handle)
+        let client_handle = connect(t, d)
+        using client = adopt(client_handle)
+        let _ = t.check_property(150, 104, fn(mut r: rand.Rng) -> Mirrored {
+            let spoiled = if rand.chance(mut r, 0.8) { Spoiled.Clean } else { rand.pick(mut r, [Spoiled.Nul, Spoiled.BadPath, Spoiled.Wide16, Spoiled.BadSignature]) ?? Spoiled.Nul }
+            Mirrored { value: random_value(mut r, 0), spoiled }
+        }, fn(m: Mirrored) -> bool {
+            let sent = [variant(spoil(m.value, m.spoiled))]
+            let reply = call_on(client_handle, low_call("Mirror", sent)) catch {
+                e => return match m.spoiled {
+                    Clean => false
+                    _ => match e {
+                        Marshal(_) => true
+                        Name(_) => true
+                        Signature(_) => true
+                        _ => false
+                    }
+                }
+            }
+            match m.spoiled {
+                Clean => same_values(reply.body, sent) && reply.sender == unique_name_on(service_handle)
+                _ => false
+            }
+        })
+        close_both(service, client)
+    })
+}
+
+struct Order {
+    text: str
+    a: i64
+    b: i64
+    volume: i64
+    data: u8[]
+    through_descriptor: bool
+}
+
+fn random_order(mut r: rand.Rng) -> Order {
+    let size = if rand.chance(mut r, 0.3) { 70000 } else { 300 }
+    Order {
+        text: letters(mut r, 0, 20)
+        a: rand.between(mut r, -1000000000, 1000000000)
+        b: rand.between(mut r, -1000000000, 1000000000)
+        volume: rand.between(mut r, -2147483648, 2147483647)
+        data: random_bytes(mut r, size)
+        through_descriptor: rand.chance(mut r, 0.3)
+    }
+}
+
+fn descriptor_echo(client: *ConnectionHandle, data: u8[]) -> bool {
+    let ends = sys.pipe(false) or return false
+    sys.write_all(ends.second, data) or return false
+    sys.close_fd(ends.second)
+    let reply = call_on(client, low_call("ReadDescriptor", [Value.UnixFd(ends.first)])) or return false
+    sys.close_fd(ends.first)
+    slices.equal(bytes_of(reply.body[0]) or [], data)
+}
+
+fn test_a_low_service_answers_a_low_client_through_the_daemon_as_its_handlers_say(t: *testing.T) {
     with_daemon(t, fn(t, d) {
         let level = new(Level { value: 7 })
         let service_handle = serve_low(t, d, level)
         using service = adopt(service_handle)
         let client_handle = connect(t, d)
         using client = adopt(client_handle)
-        let reply = call(client, method_call("org.example.Low", "/org/example/Low", "org.example.Low", "Echo", [Value.String("hi")])) or {
-            t.fatal("echo failed")
-            return
-        }
-        t.equal("{reply.body}", "{[Value.String("echo: hi")]}")
-        t.equal(reply.sender, unique_name(service))
-        let total = call(client, method_call("org.example.Low", "/org/example/Low", "org.example.Low", "Add", [Value.Int32(40), Value.Int32(2)])) or {
-            t.fatal("add failed")
-            return
-        }
-        t.equal(int_of(total.body[0]) or -1, 42)
-        let volume = get_property(client, "org.example.Low", "/org/example/Low", "org.example.Low", "Volume") or Value.Int32(-1)
-        t.equal(int_of(volume) or -1, 7)
-        set_property(client, "org.example.Low", "/org/example/Low", "org.example.Low", "Volume", Value.Int32(9)) or t.error("set_property failed")
-        t.equal(level.value, 9)
+        let _ = t.check_property(40, 105, random_order, fn(o: Order) -> bool {
+            let echoed = call_on(client_handle, low_call("Echo", [Value.String(o.text)])) or return false
+            let total = call_on(client_handle, low_call("Add", [Value.Int32(i32(o.a)), Value.Int32(i32(o.b))])) or return false
+            set_property_on(client_handle, "org.example.Low", "/org/example/Low", "org.example.Low", "Volume", Value.Int32(i32(o.volume))) or return false
+            let volume = get_property_on(client_handle, "org.example.Low", "/org/example/Low", "org.example.Low", "Volume") or return false
+            let all = get_all_on(client_handle, "org.example.Low", "/org/example/Low", "org.example.Low") or return false
+            let exploded = refusal(client_handle, low_call("Explode", [Value.String(o.text)])) == "org.example.Low.Exploded: boom {o.text}"
+            let payload = if o.through_descriptor && o.data.len < 60000 { descriptor_echo(client_handle, o.data) } else {
+                let back = call_on(client_handle, low_call("EchoBytes", [Value.Bytes(o.data)])) or return false
+                slices.equal(bytes_of(back.body[0]) or [], o.data)
+            }
+            let wrong = refusal(client_handle, low_call("Echo", [Value.Int32(1)]))
+            (string_of(echoed.body[0]) or "") == "echo: {o.text}" && (int_of(total.body[0]) or 0) == o.a + o.b && level.value == o.volume && (int_of(volume) or -1) == o.volume && all.len == 2 && (string_of(all["Name"] ?? Value.Byte(0)) or "") == "low" && exploded && payload && text.starts_with(wrong, "org.freedesktop.DBus.Error.InvalidArgs: ")
+        })
         let node = introspect(client, "org.example.Low", "/org/example/Low") or {
             t.fatal("introspect failed")
             return
         }
-        var names: str[] = []
-        for i in node.interfaces {
-            names.push(i.name)
+        let spec = low_spec(level)
+        var spec_methods: str[] = []
+        for m in spec.methods {
+            spec_methods.push(m.name)
         }
-        t.contains_item(names, "org.example.Low")
+        var served: str[] = []
+        for i in node.interfaces {
+            if i.name == spec.name {
+                for m in i.methods {
+                    served.push(m.name)
+                }
+            }
+        }
+        t.equal_slice(served, spec_methods)
         ping(client, "org.example.Low") or t.error("ping failed")
         t.equal(machine_id(client, "org.example.Low") or "", local_machine_id() or "none")
+        close_both(service, client)
+    })
+}
+
+fn test_a_large_message_crosses_the_daemon_unchanged(t: *testing.T) {
+    with_daemon(t, fn(t, d) {
+        let level = new(Level { value: 1 })
+        let service_handle = serve_low(t, d, level)
+        using service = adopt(service_handle)
+        let client_handle = connect(t, d)
+        using client = adopt(client_handle)
+        let _ = t.check_property(2, 117, fn(mut r: rand.Rng) -> u8[] { random_bytes(mut r, 4194304) }, fn(data: u8[]) -> bool {
+            let back = call_on(client_handle, low_call("EchoBytes", [Value.Bytes(data)])) or return false
+            slices.equal(bytes_of(back.body[0]) or [], data)
+        })
+        close_both(service, client)
+    })
+}
+
+fn model_children(path: str) -> str[]? {
+    let served = ["", "org", "example", "Low"]
+    let asked = if path == "/" { [""] } else { text.split(path, u8('/')) }
+    if asked.len > served.len {
+        return none
+    }
+    for i, part in asked {
+        if part != served[i] {
+            return none
+        }
+    }
+    if asked.len == served.len { [] } else { [served[asked.len]] }
+}
+
+fn test_introspection_lists_the_children_a_model_of_the_exported_paths_gives(t: *testing.T) {
+    with_daemon(t, fn(t, d) {
+        let level = new(Level { value: 1 })
+        let service_handle = serve_low(t, d, level)
+        using service = adopt(service_handle)
+        let client_handle = connect(t, d)
+        using client = adopt(client_handle)
+        let _ = t.check_property(40, 118, fn(mut r: rand.Rng) -> str {
+            var parts: str[] = []
+            for _ in 0..rand.between(mut r, 0, 4) {
+                parts.push(rand.pick(mut r, ["org", "example", "Low", "other"]) ?? "org")
+            }
+            "/{text.join(parts, "/")}"
+        }, fn(path: str) -> bool {
+            let node = introspect_on(client_handle, "org.example.Low", path) catch {
+                e => return model_children(path) == none && match e {
+                    Remote(name, _) => name == "org.freedesktop.DBus.Error.UnknownObject"
+                    _ => false
+                }
+            }
+            match model_children(path) {
+                some(children) => slices.equal(node.nodes, children)
+                none => false
+            }
+        })
         close_both(service, client)
     })
 }
@@ -330,82 +789,99 @@ fn emit(t: *testing.T, c: Connection, m: Message) {
     }
 }
 
+fn emit_on(t: *testing.T, c: *ConnectionHandle, m: Message) {
+    let _ = send_on(c, m) catch {
+        e => {
+            t.error("send: {e}")
+            0
+        }
+    }
+}
+
 fn close_both(a: Connection, b: Connection) {
     shutdown(a)
     shutdown(b)
 }
 
-fn test_signals_travel_through_the_daemon(t: *testing.T) {
-    with_daemon(t, fn(t, d) {
-        let emitter_handle = connect(t, d)
-        using emitter = adopt(emitter_handle)
-        let listener_handle = connect(t, d)
-        using listener = adopt(listener_handle)
-        let wanted = MatchRule { interface: "org.example.Sig", member: "Tick", path_namespace: "/org/example", args: [0: "keep"] }
-        let sub = subscribe(listener, wanted) or {
-            t.fatal("subscribe failed")
-            return
+fn random_signal(mut r: rand.Rng) -> Message {
+    let paths = ["/org/example/a", "/org/example/a/b", "/org/exampl", "/org/example", "/org/other", "/"]
+    let words = ["alpha", "beta", "", "keep", "org.example.Foo", "org.example.Foo.bar", "org.example.Foobar", "/aa/bb/cc", "/aa/bb/", "/aa/", "/aa"]
+    var body: Value[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        body.push(match rand.below(mut r, 5) {
+            < 3 => Value.String(rand.pick(mut r, words) ?? "")
+            < 4 => Value.ObjectPath(rand.pick(mut r, ["/aa/bb", "/aa", "/aa/bb/cc", "/"]) ?? "/")
+            _ => Value.Int32(i32(rand.below(mut r, 9)))
+        })
+    }
+    signal(rand.pick(mut r, paths) ?? "/", rand.pick(mut r, ["org.example.Sig", "org.example.Other"]) ?? "org.example.Sig", rand.pick(mut r, ["Tick", "Tock"]) ?? "Tick", body)
+}
+
+fn random_rule(mut r: rand.Rng) -> MatchRule {
+    var rule = MatchRule {}
+    if rand.chance(mut r, 0.2) {
+        rule.kind = "signal"
+    }
+    if rand.chance(mut r, 0.4) {
+        rule.interface = rand.pick(mut r, ["org.example.Sig", "org.example.Other"]) ?? ""
+    }
+    if rand.chance(mut r, 0.4) {
+        rule.member = rand.pick(mut r, ["Tick", "Tock"]) ?? ""
+    }
+    if rand.chance(mut r, 0.2) {
+        rule.path = rand.pick(mut r, ["/org/example/a", "/org/example", "/"]) ?? "/"
+    } else if rand.chance(mut r, 0.3) {
+        rule.path_namespace = rand.pick(mut r, ["/org/example", "/", "/org", "/org/example/a"]) ?? "/"
+    }
+    let namespace = rand.chance(mut r, 0.2)
+    if namespace {
+        rule.arg0_namespace = rand.pick(mut r, ["org.example.Foo", "org.example", "org"]) ?? "org"
+    }
+    for i in 0..3 {
+        if i == 0 && namespace {
+            continue
         }
-        emit(t, emitter, signal("/org/example/a", "org.example.Sig", "Tick", [Value.String("drop")]))
-        emit(t, emitter, signal("/elsewhere", "org.example.Sig", "Tick", [Value.String("keep")]))
-        emit(t, emitter, signal("/org/example/a", "org.example.Sig", "Tock", [Value.String("keep")]))
-        emit(t, emitter, signal("/org/example/b", "org.example.Sig", "Tick", [Value.String("keep")]))
-        let received = <-sub.signals
-        match received {
-            some(m) => {
-                t.equal(m.path, "/org/example/b")
-                t.equal(m.sender, unique_name(emitter))
+        match rand.below(mut r, 6) {
+            0 => {
+                rule.args[i] = rand.pick(mut r, ["alpha", "", "keep", "/aa/bb/cc"]) ?? ""
             }
-            none => t.error("nothing arrived")
+            1 => {
+                rule.arg_paths[i] = rand.pick(mut r, ["/aa/", "/aa/bb/", "/aa/bb/cc/dd", "/aa", "/"]) ?? "/"
+            }
+            _ => {}
         }
-        unsubscribe(listener, sub)
-    })
+    }
+    rule
 }
 
-fn rule_candidates() -> Message[] {
-    [
-        signal("/org/example/a", "org.example.Sig", "Tick", [Value.String("alpha"), Value.String("/aa/bb/cc")]),
-        signal("/org/example/a/b", "org.example.Sig", "Tick", [Value.String("beta"), Value.ObjectPath("/aa/bb")]),
-        signal("/org/exampl", "org.example.Sig", "Tick", [Value.String("alpha")]),
-        signal("/org/example", "org.example.Other", "Tick", [Value.String("org.example.Foo")]),
-        signal("/org/example/a", "org.example.Sig", "Tock", [Value.String("org.example.Foo.bar")]),
-        signal("/org/other", "org.example.Sig", "Tick", [Value.String("org.example.Foobar")]),
-        signal("/", "org.example.Sig", "Tick", []),
-        signal("/org/example/a", "org.example.Sig", "Tick", [Value.Int32(1), Value.String("/aa/")]),
-        signal("/org/example/a", "org.example.Sig", "Tick", [Value.String("alpha"), Value.String("/aa/bb/")]),
-        signal("/org/example/a", "org.example.Sig", "Tick", [Value.String(""), Value.String("/aa")]),
-    ]
+struct Routed {
+    rule: MatchRule
+    messages: Message[]
 }
 
-fn rule_cases() -> MatchRule[] {
-    [
-        MatchRule { kind: "signal" },
-        MatchRule { interface: "org.example.Sig" },
-        MatchRule { member: "Tick" },
-        MatchRule { path: "/org/example/a" },
-        MatchRule { path_namespace: "/org/example" },
-        MatchRule { path_namespace: "/" },
-        MatchRule { args: [0: "alpha"] },
-        MatchRule { args: [0: ""] },
-        MatchRule { args: [1: "/aa/bb/cc"] },
-        MatchRule { arg_paths: [1: "/aa/bb/"] },
-        MatchRule { arg_paths: [1: "/aa/bb/cc/dd"] },
-        MatchRule { arg_paths: [1: "/aa/"] },
-        MatchRule { arg_paths: [0: "/aa/"] },
-        MatchRule { arg0_namespace: "org.example.Foo" },
-        MatchRule { interface: "org.example.Sig", member: "Tick", path_namespace: "/org/example", args: [0: "alpha"] },
-    ]
+fn random_routed(mut r: rand.Rng) -> Routed {
+    var messages: Message[] = []
+    for _ in 0..rand.between(mut r, 1, 10) {
+        messages.push(random_signal(mut r))
+    }
+    Routed { rule: random_rule(mut r), messages }
 }
 
-fn delivered_to(t: *testing.T, d: Daemon, rule: MatchRule) -> i64[] {
+fn tagged(m: Message, n: i64) -> Message {
+    var out = m
+    out.body = slices.clone(m.body)
+    out.body.push(Value.UInt32(u32(n)))
+    out
+}
+
+fn delivered_to(t: *testing.T, d: Daemon, rule: MatchRule, candidates: Message[]) -> i64[] {
     let emitter_handle = connect(t, d)
     using emitter = adopt(emitter_handle)
     let listener_handle = connect(t, d)
     using listener = adopt(listener_handle)
-    let candidates = rule_candidates()
     let seen = chan[Message](64)
     let barrier = MatchRule { interface: "org.example.Barrier" }
-    add_filter(listener, fn(m) {
+    let _ = add_filter(listener, fn(m) {
         if m.kind == MessageType.Signal && m.sender != "org.freedesktop.DBus" {
             seen <- m
         }
@@ -413,12 +889,8 @@ fn delivered_to(t: *testing.T, d: Daemon, rule: MatchRule) -> i64[] {
     })
     add_match(listener, rule) or t.fatal("add_match {rule_text(rule) or ""}")
     add_match(listener, barrier) or t.fatal("add_match barrier")
-    var numbered = 0
-    for m in candidates {
-        var tagged = m
-        tagged.body.push(Value.UInt32(u32(numbered)))
-        emit(t, emitter, tagged)
-        numbered += 1
+    for i, m in candidates {
+        emit(t, emitter, tagged(m, i))
     }
     emit(t, emitter, signal("/", "org.example.Barrier", "Done", []))
     var got: i64[] = []
@@ -438,156 +910,134 @@ fn delivered_to(t: *testing.T, d: Daemon, rule: MatchRule) -> i64[] {
     got
 }
 
-fn test_the_daemon_agrees_with_rule_matches(t: *testing.T) {
+fn test_the_daemon_delivers_a_signal_exactly_when_rule_matches_says(t: *testing.T) {
     with_daemon(t, fn(t, d) {
-        for rule in rule_cases() {
+        let _ = t.check_property(60, 106, random_routed, fn(r: Routed) -> bool {
             var expected: i64[] = []
-            var n = 0
-            for m in rule_candidates() {
-                var tagged = m
-                tagged.body.push(Value.UInt32(u32(n)))
-                if rule_matches(rule, tagged) {
-                    expected.push(n)
+            for i, m in r.messages {
+                if rule_matches(r.rule, tagged(m, i)) {
+                    expected.push(i)
                 }
-                n += 1
             }
-            let got = delivered_to(t, d, rule)
-            t.equal_slice(got, expected)
-        }
+            slices.equal(delivered_to(t, d, r.rule, r.messages), expected)
+        })
     })
 }
 
-fn test_a_descriptor_crosses_the_daemon(t: *testing.T) {
+fn test_a_subscription_receives_the_matching_signals_in_order(t: *testing.T) {
     with_daemon(t, fn(t, d) {
-        let level = new(Level { value: 1 })
-        let service_handle = serve_low(t, d, level)
-        using service = adopt(service_handle)
-        let client_handle = connect(t, d)
-        using client = adopt(client_handle)
-        let ends = sys.pipe(false) or {
-            t.fatal("pipe failed")
-            return
-        }
-        sys.write_all(ends.second, bytes("through the daemon")) or t.error("write failed")
-        let reply = call(client, method_call("org.example.Low", "/org/example/Low", "org.example.Low", "ReadDescriptor", [Value.UnixFd(ends.first)])) or {
-            t.fatal("call failed")
-            return
-        }
-        t.equal(string_of(reply.body[0]) or "", "through the daemon")
-        sys.close_fd(ends.first)
-        sys.close_fd(ends.second)
-        close_both(service, client)
+        let emitter_handle = connect(t, d)
+        using emitter = adopt(emitter_handle)
+        let listener_handle = connect(t, d)
+        using listener = adopt(listener_handle)
+        let wanted = MatchRule { interface: "org.example.Sig", member: "Tick", path_namespace: "/org/example", args: [0: "keep"] }
+        let marker = signal("/org/example/end", "org.example.Sig", "Tick", [Value.String("keep"), Value.String("end")])
+        let _ = t.check_property(30, 107, fn(mut r: rand.Rng) -> Message[] {
+            var out: Message[] = []
+            for _ in 0..rand.between(mut r, 0, 8) {
+                out.push(random_signal(mut r))
+            }
+            out
+        }, fn(messages: Message[]) -> bool {
+            let sub = subscribe_on(listener_handle, wanted) or return false
+            var expected: i64[] = []
+            for i, m in messages {
+                if rule_matches(wanted, tagged(m, i)) {
+                    expected.push(i)
+                }
+                emit_on(t, emitter_handle, tagged(m, i))
+            }
+            emit_on(t, emitter_handle, marker)
+            var got: i64[] = []
+            var from_emitter = true
+            for {
+                let m = (<-sub.signals) ?? break
+                if m.path == "/org/example/end" {
+                    break
+                }
+                from_emitter = from_emitter && m.sender == unique_name_on(emitter_handle)
+                got.push(int_of(m.body[m.body.len - 1]) or -1)
+            }
+            unsubscribe_on(listener_handle, sub)
+            from_emitter && slices.equal(got, expected)
+        })
     })
 }
 
-fn test_a_large_message_crosses_the_daemon(t: *testing.T) {
-    with_daemon(t, fn(t, d) {
-        let level = new(Level { value: 1 })
-        let service_handle = serve_low(t, d, level)
-        using service = adopt(service_handle)
-        let client_handle = connect(t, d)
-        using client = adopt(client_handle)
-        let payload = io.buffer(4194304)
-        for i in 0..payload.len {
-            payload[i] = u8(i % 251)
-        }
-        let reply = call(client, method_call("org.example.Low", "/org/example/Low", "org.example.Low", "EchoBytes", [Value.Bytes(payload)])) or {
-            t.fatal("call failed")
-            return
-        }
-        let echoed = bytes_of(reply.body[0]) or []
-        t.equal(echoed.len, payload.len)
-        t.equal_slice(echoed, payload)
-        close_both(service, client)
-    })
+struct Typed {
+    word: str
+    a: i64
+    b: i64
+    volume: i64
 }
 
-fn test_dbus_send_calls_a_low_service(t: *testing.T) {
-    with_daemon(t, fn(t, d) {
-        let level = new(Level { value: 7 })
-        let service_handle = serve_low(t, d, level)
-        using service = adopt(service_handle)
-        let echoed = run_tool(t, "dbus-send", ["--bus={d.address}", "--print-reply", "--dest=org.example.Low", "/org/example/Low", "org.example.Low.Echo", "string:hello"])
-        t.is_true(echoed.ok)
-        t.contains(echoed.out, "string \"echo: hello\"")
-        let added = run_tool(t, "dbus-send", ["--bus={d.address}", "--print-reply", "--dest=org.example.Low", "/org/example/Low", "org.example.Low.Add", "int32:40", "int32:2"])
-        t.contains(added.out, "int32 42")
-        let failed = run_tool(t, "dbus-send", ["--bus={d.address}", "--print-reply", "--dest=org.example.Low", "/org/example/Low", "org.example.Low.Explode"])
-        t.is_false(failed.ok)
-        t.contains(failed.err, "org.example.Low.Exploded")
-        t.contains(failed.err, "boom")
-        let volume = run_tool(t, "dbus-send", ["--bus={d.address}", "--print-reply", "--dest=org.example.Low", "/org/example/Low", "org.freedesktop.DBus.Properties.Get", "string:org.example.Low", "string:Volume"])
-        t.contains(volume.out, "int32 7")
-        shutdown(service)
-    })
+fn random_typed(mut r: rand.Rng) -> Typed {
+    Typed { word: letters(mut r, 1, 16), a: rand.between(mut r, 0, 500000000), b: rand.between(mut r, 0, 500000000), volume: rand.between(mut r, 0, 2147483647) }
 }
 
-fn test_busctl_calls_and_inspects_a_low_service(t: *testing.T) {
+fn with_low_service(t: *testing.T, body: fn(*testing.T, Daemon, *Level)) {
     with_daemon(t, fn(t, d) {
         let level = new(Level { value: 7 })
         let service_handle = serve_low(t, d, level)
         using service = adopt(service_handle)
-        let echoed = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.example.Low", "Echo", "s", "hello"])
-        t.is_true(echoed.ok)
-        t.contains(echoed.out, "s \"echo: hello\"")
-        let added = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.example.Low", "Add", "ii", "40", "2"])
-        t.contains(added.out, "i 42")
-        let described = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.example.Low", "Describe"])
-        t.contains(described.out, "a{{sv}} 2")
-        t.contains(described.out, "\"name\" s \"low\"")
-        let failed = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.example.Low", "Explode"])
-        t.is_false(failed.ok)
-        t.contains(failed.err, "boom")
-        let volume = run_tool(t, "busctl", ["--address={d.address}", "get-property", "org.example.Low", "/org/example/Low", "org.example.Low", "Volume"])
-        t.contains(volume.out, "i 7")
-        let written = run_tool(t, "busctl", ["--address={d.address}", "set-property", "org.example.Low", "/org/example/Low", "org.example.Low", "Volume", "i", "12"])
-        t.is_true(written.ok)
-        t.equal(level.value, 12)
-        let introspected = run_tool(t, "busctl", ["--address={d.address}", "introspect", "--no-pager", "org.example.Low", "/org/example/Low"])
-        t.contains(introspected.out, ".Echo")
-        t.contains(introspected.out, ".Volume")
-        t.contains(introspected.out, "org.freedesktop.DBus.Properties")
-        let tree = run_tool(t, "busctl", ["--address={d.address}", "tree", "--no-pager", "org.example.Low"])
-        t.contains(tree.out, "/org/example/Low")
-        let pinged = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.freedesktop.DBus.Peer", "Ping"])
-        t.is_true(pinged.ok)
+        body(t, d, level)
         shutdown(service)
     })
 }
 
-fn test_gdbus_calls_and_introspects_a_low_service(t: *testing.T) {
-    with_daemon(t, fn(t, d) {
-        let level = new(Level { value: 7 })
-        let service_handle = serve_low(t, d, level)
-        using service = adopt(service_handle)
-        let echoed = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.example.Low.Echo", "hello"])
-        t.is_true(echoed.ok)
-        t.contains(echoed.out, "('echo: hello',)")
-        let added = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.example.Low.Add", "40", "2"])
-        t.contains(added.out, "(42,)")
-        let described = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.example.Low.Describe"])
-        t.contains(described.out, "'name': <'low'>")
-        let failed = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.example.Low.Explode"])
-        t.is_false(failed.ok)
-        t.contains(failed.err, "GDBus.Error:org.example.Low.Exploded: boom")
-        let volume = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.freedesktop.DBus.Properties.Get", "org.example.Low", "Volume"])
-        t.contains(volume.out, "(<7>,)")
-        let introspected = run_tool(t, "gdbus", ["introspect", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low"])
-        t.is_true(introspected.ok)
-        t.contains(introspected.out, "interface org.example.Low {{")
-        t.contains(introspected.out, "Echo(in  s text,")
-        t.contains(introspected.out, "out s reply);")
-        t.contains(introspected.out, "readwrite i Volume = 7;")
-        t.contains(introspected.out, "Changed(i level);")
-        shutdown(service)
+fn test_dbus_send_calls_a_low_service_as_its_handlers_say(t: *testing.T) {
+    need_tool(t, "dbus-send")
+    with_low_service(t, fn(t, d, level) {
+        let _ = t.check_property(5, 108, random_typed, fn(o: Typed) -> bool {
+            let sent = run_tool(t, "dbus-send", ["--bus={d.address}", "--print-reply", "--dest=org.example.Low", "/org/example/Low", "org.example.Low.Echo", "string:{o.word}"])
+            let added = run_tool(t, "dbus-send", ["--bus={d.address}", "--print-reply", "--dest=org.example.Low", "/org/example/Low", "org.example.Low.Add", "int32:{o.a}", "int32:{o.b}"])
+            let failed = run_tool(t, "dbus-send", ["--bus={d.address}", "--print-reply", "--dest=org.example.Low", "/org/example/Low", "org.example.Low.Explode", "string:{o.word}"])
+            level.value = o.volume
+            let volume = run_tool(t, "dbus-send", ["--bus={d.address}", "--print-reply", "--dest=org.example.Low", "/org/example/Low", "org.freedesktop.DBus.Properties.Get", "string:org.example.Low", "string:Volume"])
+            sent.ok && text.contains(sent.out, "string \"echo: {o.word}\"") && text.contains(added.out, "int32 {o.a + o.b}") && !failed.ok && text.contains(failed.err, "org.example.Low.Exploded") && text.contains(failed.err, "boom {o.word}") && text.contains(volume.out, "int32 {o.volume}")
+        })
+    })
+}
+
+fn test_busctl_calls_and_inspects_a_low_service_as_its_handlers_say(t: *testing.T) {
+    need_tool(t, "busctl")
+    with_low_service(t, fn(t, d, level) {
+        let _ = t.check_property(5, 109, random_typed, fn(o: Typed) -> bool {
+            let echoed = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.example.Low", "Echo", "s", o.word])
+            let added = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.example.Low", "Add", "ii", "{o.a}", "{o.b}"])
+            let failed = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.example.Low", "Explode", "s", o.word])
+            let written = run_tool(t, "busctl", ["--address={d.address}", "set-property", "org.example.Low", "/org/example/Low", "org.example.Low", "Volume", "i", "{o.volume}"])
+            let set_level = level.value
+            let read_back = run_tool(t, "busctl", ["--address={d.address}", "get-property", "org.example.Low", "/org/example/Low", "org.example.Low", "Volume"])
+            let described = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.example.Low", "Describe"])
+            let introspected = run_tool(t, "busctl", ["--address={d.address}", "introspect", "--no-pager", "org.example.Low", "/org/example/Low"])
+            let pinged = run_tool(t, "busctl", ["--address={d.address}", "call", "org.example.Low", "/org/example/Low", "org.freedesktop.DBus.Peer", "Ping"])
+            var listed = true
+            for m in low_spec(level).methods {
+                listed = listed && text.contains(introspected.out, ".{m.name}")
+            }
+            echoed.ok && text.contains(echoed.out, "s \"echo: {o.word}\"") && text.contains(added.out, "i {o.a + o.b}") && !failed.ok && text.contains(failed.err, "boom {o.word}") && written.ok && set_level == o.volume && text.contains(read_back.out, "i {o.volume}") && text.contains(described.out, "a{{sv}} 2") && text.contains(described.out, "\"name\" s \"low\"") && listed && text.contains(introspected.out, ".Volume") && text.contains(introspected.out, "org.freedesktop.DBus.Properties") && pinged.ok
+        })
+    })
+}
+
+fn test_gdbus_calls_and_introspects_a_low_service_as_its_handlers_say(t: *testing.T) {
+    need_tool(t, "gdbus")
+    with_low_service(t, fn(t, d, level) {
+        let _ = t.check_property(5, 110, random_typed, fn(o: Typed) -> bool {
+            level.value = o.volume
+            let echoed = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.example.Low.Echo", o.word])
+            let added = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.example.Low.Add", "{o.a}", "{o.b}"])
+            let failed = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.example.Low.Explode", o.word])
+            let volume = run_tool(t, "gdbus", ["call", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low", "--method", "org.freedesktop.DBus.Properties.Get", "org.example.Low", "Volume"])
+            let introspected = run_tool(t, "gdbus", ["introspect", "--address", d.address, "--dest", "org.example.Low", "--object-path", "/org/example/Low"])
+            echoed.ok && text.contains(echoed.out, "('echo: {o.word}',)") && text.contains(added.out, "({o.a + o.b},)") && !failed.ok && text.contains(failed.err, "GDBus.Error:org.example.Low.Exploded: boom {o.word}") && text.contains(volume.out, "(<{o.volume}>,)") && introspected.ok && text.contains(introspected.out, "interface org.example.Low {{") && text.contains(introspected.out, "Echo(in  s text,") && text.contains(introspected.out, "out s reply);") && text.contains(introspected.out, "readwrite i Volume = {o.volume};") && text.contains(introspected.out, "Changed(i level);")
+        })
     })
 }
 
 fn python_ready(t: *testing.T, d: Daemon, script: str) -> *process.ChildHandle {
-    let found = process.find("python3") ?? ""
-    if found.len == 0 {
-        t.skip("python3 is not installed")
-    }
+    need_tool(t, "python3")
     let probe = process.run(process.command("python3", ["-c", "import gi\ngi.require_version('Gio', '2.0')\nfrom gi.repository import Gio"]), []) catch {
         e => {
             t.skip("python3 cannot run: {e}")
@@ -615,7 +1065,17 @@ fn python_ready(t: *testing.T, d: Daemon, script: str) -> *process.ChildHandle {
     handle
 }
 
-fn test_a_low_client_calls_a_gio_service(t: *testing.T) {
+struct Asked {
+    word: str
+    numbers: i64[]
+    label: str
+}
+
+fn py_call(member: str, body: Value[]) -> Message {
+    method_call("org.example.Py", "/org/example/Py", "org.example.Py", member, body)
+}
+
+fn test_a_low_client_gets_from_a_gio_service_what_a_model_of_it_says(t: *testing.T) {
     with_daemon(t, fn(t, d) {
         let script = "{d.dir}/service.py"
         let handle = python_ready(t, d, script)
@@ -626,48 +1086,33 @@ fn test_a_low_client_calls_a_gio_service(t: *testing.T) {
             t.fatal("subscribe failed")
             return
         }
-        let reply = call(client, method_call("org.example.Py", "/org/example/Py", "org.example.Py", "Echo", [Value.String("hello")])) or {
-            t.fatal("echo failed")
-            return
-        }
-        t.equal("{reply.body}", "{[Value.String("py: hello")]}")
-        let tick = <-ticks.signals
-        match tick {
-            some(m) => t.equal(int_of(m.body[0]) or -1, 7)
-            none => t.error("no tick")
-        }
-        let sum = call(client, method_call("org.example.Py", "/org/example/Py", "org.example.Py", "Sum", [Array("i", [Value.Int32(1), Value.Int32(2), Value.Int32(3)])])) or {
-            t.fatal("sum failed")
-            return
-        }
-        t.equal(int_of(sum.body[0]) or -1, 6)
-        let details = call(client, method_call("org.example.Py", "/org/example/Py", "org.example.Py", "Details", [])) or {
-            t.fatal("details failed")
-            return
-        }
-        let entries = dict_of(details.body[0]) or [:]
-        t.equal(string_of(entries["name"] ?? Value.Byte(0)) or "", "python")
-        t.equal(int_of(entries["count"] ?? Value.Byte(0)) or -1, 5)
-        call(client, method_call("org.example.Py", "/org/example/Py", "org.example.Py", "Fail", [])) catch {
-            e => {
-                match e {
-                    Remote(name, message) => {
-                        t.equal(name, "org.example.Py.Failed")
-                        t.equal(message, "python says no")
-                    }
-                    _ => t.error("wrong error {e}")
-                }
-                return
+        let count = new(Counter { n: 0 })
+        let _ = t.check_property(25, 109, fn(mut r: rand.Rng) -> Asked {
+            var numbers: i64[] = []
+            for _ in 0..rand.between(mut r, 0, 6) {
+                numbers.push(rand.between(mut r, -2147483648, 2147483647))
             }
-        }
-        t.error("a method that raises returned a reply")
-        let count = get_property(client, "org.example.Py", "/org/example/Py", "org.example.Py", "Count") or Value.Int32(-1)
-        t.equal(int_of(count) or -1, 5)
-        set_property(client, "org.example.Py", "/org/example/Py", "org.example.Py", "Label", Value.String("changed")) or t.error("set_property failed")
-        let label = get_property(client, "org.example.Py", "/org/example/Py", "org.example.Py", "Label") or Value.Int32(-1)
-        t.equal(string_of(label) or "", "changed")
-        let all = get_all(client, "org.example.Py", "/org/example/Py", "org.example.Py") or [:]
-        t.equal(all.len, 2)
+            Asked { word: letters(mut r, 0, 12), numbers, label: letters(mut r, 0, 12) }
+        }, fn(a: Asked) -> bool {
+            let reply = call_on(client_handle, py_call("Echo", [Value.String(a.word)])) or return false
+            count.n += 1
+            let tick = (<-ticks.signals) ?? return false
+            var items: Value[] = []
+            var total = 0
+            for n in a.numbers {
+                items.push(Value.Int32(i32(n)))
+                total += n
+            }
+            let sum = call_on(client_handle, py_call("Sum", [Array("i", items)])) or return false
+            set_property_on(client_handle, "org.example.Py", "/org/example/Py", "org.example.Py", "Label", Value.String(a.label)) or return false
+            let label = get_property_on(client_handle, "org.example.Py", "/org/example/Py", "org.example.Py", "Label") or return false
+            let counted = get_property_on(client_handle, "org.example.Py", "/org/example/Py", "org.example.Py", "Count") or return false
+            let details = call_on(client_handle, py_call("Details", [])) or return false
+            let entries = dict_of(details.body[0]) or [:]
+            let all = get_all_on(client_handle, "org.example.Py", "/org/example/Py", "org.example.Py") or [:]
+            let failed = refusal(client_handle, py_call("Fail", []))
+            (string_of(reply.body[0]) or "") == "py: {a.word}" && (int_of(tick.body[0]) or -1) == count.n && (int_of(sum.body[0]) or -1) == total && (string_of(label) or "") == a.label && (int_of(counted) or -1) == count.n && (string_of(entries["name"] ?? Value.Byte(0)) or "") == a.label && (int_of(entries["count"] ?? Value.Byte(0)) or -1) == count.n && all.len == 2 && failed == "org.example.Py.Failed: python says no {count.n}"
+        })
         let node = introspect(client, "org.example.Py", "/org/example/Py") or {
             t.fatal("introspect failed")
             return
@@ -680,7 +1125,13 @@ fn test_a_low_client_calls_a_gio_service(t: *testing.T) {
                 }
             }
         }
-        t.equal_slice(methods, ["Echo", "Sum", "Details", "Fail"])
+        var declared: str[] = []
+        for piece in text.split(python_service(), u8('<'))[1..] {
+            if text.starts_with(piece, "method name='") {
+                declared.push(text.split(piece, u8('\''))[1])
+            }
+        }
+        t.equal_slice(methods, declared)
         ping(client, "org.example.Py") or t.error("ping failed")
         t.equal(machine_id(client, "org.example.Py") or "", local_machine_id() or "none")
         unsubscribe(client, ticks)

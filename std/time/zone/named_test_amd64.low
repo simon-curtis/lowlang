@@ -1,30 +1,960 @@
 import std/file
+import std/io
 import std/os
+import std/rand
+import std/slices
 import std/testing
+import std/text
 import std/time/offset
 import std/time/timestamp
+import std/time/tzdata
 
-fn summer_offset(root: str, name: str) -> str {
-    let found = find_file(root, name) catch { e => return "{e}" }
-    let data = found ?? return "no data"
-    let z = decode(name, data) catch { e => return "{e}" }
-    let july = timestamp.from_unix(1783944000) or panic("timestamp")
-    offset.to_string(offset_at(z, july))
+const runs = 300
+const first_second = -2208988800
+const last_second = 4102444800
+const day = 86400
+
+struct Local {
+    offset: i64
+    dst: bool
+    name: str
 }
 
-fn test_named_reads_the_embedded_database_without_a_system_directory(t: *testing.T) {
+enum RuleDay {
+    JulianDay(n: i64)
+    CountedDay(n: i64)
+    WeekdayOf(month: i64, week: i64, weekday: i64)
+}
+
+struct Edge {
+    day: RuleDay
+    time: i64
+}
+
+struct Summer {
+    kind: Local
+    start: Edge
+    end: Edge
+}
+
+struct Rule {
+    standard: Local
+    summer: Summer?
+    text: str
+}
+
+struct Table {
+    types: Local[]
+    times: i64[]
+    indices: i64[]
+    footer: Rule?
+    wide: bool
+    leaps: i64
+    flags: bool
+}
+
+struct Shift {
+    at: i64
+    before: Local
+    after: Local
+}
+
+fn leap(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn month_days(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        return if leap(y) { 29 } else { 28 }
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+fn year_days(y: i64) -> i64 {
+    if leap(y) { 366 } else { 365 }
+}
+
+fn days_before_year(y: i64) -> i64 {
+    var days = 0
+    for k in 1970..y {
+        days += year_days(k)
+    }
+    for k in y..1970 {
+        days -= year_days(k)
+    }
+    days
+}
+
+fn date_days(y: i64, m: i64, d: i64) -> i64 {
+    var days = days_before_year(y)
+    for k in 1..m {
+        days += month_days(y, k)
+    }
+    days + d - 1
+}
+
+fn weekday(days: i64) -> i64 {
+    ((days % 7) + 11) % 7
+}
+
+fn year_at(second: i64) -> i64 {
+    var y = 1970
+    var start = 0
+    for second < start * day {
+        y -= 1
+        start -= year_days(y)
+    }
+    for second >= (start + year_days(y)) * day {
+        start += year_days(y)
+        y += 1
+    }
+    y
+}
+
+fn rule_day_of(d: RuleDay, y: i64) -> i64 {
+    match d {
+        JulianDay(n) => {
+            var m = 1
+            var left = n
+            for left > month_days(1971, m) {
+                left -= month_days(1971, m)
+                m += 1
+            }
+            date_days(y, m, left)
+        }
+        CountedDay(n) => days_before_year(y) + n
+        WeekdayOf(month, week, wd) => {
+            var found: i64[] = []
+            for date in 1..month_days(y, month) + 1 {
+                let days = date_days(y, month, date)
+                if weekday(days) == wd {
+                    found.push(days)
+                }
+            }
+            if week <= found.len { found[week - 1] } else { found[found.len - 1] }
+        }
+    }
+}
+
+fn shifts_in(r: Rule, s: Summer, y: i64) -> Shift[] {
+    let on = rule_day_of(s.start.day, y) * day + s.start.time - r.standard.offset
+    let off = rule_day_of(s.end.day, y) * day + s.end.time - s.kind.offset
+    if on == off {
+        return []
+    }
+    [Shift { at: on, before: r.standard, after: s.kind }, Shift { at: off, before: s.kind, after: r.standard }]
+}
+
+fn rule_shifts(r: Rule, from_year: i64, to_year: i64) -> Shift[] {
+    var out: Shift[] = []
+    let s = r.summer ?? return out
+    for y in from_year..to_year + 1 {
+        for sh in shifts_in(r, s, y) {
+            out.push(sh)
+        }
+    }
+    out
+}
+
+fn rule_local(r: Rule, second: i64) -> Local {
+    let y = year_at(second)
+    var found = false
+    var latest = Shift { at: 0, before: r.standard, after: r.standard }
+    for sh in rule_shifts(r, y - 1, y + 1) {
+        if sh.at <= second && (!found || sh.at > latest.at) {
+            latest = sh
+            found = true
+        }
+    }
+    if found { latest.after } else { r.standard }
+}
+
+fn table_local(z: Table, second: i64) -> Local {
+    let n = z.times.len
+    if n == 0 {
+        return footer_or(z, second, z.types[0])
+    }
+    if second < z.times[0] {
+        for k in z.types {
+            if !k.dst {
+                return k
+            }
+        }
+        return z.types[z.indices[0]]
+    }
+    var i = 0
+    for k in 0..n {
+        if z.times[k] <= second {
+            i = k
+        }
+    }
+    if i == n - 1 {
+        return footer_or(z, second, z.types[z.indices[n - 1]])
+    }
+    z.types[z.indices[i]]
+}
+
+fn footer_or(z: Table, second: i64, fallback: Local) -> Local {
+    match z.footer {
+        some(r) => rule_local(r, second)
+        none => fallback
+    }
+}
+
+fn same(a: Local, b: Local) -> bool {
+    a.offset == b.offset && a.dst == b.dst && a.name == b.name
+}
+
+fn pad(n: i64) -> str {
+    if n < 10 { "0{n}" } else { "{n}" }
+}
+
+fn clock(mut r: rand.Rng, seconds: i64) -> str {
+    let magnitude = if seconds < 0 { -seconds } else { seconds }
+    let sign = if seconds < 0 { "-" } else if rand.chance(mut r, 0.3) { "+" } else { "" }
+    let h = magnitude / 3600
+    let m = magnitude % 3600 / 60
+    let s = magnitude % 60
+    if s != 0 {
+        return "{sign}{h}:{pad(m)}:{pad(s)}"
+    }
+    if m != 0 || rand.chance(mut r, 0.2) {
+        return "{sign}{h}:{pad(m)}"
+    }
+    "{sign}{h}"
+}
+
+fn letters(mut r: rand.Rng, least: i64, most: i64) -> str {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, least, most) {
+        let c = u8(rand.below(mut r, 26))
+        out.push(if rand.chance(mut r, 0.5) { 'A' + c } else { 'a' + c })
+    }
+    str(out)
+}
+
+fn zone_name(mut r: rand.Rng) -> str {
+    if rand.chance(mut r, 0.7) {
+        return letters(mut r, 3, 6)
+    }
+    let digits = rand.between(mut r, 0, 9999)
+    let sign = if rand.chance(mut r, 0.5) { "+" } else { "-" }
+    let minutes = if rand.chance(mut r, 0.5) { "" } else { pad(digits % 100) }
+    "{sign}{pad(digits / 100)}{minutes}"
+}
+
+fn spelled_name(name: str) -> str {
+    for i in 0..name.len {
+        let c = name[i]
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z') {
+            return "<{name}>"
+        }
+    }
+    name
+}
+
+fn random_offset(mut r: rand.Rng) -> i64 {
+    if rand.chance(mut r, 0.15) {
+        return rand.between(mut r, -14 * 3600, 14 * 3600)
+    }
+    rand.between(mut r, -56, 56) * 900
+}
+
+fn random_local(mut r: rand.Rng, dst: bool) -> Local {
+    Local { offset: random_offset(mut r), dst, name: zone_name(mut r) }
+}
+
+fn random_edge(mut r: rand.Rng, month: i64) -> Edge {
+    let d = match rand.below(mut r, 3) {
+        0 => RuleDay.JulianDay((month - 1) * 30 + rand.between(mut r, 1, 28))
+        1 => RuleDay.CountedDay((month - 1) * 30 + rand.between(mut r, 0, 27))
+        _ => RuleDay.WeekdayOf(month, rand.between(mut r, 1, 5), rand.between(mut r, 0, 6))
+    }
+    let time = if rand.chance(mut r, 0.3) { 7200 } else { rand.between(mut r, -2, 25) * 3600 + (rand.pick(mut r, [0, 0, 1800, 59 * 60 + 59]) ?? 0) }
+    Edge { day: d, time }
+}
+
+fn day_text(d: RuleDay) -> str {
+    match d {
+        JulianDay(n) => "J{n}"
+        CountedDay(n) => "{n}"
+        WeekdayOf(month, week, wd) => "M{month}.{week}.{wd}"
+    }
+}
+
+fn edge_text(mut r: rand.Rng, e: Edge) -> str {
+    if e.time == 7200 && rand.chance(mut r, 0.5) {
+        return day_text(e.day)
+    }
+    "{day_text(e.day)}/{clock(mut r, e.time)}"
+}
+
+fn random_rule(mut r: rand.Rng, with_summer: bool) -> Rule {
+    let standard = random_local(mut r, false)
+    let head = "{spelled_name(standard.name)}{clock(mut r, -standard.offset)}"
+    if !with_summer {
+        return Rule { standard, summer: none, text: head }
+    }
+    let shift = rand.pick(mut r, [3600, 3600, 1800, 7200, -3600]) ?? 3600
+    let kind = Local { offset: standard.offset + shift, dst: true, name: zone_name(mut r) }
+    let north = rand.chance(mut r, 0.5)
+    let early = rand.between(mut r, 2, 5)
+    let late = rand.between(mut r, 8, 11)
+    let start = random_edge(mut r, if north { early } else { late })
+    let end = random_edge(mut r, if north { late } else { early })
+    let said = if shift == 3600 && rand.chance(mut r, 0.5) { "" } else { clock(mut r, -kind.offset) }
+    let text = "{head}{spelled_name(kind.name)}{said},{edge_text(mut r, start)},{edge_text(mut r, end)}"
+    Rule { standard, summer: Summer { kind, start, end }, text }
+}
+
+fn random_table(mut r: rand.Rng) -> Table {
+    let wide = rand.chance(mut r, 0.8)
+    var types: Local[] = []
+    for _ in 0..rand.between(mut r, 1, 5) {
+        types.push(random_local(mut r, rand.chance(mut r, 0.4)))
+    }
+    var times: i64[] = []
+    var indices: i64[] = []
+    var at = if wide { rand.between(mut r, -2000000000, 3000000000) } else { rand.between(mut r, -2000000000, 1000000000) }
+    for _ in 0..rand.between(mut r, 0, 12) {
+        times.push(at)
+        indices.push(rand.below(mut r, types.len))
+        at += rand.between(mut r, 4 * day, 400 * day)
+    }
+    let footer: Rule? = if !wide || rand.chance(mut r, 0.25) { none } else { random_rule(mut r, rand.chance(mut r, 0.7)) }
+    Table { types, times, indices, footer, wide, leaps: rand.between(mut r, 0, 2), flags: rand.chance(mut r, 0.5) }
+}
+
+fn block(mut out: u8[], z: Table, at: i64[], chars: u8[], width: i64, full: bool) {
+    let count = if full { z.times.len } else { 0 }
+    io.append(mut out, bytes("TZif"))
+    out.push(if z.wide { '2' } else { 0 })
+    for _ in 0..15 {
+        out.push(0)
+    }
+    let flags = if z.flags { z.types.len } else { 0 }
+    io.put_be32(mut out, flags)
+    io.put_be32(mut out, flags)
+    io.put_be32(mut out, z.leaps)
+    io.put_be32(mut out, count)
+    io.put_be32(mut out, z.types.len)
+    io.put_be32(mut out, chars.len)
+    for i in 0..count {
+        io.put_be(mut out, z.times[i], width)
+    }
+    for i in 0..count {
+        out.push(u8(z.indices[i]))
+    }
+    for i, k in z.types {
+        io.put_be32(mut out, k.offset)
+        out.push(if k.dst { 1 } else { 0 })
+        out.push(u8(at[i]))
+    }
+    io.append(mut out, chars)
+    for i in 0..z.leaps {
+        io.put_be(mut out, 78796800 + i * 15768000, width)
+        io.put_be32(mut out, i + 1)
+    }
+    for i in 0..flags * 2 {
+        out.push(u8(i % 2))
+    }
+}
+
+fn encoded(z: Table) -> u8[] {
+    var chars: u8[] = []
+    var at: i64[] = []
+    for k in z.types {
+        at.push(chars.len)
+        io.append(mut chars, bytes(k.name))
+        chars.push(0)
+    }
+    var out: u8[] = []
+    block(mut out, z, at, chars, 4, !z.wide)
+    if z.wide {
+        block(mut out, z, at, chars, 8, true)
+        out.push('\n')
+        match z.footer {
+            some(rule) => io.append(mut out, bytes(rule.text))
+            none => {}
+        }
+        out.push('\n')
+    }
+    out
+}
+
+fn sample_seconds(mut r: rand.Rng, z: Table) -> i64[] {
+    var out: i64[] = []
+    for t in z.times {
+        out.push(t - 1)
+        out.push(t)
+    }
+    match z.footer {
+        some(rule) => {
+            let y = rand.between(mut r, 1950, 2090)
+            for sh in rule_shifts(rule, y, y) {
+                out.push(sh.at - 1)
+                out.push(sh.at)
+            }
+        }
+        none => {}
+    }
+    for _ in 0..12 {
+        out.push(rand.between(mut r, first_second + 2 * 366 * day, last_second - 2 * 366 * day))
+    }
+    out
+}
+
+fn info_agrees(z: Zone, model: Local, second: i64) -> bool {
+    let ts = timestamp.from_unix(second) or return false
+    let got = info_at(z, ts)
+    offset.seconds_of(got.offset) == model.offset && got.dst == model.dst && got.abbreviation == model.name && is_dst_at(z, ts) == model.dst && offset.seconds_of(offset_at(z, ts)) == model.offset
+}
+
+struct Sampled {
+    table: Table
+    seconds: i64[]
+}
+
+fn random_sampled(mut r: rand.Rng) -> Sampled {
+    let table = random_table(mut r)
+    Sampled { table, seconds: sample_seconds(mut r, table) }
+}
+
+fn test_decode_agrees_with_a_model_of_tzif_data_and_its_footer(t: *testing.T) {
+    let _ = t.check_property(runs, 41, random_sampled, fn(s: Sampled) -> bool {
+        let z = decode("Test/Zone", encoded(s.table)) or return false
+        if name(z) != "Test/Zone" {
+            return false
+        }
+        slices.all(s.seconds, fn(second: i64) -> bool { info_agrees(z, table_local(s.table, second), second) })
+    })
+}
+
+struct Ruled {
+    rule: Rule
+    seconds: i64[]
+}
+
+fn random_ruled(mut r: rand.Rng) -> Ruled {
+    let rule = random_rule(mut r, rand.chance(mut r, 0.85))
+    var seconds: i64[] = []
+    let y = rand.between(mut r, 1910, 2090)
+    for sh in rule_shifts(rule, y - 1, y + 1) {
+        seconds.push(sh.at - 1)
+        seconds.push(sh.at)
+        seconds.push(sh.at + 1)
+    }
+    for _ in 0..10 {
+        seconds.push(rand.between(mut r, first_second + 2 * 366 * day, last_second - 2 * 366 * day))
+    }
+    Ruled { rule, seconds }
+}
+
+fn test_a_posix_rule_agrees_with_a_model_of_its_daylight_dates(t: *testing.T) {
+    let _ = t.check_property(runs, 42, random_ruled, fn(s: Ruled) -> bool {
+        let z = from_posix(s.rule.text, "Rule") or return false
+        let summer = match s.rule.summer {
+            some(_) => true
+            none => false
+        }
+        let unfixed = match fixed_offset(z) {
+            some(_) => false
+            none => true
+        }
+        is_fixed(z) == !summer && unfixed && slices.all(s.seconds, fn(second: i64) -> bool { info_agrees(z, rule_local(s.rule, second), second) })
+    })
+}
+
+fn model_next(z: Table, second: i64) -> Shift? {
+    var candidates: i64[] = []
+    for at in z.times {
+        if at > second {
+            candidates.push(at)
+        }
+    }
+    match z.footer {
+        some(rule) => {
+            let y = year_at(second)
+            for sh in rule_shifts(rule, y - 1, y + 3) {
+                if sh.at > second {
+                    candidates.push(sh.at)
+                }
+            }
+        }
+        none => {}
+    }
+    slices.sort(mut candidates)
+    for at in candidates {
+        let before = table_local(z, at - 1)
+        let after = table_local(z, at)
+        if !same(before, after) {
+            return Shift { at, before, after }
+        }
+    }
+    none
+}
+
+fn info_is(i: Info, l: Local) -> bool {
+    offset.seconds_of(i.offset) == l.offset && i.dst == l.dst && i.abbreviation == l.name
+}
+
+fn same_info(a: Info, b: Info) -> bool {
+    offset.seconds_of(a.offset) == offset.seconds_of(b.offset) && a.dst == b.dst && a.abbreviation == b.abbreviation
+}
+
+fn same_transition(a: Transition, b: Transition) -> bool {
+    timestamp.equal(a.at, b.at) && same_info(a.before, b.before) && same_info(a.after, b.after)
+}
+
+fn test_next_transition_is_the_first_change_a_model_sees_and_previous_finds_it_again(t: *testing.T) {
+    let _ = t.check_property(runs, 43, random_sampled, fn(s: Sampled) -> bool {
+        let z = decode("Test/Zone", encoded(s.table)) or return false
+        slices.all(s.seconds, fn(second: i64) -> bool {
+            let ts = timestamp.from_unix(second) or return false
+            match next_transition(z, ts) {
+                some(found) => {
+                    let want = model_next(s.table, second) ?? return false
+                    let back = previous_transition(z, timestamp.from_unix(timestamp.unix_seconds(found.at) + 1) or return false) ?? return false
+                    timestamp.unix_seconds(found.at) == want.at && info_is(found.before, want.before) && info_is(found.after, want.after) && same_transition(back, found)
+                }
+                none => match model_next(s.table, second) {
+                    some(_) => false
+                    none => true
+                }
+            }
+        })
+    })
+}
+
+fn test_transitions_list_the_chain_of_next_transitions_inside_the_window(t: *testing.T) {
+    let _ = t.check_property(runs, 44, random_sampled, fn(s: Sampled) -> bool {
+        let z = decode("Test/Zone", encoded(s.table)) or return false
+        let a = s.seconds[0]
+        let b = a + 3 * 365 * day
+        let from = timestamp.from_unix(a) or return false
+        let to = timestamp.from_unix(b) or return false
+        var chain: Transition[] = []
+        var cursor = timestamp.from_unix(a - 1) or return false
+        for {
+            let next = next_transition(z, cursor) ?? break
+            if timestamp.unix_seconds(next.at) >= b {
+                break
+            }
+            chain.push(next)
+            cursor = next.at
+        }
+        let listed = transitions(z, from, to)
+        if listed.len != chain.len {
+            return false
+        }
+        for i in 0..listed.len {
+            if !same_transition(listed[i], chain[i]) {
+                return false
+            }
+        }
+        true
+    })
+}
+
+fn valid_at(z: Table, wall: i64, o: offset.Offset) -> bool {
+    table_local(z, wall - offset.seconds_of(o)).offset == offset.seconds_of(o)
+}
+
+fn random_plain_table(mut r: rand.Rng) -> Sampled {
+    var table = random_table(mut r)
+    table.footer = none
+    Sampled { table, seconds: sample_seconds(mut r, table) }
+}
+
+fn test_candidates_name_only_offsets_a_model_gives_that_local_time(t: *testing.T) {
+    let _ = t.check_property(runs, 45, random_plain_table, fn(s: Sampled) -> bool {
+        let z = decode("Test/Zone", encoded(s.table)) or return false
+        slices.all(s.seconds, fn(second: i64) -> bool {
+            let here = table_local(s.table, second).offset
+            let wall = second + here
+            match candidates(z, wall) {
+                One(only) => offset.seconds_of(only) == here && valid_at(s.table, wall, only)
+                Overlap(earlier, later) => offset.seconds_of(earlier) > offset.seconds_of(later) && valid_at(s.table, wall, earlier) && valid_at(s.table, wall, later) && (offset.seconds_of(earlier) == here || offset.seconds_of(later) == here)
+                Gap(before, after) => false
+            }
+        })
+    })
+}
+
+fn test_a_local_time_skipped_by_a_forward_change_is_a_gap_between_its_offsets(t: *testing.T) {
+    let _ = t.check_property(runs, 46, random_plain_table, fn(s: Sampled) -> bool {
+        let z = decode("Test/Zone", encoded(s.table)) or return false
+        slices.all(s.table.times, fn(at: i64) -> bool {
+            let before = table_local(s.table, at - 1).offset
+            let after = table_local(s.table, at).offset
+            if before >= after {
+                return true
+            }
+            let wall = at + before + (after - before) / 2
+            match candidates(z, wall) {
+                Gap(b, a) => offset.seconds_of(b) == before && offset.seconds_of(a) == after
+                _ => false
+            }
+        })
+    })
+}
+
+fn accept_digits(s: str, at: i64, least: i64, most: i64) -> i64 {
+    var n = 0
+    for n < most && at + n < s.len && s[at + n] >= '0' && s[at + n] <= '9' {
+        n += 1
+    }
+    if n < least { -1 } else { n }
+}
+
+fn number(s: str, at: i64, count: i64) -> i64 {
+    text.parse_int(s[at..at + count]) or -1
+}
+
+struct Read {
+    at: i64
+    value: i64
+}
+
+struct Count {
+    n: i64
+}
+
+fn read_name(s: str, at: i64) -> i64 {
+    if at < s.len && s[at] == '<' {
+        let close = text.index_byte(s[at + 1..], '>')
+        if close < 3 {
+            return -1
+        }
+        return at + close + 2
+    }
+    var end = at
+    for end < s.len && (s[end] >= 'A' && s[end] <= 'Z' || s[end] >= 'a' && s[end] <= 'z') {
+        end += 1
+    }
+    if end - at < 3 { -1 } else { end }
+}
+
+fn read_clock(s: str, at: i64) -> Read? {
+    var p = at
+    var sign = 1
+    if p < s.len && (s[p] == '-' || s[p] == '+') {
+        sign = if s[p] == '-' { -1 } else { 1 }
+        p += 1
+    }
+    let hours = accept_digits(s, p, 1, 3)
+    if hours < 0 {
+        return none
+    }
+    var total = number(s, p, hours) * 3600
+    p += hours
+    for unit in [60, 1] {
+        if p >= s.len || s[p] != ':' {
+            break
+        }
+        if accept_digits(s, p + 1, 2, 2) < 0 || number(s, p + 1, 2) > 59 {
+            return none
+        }
+        total += number(s, p + 1, 2) * unit
+        p += 3
+    }
+    Read { at: p, value: sign * total }
+}
+
+fn read_day(s: str, at: i64) -> i64 {
+    if at < s.len && s[at] == 'J' {
+        let n = accept_digits(s, at + 1, 1, 3)
+        if n < 0 || number(s, at + 1, n) < 1 || number(s, at + 1, n) > 365 {
+            return -1
+        }
+        return at + 1 + n
+    }
+    if at < s.len && s[at] == 'M' {
+        let m = accept_digits(s, at + 1, 1, 2)
+        if m < 0 {
+            return -1
+        }
+        var p = at + 1 + m
+        let month = number(s, at + 1, m)
+        var parts: i64[] = []
+        for _ in 0..2 {
+            if p >= s.len || s[p] != '.' || accept_digits(s, p + 1, 1, 1) < 0 {
+                return -1
+            }
+            parts.push(number(s, p + 1, 1))
+            p += 2
+        }
+        if month < 1 || month > 12 || parts[0] < 1 || parts[0] > 5 || parts[1] > 6 {
+            return -1
+        }
+        return p
+    }
+    let n = accept_digits(s, at, 1, 3)
+    if n < 0 || number(s, at, n) > 365 { -1 } else { at + n }
+}
+
+fn read_edge(s: str, at: i64) -> i64 {
+    let p = read_day(s, at)
+    if p < 0 || p >= s.len || s[p] != '/' {
+        return p
+    }
+    let c = read_clock(s, p + 1) ?? return -1
+    c.at
+}
+
+fn fits(seconds: i64) -> bool {
+    seconds >= -93599 && seconds <= 93599
+}
+
+fn model_accepts(s: str) -> bool {
+    let named = read_name(s, 0)
+    if named < 0 {
+        return false
+    }
+    let standard = read_clock(s, named) ?? return false
+    if !fits(standard.value) {
+        return false
+    }
+    if standard.at == s.len {
+        return true
+    }
+    var p = read_name(s, standard.at)
+    if p < 0 {
+        return false
+    }
+    var summer = 3600 - standard.value
+    if p < s.len && s[p] != ',' {
+        let c = read_clock(s, p) ?? return false
+        summer = -c.value
+        p = c.at
+    }
+    if !fits(summer) || p >= s.len || s[p] != ',' {
+        return false
+    }
+    p = read_edge(s, p + 1)
+    if p < 0 || p >= s.len || s[p] != ',' {
+        return false
+    }
+    p = read_edge(s, p + 1)
+    p == s.len
+}
+
+fn rule_seeds() -> u8[][] {
+    var r = rand.seeded(47)
+    var out: u8[][] = []
+    for i in 0..24 {
+        out.push(bytes(random_rule(mut r, i % 4 != 0).text))
+    }
+    out.push(bytes("EST5EDT,M3.2.0,M11.1.0"))
+    out
+}
+
+fn test_from_posix_accepts_exactly_what_a_model_of_the_rule_grammar_accepts(t: *testing.T) {
+    let _ = t.check_bytes(3000, 48, 80, rule_seeds(), fn(data: u8[]) -> bool {
+        let s = str(data)
+        let parsed = from_posix(s, "Fuzz") catch {
+            e => return !model_accepts(s) && match e {
+                Syntax(at) => at >= 0 && at <= s.len
+                OutOfRange(_) => true
+                _ => false
+            }
+        }
+        let _ = info_at(parsed, timestamp.epoch())
+        model_accepts(s)
+    })
+}
+
+fn zone_seeds() -> u8[][] {
+    var out: u8[][] = []
+    for name in ["Europe/London", "America/Sao_Paulo", "Australia/Lord_Howe", "Asia/Kolkata"] {
+        out.push(tzdata.source()(name) ?? [])
+    }
+    var r = rand.seeded(49)
+    for _ in 0..8 {
+        out.push(encoded(random_table(mut r)))
+    }
+    out
+}
+
+fn test_decode_of_mutated_zone_data_is_a_zone_or_malformed(t: *testing.T) {
+    let seeds = zone_seeds()
+    let _ = t.check_bytes(1500, 50, 4096, seeds, fn(data: u8[]) -> bool {
+        let z = decode("Fuzz", data) catch {
+            e => return match e {
+                Malformed(_) => true
+                _ => false
+            }
+        }
+        for second in [first_second, -1, 0, 1700000000, last_second] {
+            let ts = timestamp.from_unix(second) or return false
+            let _ = info_at(z, ts)
+            let _ = next_transition(z, ts)
+            let _ = previous_transition(z, ts)
+            let _ = candidates(z, second)
+        }
+        true
+    })
+}
+
+fn test_without_a_system_directory_every_name_reads_the_embedded_database(t: *testing.T) {
     os.set_env("ZONEINFO", "") or panic("set_env")
     let base = file.temp_dir("zone-named") or panic("temp dir")
+    defer file.remove_all(base) or {}
     let absent = file.child_path(base, "zoneinfo")
-    t.equal(summer_offset(absent, "Europe/London"), "+01:00")
-    t.equal(summer_offset(absent, "Asia/Kolkata"), "+05:30")
-    t.equal(summer_offset(absent, "Nowhere/Nothing"), "no data")
-    file.remove_all(base) or panic("remove")
+    let names = tzdata.names()
+    let lookup = tzdata.source()
+    let _ = t.check_property(runs, 51, fn(mut r: rand.Rng) -> str {
+        if rand.chance(mut r, 0.8) { rand.pick(mut r, names) ?? "UTC" } else { "{rand.pick(mut r, names) ?? "UTC"}{letters(mut r, 1, 3)}" }
+    }, fn(name: str) -> bool {
+        let found = find_file(absent, name) or return false
+        match lookup(name) {
+            some(want) => match found {
+                some(got) => slices.equal(got, want)
+                none => false
+            }
+            none => found == none
+        }
+    })
 }
 
-fn test_named_keeps_a_system_directory_as_the_source(t: *testing.T) {
+fn test_a_system_directory_is_the_only_source_for_the_names_it_lacks(t: *testing.T) {
     os.set_env("ZONEINFO", "") or panic("set_env")
-    let empty = file.temp_dir("zone-named") or panic("temp dir")
-    t.equal(summer_offset(empty, "Europe/London"), "no data")
-    file.remove_all(empty) or panic("remove")
+    let root = file.temp_dir("zone-root") or panic("temp dir")
+    defer file.remove_all(root) or {}
+    let names = tzdata.names()
+    let _ = t.check_property(100, 52, fn(mut r: rand.Rng) -> Sampled { random_sampled(mut r) }, fn(s: Sampled) -> bool {
+        let data = encoded(s.table)
+        let zone_path = "Model/Zone"
+        file.mkdir_all("{root}/Model") or return false
+        file.write_file("{root}/{zone_path}", data) or return false
+        let present = find_file(root, zone_path) or return false
+        let embedded = find_file(root, names[s.seconds.len % names.len]) or return false
+        match present {
+            some(got) => slices.equal(got, data) && match embedded {
+                some(_) => false
+                none => true
+            }
+            none => false
+        }
+    })
+}
+
+fn test_the_zoneinfo_directory_is_read_before_the_given_directory(t: *testing.T) {
+    let first = file.temp_dir("zone-first") or panic("temp dir")
+    let second = file.temp_dir("zone-second") or panic("temp dir")
+    defer {
+        file.remove_all(first) or {}
+        file.remove_all(second) or {}
+    }
+    os.set_env("ZONEINFO", first) or panic("set_env")
+    let _ = t.check_property(100, 53, fn(mut r: rand.Rng) -> i64[] {
+        var picks: i64[] = []
+        for _ in 0..4 {
+            picks.push(rand.below(mut r, 4))
+        }
+        picks
+    }, fn(picks: i64[]) -> bool {
+        let name = "z{picks[3]}"
+        file.remove("{first}/{name}") or {}
+        file.remove("{second}/{name}") or {}
+        let a = bytes("first {picks[0]}")
+        let b = bytes("second {picks[1]}")
+        if picks[0] % 2 == 0 {
+            file.write_file("{first}/{name}", a) or return false
+        }
+        if picks[1] % 2 == 0 {
+            file.write_file("{second}/{name}", b) or return false
+        }
+        let found = find_file(second, name) or return false
+        match found {
+            some(got) => if picks[0] % 2 == 0 { slices.equal(got, a) } else { picks[1] % 2 == 0 && slices.equal(got, b) }
+            none => picks[0] % 2 != 0 && picks[1] % 2 != 0
+        }
+    })
+}
+
+fn invalid_name(name: str) -> bool {
+    if name.len == 0 || name[0] == '/' {
+        return true
+    }
+    for i in 0..name.len {
+        if name[i] == 0 || name[i] == '\\' || i + 1 < name.len && name[i] == '.' && name[i + 1] == '.' {
+            return true
+        }
+    }
+    false
+}
+
+fn test_load_from_asks_the_source_only_for_a_valid_name(t: *testing.T) {
+    let data = tzdata.source()("Europe/Paris") ?? panic("Europe/Paris")
+    let _ = t.check_property(runs, 54, fn(mut r: rand.Rng) -> str {
+        let alphabet: u8[] = ['a', 'B', '/', '.', '\\', 0, '_']
+        var out: u8[] = []
+        for _ in 0..rand.between(mut r, 0, 6) {
+            out.push(rand.pick(mut r, alphabet) ?? 'a')
+        }
+        str(out)
+    }, fn(wanted: str) -> bool {
+        let asked = new(Count { n: 0 })
+        let present = wanted.len % 2 == 0
+        let z = load_from(wanted, fn(n: str) -> u8[]? {
+            asked.n += 1
+            if present && n == wanted { some(data) } else { none }
+        }) catch {
+            e => return match e {
+                Invalid(_) => invalid_name(wanted) && asked.n == 0
+                UnknownZone(n) => !invalid_name(wanted) && !present && n == wanted && asked.n == 1
+                _ => false
+            }
+        }
+        !invalid_name(wanted) && present && asked.n == 1 && name(z) == wanted
+    })
+}
+
+fn last_after(path: str, marker: str) -> str {
+    var found = -1
+    for i in 0..path.len - marker.len + 1 {
+        if path[i..i + marker.len] == marker {
+            found = i
+        }
+    }
+    if found < 0 { path } else { path[found + marker.len..] }
+}
+
+fn test_tz_picks_utc_a_file_a_name_or_a_rule_as_a_model_of_its_forms_says(t: *testing.T) {
+    let dir = file.temp_dir("zone-tz") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    file.mkdir_all("{dir}/zoneinfo/Model") or panic("dirs")
+    os.set_env("ZONEINFO", "{dir}/zoneinfo") or panic("set_env")
+    let _ = t.check_property(200, 55, fn(mut r: rand.Rng) -> Ruled { random_ruled(mut r) }, fn(s: Ruled) -> bool {
+        let form = s.seconds.len % 5
+        let table = Table { types: [s.rule.standard], times: [], indices: [], footer: s.rule, wide: true, leaps: 0, flags: false }
+        let path = "{dir}/zoneinfo/Model/Z{s.seconds.len}"
+        file.write_file(path, encoded(table)) or return false
+        let colon = if s.seconds[0] % 2 == 0 { ":" } else { "" }
+        let value = match form {
+            0 => colon
+            1 => "{colon}{path}"
+            2 => "{colon}Model/Z{s.seconds.len}"
+            3 => "{colon}{s.rule.text}"
+            _ => "{colon}Nowhere{s.seconds.len}"
+        }
+        os.set_env("TZ", value) or return false
+        let z = local() catch {
+            e => return form == 4 && match e {
+                UnknownZone(n) => n == value[colon.len..]
+                _ => false
+            }
+        }
+        let expected_name = match form {
+            0 => "UTC"
+            1 => last_after(path, "zoneinfo/")
+            2 => "Model/Z{s.seconds.len}"
+            _ => s.rule.text
+        }
+        let model = fn(second: i64) -> Local {
+            if form == 0 { Local { offset: 0, dst: false, name: "UTC" } } else { rule_local(s.rule, second) }
+        }
+        form != 4 && name(z) == expected_name && slices.all(s.seconds, fn(second: i64) -> bool { info_agrees(z, model(second), second) })
+    })
 }

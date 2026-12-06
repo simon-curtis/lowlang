@@ -1,6 +1,8 @@
+import std/file
 import std/io
 import std/os
-import std/process
+import std/rand
+import std/slices
 import std/sys
 import std/term
 import std/testing
@@ -22,86 +24,304 @@ fn read_all(fd: i64) -> str {
     }
 }
 
-fn test_terminal_session_owns_the_pty(t: *testing.T) {
-    using pty = term.open_pty() or panic("pty")
-    term.set_size(pty.handle.master, term.Size { columns: 91, rows: 33 }) or panic("size")
-    let slave = process.Stdio.Descriptor(pty.handle.slave)
-    let c = process.Command {
-        program: "/bin/sh"
-        args: ["-c", "echo $0; tty; stty size; test $$ -eq $(ps -o sid= -p $$) && echo leader"]
-        arg0: "-sh"
-        stdin: slave
-        stdout: slave
-        stderr: slave
-        session: process.Session.Terminal
+fn letters(mut r: rand.Rng, least: i64, most: i64) -> str {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, least, most) {
+        out.push('a' + u8(rand.below(mut r, 26)))
     }
-    using child = process.start(c) or panic("start")
-    let status = process.wait(child) or panic("wait")
-    sys.close_fd(pty.handle.slave)
-    let lines = text.lines(text.replace(read_all(pty.handle.master), "\r", ""))
-    testing.fatal_if(t, !process.success(status), "the shell failed: {status}")
-    testing.fatal_if(t, lines.len < 4, "short output {lines}")
-    testing.error_if(t, lines[0] != "-sh", "argv[0] is {lines[0]}")
-    testing.error_if(t, lines[1] != pty.handle.path, "the controlling terminal is {lines[1]}, not {pty.handle.path}")
-    testing.error_if(t, lines[2] != "33 91", "the terminal size is {lines[2]}")
-    testing.error_if(t, lines[3] != "leader", "the child does not lead its session")
+    str(out)
 }
 
-fn test_identity_fails_closed_without_privilege(t: *testing.T) {
+fn random_bytes(mut r: rand.Rng, most: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, most) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn random_text(mut r: rand.Rng, most: i64) -> str {
+    let alphabet: u8[] = ['a', 'Z', '0', ' ', '"', '\'', '$', '\\', '=', '*', '\n', '\t', 0xc3, 0xa9]
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, most) {
+        out.push(rand.pick(mut r, alphabet) ?? 'a')
+    }
+    str(out)
+}
+
+struct Screen {
+    columns: i64
+    rows: i64
+    arg0: str
+}
+
+fn test_a_terminal_session_owns_its_pty_at_the_size_it_was_given(t: *testing.T) {
+    let _ = t.check_property(12, 71, fn(mut r: rand.Rng) -> Screen {
+        Screen { columns: rand.between(mut r, 20, 400), rows: rand.between(mut r, 5, 300), arg0: "-{letters(mut r, 1, 8)}" }
+    }, fn(want: Screen) -> bool {
+        using pty = term.open_pty() or return false
+        term.set_size(pty.handle.master, term.Size { columns: want.columns, rows: want.rows }) or return false
+        let slave = Stdio.Descriptor(pty.handle.slave)
+        let c = Command {
+            program: "/bin/sh"
+            args: ["-c", "echo $0; tty; stty size; test $$ -eq $(ps -o sid= -p $$) && echo leader"]
+            arg0: want.arg0
+            stdin: slave
+            stdout: slave
+            stderr: slave
+            session: Session.Terminal
+        }
+        using child = start(c) or return false
+        let status = wait(child) or return false
+        sys.close_fd(pty.handle.slave)
+        let lines = text.lines(text.replace(read_all(pty.handle.master), "\r", ""))
+        success(status) && lines.len >= 4 && lines[0] == want.arg0 && lines[1] == pty.handle.path && lines[2] == "{want.rows} {want.columns}" && lines[3] == "leader"
+    })
+}
+
+struct Identity {
+    uid: i64
+    gid: i64
+    groups: i64[]
+}
+
+fn random_identity(mut r: rand.Rng) -> Identity {
+    let gid = rand.between(mut r, 1, 60000)
+    var groups: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 4) {
+        let g = rand.between(mut r, 1, 60000)
+        if g != gid && !slices.contains(groups, g) {
+            groups.push(g)
+        }
+    }
+    slices.sort(mut groups)
+    Identity { uid: rand.between(mut r, 1, 60000), gid, groups }
+}
+
+fn test_any_identity_fails_closed_without_privilege(t: *testing.T) {
     if sys.euid() == 0 || os.env(namespace_variable) != none {
         testing.skip(t, "runs only without privilege")
     }
-    let c = process.Command {
-        program: "/bin/sh"
-        args: ["-c", "echo ran"]
-        stdout: process.Stdio.Piped
-        credentials: process.Credentials { uid: sys.uid(), gid: sys.gid() }
-    }
-    using child = process.start(c) catch {
-        e => {
-            testing.error_if(t, e != io.Error.Denied, "failed with {e}, not Denied")
-            return
+    let _ = t.check_property(30, 72, random_identity, fn(id: Identity) -> bool {
+        let c = Command {
+            program: "/bin/sh"
+            args: ["-c", "echo ran"]
+            stdout: Stdio.Piped
+            credentials: Credentials { uid: id.uid, gid: id.gid, groups: id.groups }
         }
-    }
-    testing.error(t, "the child ran without the right to set its groups")
+        using child = start(c) catch {
+            e => return e == io.Error.Denied
+        }
+        false
+    })
 }
 
 fn test_identity_helper(t: *testing.T) {
-    if os.env(namespace_variable) == none {
-        testing.skip(t, "runs only inside the user namespace test_identity_switches_user_and_groups makes")
+    let wanted = os.env(namespace_variable) ?? ""
+    if wanted.len == 0 {
+        testing.skip(t, "runs only inside the user namespace test_a_child_runs_as_the_user_and_groups_it_is_given makes")
     }
     print("inside the namespace")
-    let c = process.Command {
+    var ids: i64[] = []
+    for field in text.fields(wanted) {
+        ids.push(text.parse_int(field) or panic("id {field}"))
+    }
+    let c = Command {
         program: "/bin/sh"
         args: ["-c", "echo $(id -u) $(id -g) $(id -G)"]
-        stdout: process.Stdio.Piped
-        credentials: process.Credentials { uid: 1000, gid: 1001, groups: [1002, 1003] }
+        stdout: Stdio.Piped
+        credentials: Credentials { uid: ids[0], gid: ids[1], groups: ids[2..] }
     }
-    let out = process.run(c, []) or panic("run")
+    let out = run(c, []) or panic("run")
     print(str(out.stdout))
 }
 
-fn test_identity_switches_user_and_groups(t: *testing.T) {
+fn test_a_child_runs_as_the_user_and_groups_it_is_given(t: *testing.T) {
     if sys.euid() == 0 {
         testing.skip(t, "the namespace maps the caller's own user as root")
     }
-    let unshare = process.find("unshare") ?? ""
+    let unshare = find("unshare") ?? ""
     if unshare.len == 0 {
         testing.skip(t, "unshare is not installed")
     }
-    var env = os.environment()
-    env[namespace_variable] = "1"
-    let c = process.Command {
-        program: unshare
-        args: ["--map-auto", "--map-root-user", os.executable() or panic("executable"), "-one", "identity_helper", "-v"]
-        env: some(env)
-        stdout: process.Stdio.Piped
-        stderr: process.Stdio.Piped
+    let probe = run(command(unshare, ["--map-auto", "--map-root-user", "true"]), []) or panic("run unshare")
+    if !success(probe.status) {
+        testing.skip(t, "this host gives the user no subordinate ids: {text.trim(str(probe.stderr))}")
     }
-    let out = process.run(c, []) or panic("run unshare")
-    let found = text.contains(str(out.stdout), "1000 1001 1001 1002 1003")
-    if !text.contains(str(out.stdout), "inside the namespace") {
-        testing.skip(t, "this host gives the user no subordinate ids: {text.trim(str(out.stderr))}")
+    let _ = t.check_property(6, 73, random_identity, fn(id: Identity) -> bool {
+        var fields = ["{id.uid}", "{id.gid}"]
+        for g in id.groups {
+            fields.push("{g}")
+        }
+        let env = os.environment()
+        env[namespace_variable] = text.join(fields, " ")
+        let c = Command {
+            program: unshare
+            args: ["--map-auto", "--map-root-user", os.executable() or panic("executable"), "-one", "identity_helper", "-v"]
+            env: some(env)
+            stdout: Stdio.Piped
+            stderr: Stdio.Piped
+        }
+        let out = run(c, []) or return false
+        var printed = ["{id.uid}", "{id.gid}", "{id.gid}"]
+        for g in id.groups {
+            printed.push("{g}")
+        }
+        text.contains(str(out.stdout), "inside the namespace") && text.contains(str(out.stdout), text.join(printed, " "))
+    })
+}
+
+struct Fed {
+    data: u8[]
+    to_errors: bool
+}
+
+fn test_run_returns_every_byte_the_child_echoes_on_its_stream(t: *testing.T) {
+    let _ = t.check_property(20, 74, fn(mut r: rand.Rng) -> Fed {
+        let most = if rand.chance(mut r, 0.3) { 300000 } else { 300 }
+        Fed { data: random_bytes(mut r, most), to_errors: rand.chance(mut r, 0.5) }
+    }, fn(f: Fed) -> bool {
+        let script = if f.to_errors { "cat >&2" } else { "cat" }
+        let out = run(command("/bin/sh", ["-c", script]), f.data) or return false
+        let echoed = if f.to_errors { out.stderr } else { out.stdout }
+        let other = if f.to_errors { out.stdout } else { out.stderr }
+        success(out.status) && slices.equal(echoed, f.data) && other.len == 0
+    })
+}
+
+struct Launch {
+    arg0: str
+    args: str[]
+    env: [str: str]
+    dir: str
+}
+
+fn test_a_child_sees_the_arguments_environment_and_directory_of_its_command(t: *testing.T) {
+    let base = file.realpath(file.temp_dir("process-dirs") or panic("temp dir")) or panic("realpath")
+    let _ = t.check_property(25, 75, fn(mut r: rand.Rng) -> Launch {
+        var args: str[] = []
+        for _ in 0..rand.between(mut r, 0, 5) {
+            args.push(random_text(mut r, 12))
+        }
+        let env: [str: str] = [:]
+        for _ in 0..rand.between(mut r, 0, 5) {
+            env["V_{letters(mut r, 1, 6)}"] = random_text(mut r, 10)
+        }
+        let dir = if rand.chance(mut r, 0.5) { "" } else { "{base}/{letters(mut r, 1, 6)}" }
+        Launch { arg0: if rand.chance(mut r, 0.5) { "" } else { letters(mut r, 1, 8) }, args, env, dir }
+    }, fn(l: Launch) -> bool {
+        if l.dir.len > 0 {
+            file.mkdir_all(l.dir) or return false
+        }
+        var argv = ["-c", "cat /proc/$$/cmdline; printf '\\001'; env -0; printf '\\001'; pwd -P"]
+        for a in l.args {
+            argv.push(a)
+        }
+        var c = command("/bin/sh", argv)
+        c.arg0 = l.arg0
+        c.env = some(l.env)
+        c.dir = l.dir
+        let out = run(c, []) or return false
+        let parts = text.split(str(out.stdout), u8(1))
+        if parts.len != 3 {
+            return false
+        }
+        var want_cmdline = if l.arg0.len > 0 { l.arg0 } else { "/bin/sh" }
+        for a in argv {
+            want_cmdline = "{want_cmdline}\0{a}"
+        }
+        var want_env: str[] = []
+        for name, value in l.env {
+            want_env.push("{name}={value}")
+        }
+        var got_env: str[] = []
+        for entry in text.split(parts[1], u8(0)) {
+            if entry.len > 0 && entry != "PWD={l.dir}" && !text.starts_with(entry, "PWD=") && !text.starts_with(entry, "SHLVL=") && !text.starts_with(entry, "_=") && !text.starts_with(entry, "OLDPWD=") {
+                got_env.push(entry)
+            }
+        }
+        slices.sort(mut want_env)
+        slices.sort(mut got_env)
+        let here = if l.dir.len > 0 { l.dir } else { file.realpath(".") or "" }
+        success(out.status) && parts[0] == "{want_cmdline}\0" && slices.equal(got_env, want_env) && text.trim(parts[2]) == here
+    })
+    file.remove_all(base) or {}
+}
+
+struct Shelf {
+    entries: i64[]
+    path: i64[]
+    name: i64
+    absolute: bool
+}
+
+fn test_find_returns_the_first_executable_file_a_model_of_the_path_search_finds(t: *testing.T) {
+    let base = file.temp_dir("process-find") or panic("temp dir")
+    let saved = os.env("PATH") ?? ""
+    let names = ["alpha", "beta", "gamma", "delta"]
+    let _ = t.check_property(60, 76, fn(mut r: rand.Rng) -> Shelf {
+        var entries: i64[] = []
+        for _ in 0..9 {
+            entries.push(rand.below(mut r, 4))
+        }
+        var path: i64[] = []
+        for _ in 0..rand.between(mut r, 1, 4) {
+            path.push(rand.below(mut r, 3))
+        }
+        Shelf { entries, path, name: rand.below(mut r, 4), absolute: rand.chance(mut r, 0.2) }
+    }, fn(s: Shelf) -> bool {
+        file.remove_all(base) or return false
+        for d in 0..3 {
+            file.mkdir_all("{base}/d{d}") or return false
+            for n in 0..3 {
+                let at = "{base}/d{d}/{names[n]}"
+                match s.entries[d * 3 + n] {
+                    0 => {}
+                    1 => {
+                        file.write_text(at, "#!/bin/sh\n") or return false
+                        file.chmod(at, 493) or return false
+                    }
+                    2 => file.write_text(at, "data") or return false
+                    _ => file.mkdir(at) or return false
+                }
+            }
+        }
+        var dirs: str[] = []
+        for d in s.path {
+            dirs.push("{base}/d{d}")
+        }
+        os.set_env("PATH", text.join(dirs, ":")) or return false
+        let executable_in = fn(d: i64) -> bool { s.name < 3 && s.entries[d * 3 + s.name] == 1 }
+        if s.absolute {
+            let given = "{base}/d{s.path[0]}/{names[s.name]}"
+            let found = find(given)
+            os.set_env("PATH", saved) or return false
+            return found == (if executable_in(s.path[0]) { some(given) } else { none })
+        }
+        var want: str? = none
+        for d in s.path {
+            if want == none && executable_in(d) {
+                want = some("{base}/d{d}/{names[s.name]}")
+            }
+        }
+        let found = find(names[s.name])
+        os.set_env("PATH", saved) or return false
+        found == want
+    })
+    file.remove_all(base) or {}
+}
+
+fn refusal(c: Command) -> io.Error? {
+    using child = start(c) catch {
+        e => return some(e)
     }
-    testing.error_if(t, !found, "the child did not run as 1000:1001 with 1002 and 1003: {str(out.stdout)}")
+    none
+}
+
+fn test_a_command_whose_program_or_directory_is_missing_does_not_start(t: *testing.T) {
+    let _ = t.check_property(30, 77, fn(mut r: rand.Rng) -> str { letters(mut r, 4, 12) }, fn(name: str) -> bool {
+        var c = command("/bin/sh", ["-c", "exit 0"])
+        c.dir = "/no-such-{name}/inside"
+        refusal(command("no-such-{name}", [])) == some(io.Error.NotFound) && refusal(c) == some(io.Error.NotFound)
+    })
 }

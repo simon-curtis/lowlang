@@ -4,11 +4,384 @@ import std/file
 import std/io
 import std/net
 import std/os/utmp
+import signals = std/os/signal
+import std/process
+import std/rand
+import std/slices
 import std/ssh
 import std/ssh/key
 import std/sys
 import std/testing
 import std/text
+
+fn letters(mut r: rand.Rng, least: i64, most: i64) -> str {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, least, most) {
+        out.push('a' + u8(rand.below(mut r, 26)))
+    }
+    str(out)
+}
+
+fn random_bytes(mut r: rand.Rng, most: i64) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 0, most) {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn glob(pattern: str, name: str) -> bool {
+    if pattern.len == 0 {
+        return name.len == 0
+    }
+    if pattern[0] == '*' {
+        for k in 0..name.len + 1 {
+            if glob(pattern[1..], name[k..]) {
+                return true
+            }
+        }
+        return false
+    }
+    name.len > 0 && (pattern[0] == '?' || pattern[0] == name[0]) && glob(pattern[1..], name[1..])
+}
+
+fn admitted(patterns: str[], name: str) -> bool {
+    slices.any(patterns, fn(p: str) -> bool { glob(p, name) })
+}
+
+fn random_pattern(mut r: rand.Rng) -> str {
+    let alphabet: u8[] = ['A', 'B', '_', '*', '?']
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 1, 4) {
+        out.push(rand.pick(mut r, alphabet) ?? 'A')
+    }
+    str(out)
+}
+
+fn random_variable(mut r: rand.Rng) -> str {
+    let alphabet: u8[] = ['A', 'B', '_']
+    var out: u8[] = []
+    for _ in 0..rand.between(mut r, 1, 4) {
+        out.push(rand.pick(mut r, alphabet) ?? 'A')
+    }
+    str(out)
+}
+
+fn random_account(mut r: rand.Rng) -> Account {
+    let shells = ["/bin/sh", "/usr/bin/zsh", "fish", "/opt/x/bash"]
+    var groups: i64[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        groups.push(rand.between(mut r, 1, 70000))
+    }
+    let uid = if rand.chance(mut r, 0.4) { sys.euid() } else { rand.between(mut r, 1, 70000) }
+    Account { name: letters(mut r, 1, 8), uid, gid: rand.between(mut r, 1, 70000), groups, home: "/home/{letters(mut r, 1, 6)}", shell: rand.pick(mut r, shells) ?? "/bin/sh" }
+}
+
+fn random_addr(mut r: rand.Rng) -> net.Addr {
+    var ip: u8[] = []
+    if rand.chance(mut r, 0.3) {
+        for _ in 0..10 {
+            ip.push(0)
+        }
+        ip.push(255)
+        ip.push(255)
+    }
+    for _ in 0..4 {
+        ip.push(u8(rand.below(mut r, 256)))
+    }
+    net.Addr { ip, port: rand.between(mut r, 1, 65535) }
+}
+
+fn quad(a: net.Addr) -> str {
+    let ip = a.ip[a.ip.len - 4..]
+    "{ip[0]}.{ip[1]}.{ip[2]}.{ip[3]}"
+}
+
+struct Asked {
+    config: Config
+    account: Account
+    request: Request
+}
+
+fn random_asked(mut r: rand.Rng) -> Asked {
+    var accept: str[] = []
+    for _ in 0..rand.between(mut r, 0, 3) {
+        accept.push(random_pattern(mut r))
+    }
+    var sftp: str[] = []
+    if rand.chance(mut r, 0.6) {
+        for _ in 0..rand.between(mut r, 1, 3) {
+            sftp.push("/{letters(mut r, 1, 5)}")
+        }
+    }
+    let config = Config { accept_env: accept, path: "/{letters(mut r, 1, 5)}:/bin", sftp }
+    let program = match rand.below(mut r, 3) {
+        0 => Program.Shell
+        1 => Program.Command(letters(mut r, 0, 10))
+        _ => Program.Subsystem(if rand.chance(mut r, 0.7) { "sftp" } else { letters(mut r, 1, 5) })
+    }
+    let env: [str: str] = [:]
+    for _ in 0..rand.between(mut r, 0, 5) {
+        env[random_variable(mut r)] = letters(mut r, 0, 6)
+    }
+    let terminal: Terminal? = if rand.chance(mut r, 0.5) { Terminal { master: 7, slave: 8, path: "/dev/pts/{rand.below(mut r, 50)}" } } else { none }
+    let remote: net.Addr? = if rand.chance(mut r, 0.5) { random_addr(mut r) } else { none }
+    let local: net.Addr? = if rand.chance(mut r, 0.7) { random_addr(mut r) } else { none }
+    let request = Request { program, env, term: letters(mut r, 0, 6), terminal, local, remote }
+    Asked { config, account: random_account(mut r), request }
+}
+
+fn model_env(a: Asked) -> [str: str] {
+    let want: [str: str] = [:]
+    for name, value in a.request.env {
+        if admitted(a.config.accept_env, name) {
+            want[name] = value
+        }
+    }
+    want["USER"] = a.account.name
+    want["LOGNAME"] = a.account.name
+    want["HOME"] = a.account.home
+    want["SHELL"] = a.account.shell
+    want["PATH"] = a.config.path
+    want["MAIL"] = "/var/spool/mail/{a.account.name}"
+    match a.request.terminal {
+        some(t) => {
+            want["TERM"] = a.request.term
+            want["SSH_TTY"] = t.path
+        }
+        none => {}
+    }
+    match a.request.remote {
+        some(remote) => {
+            let here = match a.request.local {
+                some(l) => "{quad(l)} {l.port}"
+                none => " 0"
+            }
+            let here_port = match a.request.local {
+                some(l) => l.port
+                none => 0
+            }
+            want["SSH_CLIENT"] = "{quad(remote)} {remote.port} {here_port}"
+            want["SSH_CONNECTION"] = "{quad(remote)} {remote.port} {here}"
+        }
+        none => {}
+    }
+    want
+}
+
+fn same_env(a: [str: str], b: [str: str]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for name, value in a {
+        if b[name] != some(value) {
+            return false
+        }
+    }
+    true
+}
+
+fn same_terminal(a: Terminal?, b: Terminal?) -> bool {
+    match a {
+        some(x) => match b {
+            some(y) => x.master == y.master && x.slave == y.slave && x.path == y.path
+            none => false
+        }
+        none => match b {
+            some(_) => false
+            none => true
+        }
+    }
+}
+
+fn test_prepare_builds_the_launch_a_model_of_the_request_gives(t: *testing.T) {
+    let _ = t.check_property(500, 81, random_asked, fn(a: Asked) -> bool {
+        let shell = a.account.shell
+        let found = prepare(a.config, a.account, a.request)
+        let expected: str[]? = match a.request.program {
+            Shell => some([shell])
+            Command(line) => some([shell, "-c", line])
+            Subsystem(name) => if name == "sftp" && a.config.sftp.len > 0 { some(a.config.sftp) } else { none }
+        }
+        let login = match a.request.program {
+            Shell => true
+            _ => false
+        }
+        match found {
+            some(l) => match expected {
+                some(argv) => l.program == argv[0] && slices.equal(l.args, argv[1..]) && l.login == login && l.account.name == a.account.name && l.stdio.len == 0 && same_terminal(l.terminal, a.request.terminal) && same_env(l.env, model_env(a))
+                none => false
+            }
+            none => match expected {
+                some(_) => false
+                none => true
+            }
+        }
+    })
+}
+
+struct Shaped {
+    launch: Launch
+    slave: i64
+}
+
+fn random_shaped(mut r: rand.Rng) -> Shaped {
+    let account = random_account(mut r)
+    var stdio: i64[] = []
+    if rand.chance(mut r, 0.5) {
+        for _ in 0..rand.pick(mut r, [3, 3, 2, 4]) ?? 3 {
+            stdio.push(rand.between(mut r, 3, 60))
+        }
+    }
+    let env: [str: str] = [:]
+    env[random_variable(mut r)] = letters(mut r, 0, 4)
+    let launch = Launch { account, program: account.shell, args: [letters(mut r, 0, 4)], login: rand.chance(mut r, 0.5), env, stdio }
+    Shaped { launch, slave: if rand.chance(mut r, 0.4) { rand.between(mut r, 3, 60) } else { -1 } }
+}
+
+fn base_name(p: str) -> str {
+    var at = 0
+    for i in 0..p.len {
+        if p[i] == '/' {
+            at = i + 1
+        }
+    }
+    p[at..]
+}
+
+fn test_command_of_runs_a_launch_on_the_streams_and_session_it_names(t: *testing.T) {
+    let _ = t.check_property(500, 82, random_shaped, fn(s: Shaped) -> bool {
+        let l = s.launch
+        let c = command_of(l, s.slave)
+        let own = l.account.uid == sys.euid()
+        let identity_right = match c.credentials {
+            some(found) => !own && found.uid == l.account.uid && found.gid == l.account.gid && slices.equal(found.groups, l.account.groups)
+            none => own
+        }
+        let streams = if s.slave >= 0 {
+            [process.Stdio.Descriptor(s.slave), process.Stdio.Descriptor(s.slave), process.Stdio.Descriptor(s.slave)]
+        } else if l.stdio.len == 3 {
+            [process.Stdio.Descriptor(l.stdio[0]), process.Stdio.Descriptor(l.stdio[1]), process.Stdio.Descriptor(l.stdio[2])]
+        } else {
+            [process.Stdio.Piped, process.Stdio.Piped, process.Stdio.Piped]
+        }
+        let session = if s.slave >= 0 { process.Session.Terminal } else { process.Session.New }
+        let arg0 = if l.login { "-{base_name(l.program)}" } else { "" }
+        let env_right = match c.env {
+            some(env) => same_env(env, l.env)
+            none => false
+        }
+        c.program == l.program && slices.equal(c.args, l.args) && c.dir == l.account.home && c.arg0 == arg0 && identity_right && env_right && c.stdin == streams[0] && c.stdout == streams[1] && c.stderr == streams[2] && c.session == session
+    })
+}
+
+fn test_signal_named_finds_a_signal_by_its_name_without_sig(t: *testing.T) {
+    let _ = t.check_property(500, 83, fn(mut r: rand.Rng) -> str {
+        if rand.chance(mut r, 0.7) {
+            let n = rand.between(mut r, 0, 40)
+            match signals.from_number(n) {
+                some(found) => signals.name(found)[3..]
+                none => "N{n}"
+            }
+        } else {
+            text.upper(letters(mut r, 1, 5))
+        }
+    }, fn(name: str) -> bool {
+        var want: signals.Signal? = none
+        for n in 1..32 {
+            match signals.from_number(n) {
+                some(found) => {
+                    if want == none && signals.name(found) == "SIG{name}" {
+                        want = some(found)
+                    }
+                }
+                none => {}
+            }
+        }
+        signal_named(name) == want
+    })
+}
+
+struct Slot {
+    id: str
+    entry: utmp.Entry
+}
+
+fn random_record(mut r: rand.Rng) -> Record {
+    let ttys = ["/dev/pts/1", "/dev/pts/12345", "/dev/tty3", "pts/77", "/dev/pts/2"]
+    var account = random_account(mut r)
+    account.name = letters(mut r, 1, 12)
+    let remote: net.Addr? = if rand.chance(mut r, 0.5) { random_addr(mut r) } else { none }
+    Record { account, tty: rand.pick(mut r, ttys) ?? "/dev/pts/1", pid: rand.between(mut r, 1, 4000000), remote, ended: rand.chance(mut r, 0.4) }
+}
+
+fn model_entry(r: Record) -> utmp.Entry {
+    let line = if text.starts_with(r.tty, "/dev/") { r.tty[5..] } else { r.tty }
+    let id = if line.len > 4 { line[line.len - 4..] } else { line }
+    var e = utmp.Entry { kind: if r.ended { utmp.Kind.Dead } else { utmp.Kind.User }, pid: r.pid, line, id, session: r.pid }
+    if !r.ended {
+        e.user = r.account.name
+        match r.remote {
+            some(a) => {
+                e.address = a.ip[a.ip.len - 4..]
+                e.host = quad(a)
+            }
+            none => {}
+        }
+    }
+    e
+}
+
+fn same_entry(a: utmp.Entry, b: utmp.Entry) -> bool {
+    a.kind == b.kind && a.pid == b.pid && a.line == b.line && a.id == b.id && a.user == b.user && a.host == b.host && a.session == b.session && slices.equal(a.address, b.address) && a.seconds > 1000000000
+}
+
+fn test_records_keep_utmp_and_wtmp_as_a_model_of_login_records_does(t: *testing.T) {
+    let dir = file.temp_dir("login-records") or panic("temp dir")
+    let round = new(Shaped { launch: Launch { account: Account { name: "", uid: 0, gid: 0, home: "", shell: "" }, program: "", env: [:] }, slave: 0 })
+    let _ = t.check_property(100, 84, fn(mut r: rand.Rng) -> Record[] {
+        var out: Record[] = []
+        for _ in 0..rand.between(mut r, 1, 8) {
+            out.push(random_record(mut r))
+        }
+        out
+    }, fn(rs: Record[]) -> bool {
+        round.slave += 1
+        let current = "{dir}/utmp{round.slave}"
+        let history = "{dir}/wtmp{round.slave}"
+        let keep = records(current, history)
+        var slots: Slot[] = []
+        var log: utmp.Entry[] = []
+        for r in rs {
+            keep(r)
+            let e = model_entry(r)
+            log.push(e)
+            match slices.find_index(slots, fn(s: Slot) -> bool { s.id == e.id }) {
+                some(i) => {
+                    slots[i] = Slot { id: e.id, entry: e }
+                }
+                none => slots.push(Slot { id: e.id, entry: e })
+            }
+        }
+        let now = utmp.read_entries(current) or return false
+        let past = utmp.read_entries(history) or return false
+        if now.len != slots.len || past.len != log.len {
+            return false
+        }
+        for i in 0..now.len {
+            if !same_entry(now[i], slots[i].entry) {
+                return false
+            }
+        }
+        for i in 0..past.len {
+            if !same_entry(past[i], log[i]) {
+                return false
+            }
+        }
+        true
+    })
+    file.remove_all(dir) or {}
+}
 
 fn account_in(home: str) -> Account {
     Account { name: "tester", uid: sys.euid(), gid: sys.egid(), home, shell: "/bin/sh" }
@@ -25,9 +398,9 @@ fn serve_one(stream: io.Stream, config: ssh.ServerConfig) {
     ssh.wait_on(conn.handle)
 }
 
-fn connect(ends: net.ConnPair, config: Config) -> ssh.Connection {
+fn connect(ends: net.ConnPair, config: Config, user: str) -> ssh.Connection {
     spawn serve_one(net.stream(ends.second), server_config(config))
-    let client = ssh.ClientConfig { user: "tester", verify_host_key: ssh.accept_any_host_key(), auth: [ssh.AuthMethod.Password("x")] }
+    let client = ssh.ClientConfig { user, verify_host_key: ssh.accept_any_host_key(), auth: [ssh.AuthMethod.Password("x")] }
     ssh.client(net.stream(ends.first), client) or panic("client")
 }
 
@@ -59,133 +432,197 @@ fn read_until(h: *ssh.ChannelHandle, marker: str) -> str {
     }
 }
 
-fn read_all(h: *ssh.ChannelHandle) -> str {
-    read_until(h, "")
-}
-
-fn test_exec_runs_in_the_home_directory_on_pipes(t: *testing.T) {
-    let config = home_config()
-    defer remove_home(config)
-    let home = (config.account("tester") ?? panic("account")).home
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = connect(ends, config)
-    let result = ssh.exec(conn, "echo $USER $HOME; pwd; [ -t 0 ] || echo no-tty; echo oops >&2; exit 3") or panic("exec")
-    testing.error_if(t, str(result.stdout) != "tester {home}\n{home}\nno-tty\n", "stdout {str(result.stdout)}")
-    testing.error_if(t, str(result.stderr) != "oops\n", "stderr {str(result.stderr)}")
-    testing.error_if(t, result.status.code != 3, "status {result.status.code}")
-}
-
-fn test_pty_session_gets_a_controlling_terminal(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let config = home_config()
-    defer remove_home(config)
-    using conn = connect(ends, config)
-    using ch = ssh.open_session(conn) or panic("session")
-    ssh.pty_on(ch.handle, ssh.Pty { term: "xterm", columns: 80, rows: 24 }) or panic("pty")
-    ssh.env_on(ch.handle, "LANG", "C.UTF-8") or panic("env LANG")
-    var refused = false
-    ssh.env_on(ch.handle, "SECRET", "1") or {
-        refused = true
+fn read_bytes(h: *ssh.ChannelHandle, errors: bool) -> u8[] {
+    var out: u8[] = []
+    let buf = io.buffer(4096)
+    for {
+        let n = (if errors { ssh.read_stderr_on(h, buf) } else { ssh.read_on(h, buf) }) or 0
+        if n == 0 {
+            return out
+        }
+        io.append(mut out, buf[..n])
     }
-    testing.error_if(t, !refused, "the server accepted a variable outside accept_env")
-    ssh.exec_on(ch.handle, "echo $TERM $LANG ${{SECRET:-unset}}; stty size; tty; echo resize; read line; i=0; while [ \"$(stty size)\" != \"40 100\" ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; stty size") or panic("exec")
-    let before = read_until(ch.handle, "resize\n")
-    ssh.window_change_on(ch.handle, 100, 40, 0, 0) or panic("window change")
-    ssh.write_on(ch.handle, bytes("\n")) or panic("write")
-    let lines = text.lines(before + read_all(ch.handle))
-    testing.fatal_if(t, lines.len < 4, "short output {lines}")
-    testing.error_if(t, lines[0] != "xterm C.UTF-8 unset", "environment {lines[0]}")
-    testing.error_if(t, lines[1] != "24 80", "size {lines[1]}")
-    testing.error_if(t, !text.starts_with(lines[2], "/dev/pts/"), "tty {lines[2]}")
-    testing.error_if(t, lines[lines.len - 1] != "40 100", "size after window-change {lines}")
-    testing.error_if(t, ssh.wait_exit_on(ch.handle).code != 0, "exit status")
 }
 
-fn test_signal_reaches_the_command(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    let config = home_config()
-    defer remove_home(config)
-    using conn = connect(ends, config)
-    using ch = ssh.open_session(conn) or panic("session")
-    ssh.exec_on(ch.handle, "exec sleep 30") or panic("exec")
-    ssh.signal_on(ch.handle, "TERM") or panic("signal")
-    let status = ssh.wait_exit_on(ch.handle)
-    testing.error_if(t, status.signal != "TERM", "exit signal {status.signal}, code {status.code}")
+struct Relay {
+    data: u8[]
+    code: i64
+    signal: signals.Signal?
+    errors: bool
 }
 
-fn test_subsystem_runs_the_configured_command(t: *testing.T) {
-    var config = home_config()
-    defer remove_home(config)
-    config.sftp = ["/bin/cat"]
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = connect(ends, config)
-    let h = ssh.open_subsystem(conn, "sftp") or panic("subsystem")
-    ssh.write_on(h, bytes("ping")) or panic("write")
-    ssh.close_write_on(h) or panic("close write")
-    testing.error_if(t, read_all(h) != "ping", "echo")
-    ssh.close_on(h)
+fn test_a_subsystem_relays_bytes_and_reports_how_its_command_ended(t: *testing.T) {
+    let fatal = [signals.Signal.Kill, signals.Signal.User1, signals.Signal.User2, signals.Signal.Terminate]
+    let _ = t.check_property(12, 85, fn(mut r: rand.Rng) -> Relay {
+        let signal: signals.Signal? = if rand.chance(mut r, 0.3) { rand.pick(mut r, fatal) } else { none }
+        let most = match rand.below(mut r, 10) {
+            < 3 => 2
+            < 6 => 200
+            _ => 20000
+        }
+        Relay { data: random_bytes(mut r, most), code: rand.between(mut r, 0, 255), signal, errors: rand.chance(mut r, 0.3) }
+    }, fn(relay: Relay) -> bool {
+        var config = home_config()
+        let ending = match relay.signal {
+            some(s) => "kill -{signals.number(s)} $$"
+            none => "exit {relay.code}"
+        }
+        let copy = if relay.errors { "cat >&2" } else { "cat" }
+        config.sftp = ["/bin/sh", "-c", "{copy}; {ending}"]
+        using ends = net.socketpair() or return false
+        using conn = connect(ends, config, "tester")
+        let h = ssh.open_subsystem(conn, "sftp") or return false
+        ssh.write_on(h, relay.data) or return false
+        ssh.close_write_on(h) or return false
+        let out = read_bytes(h, false)
+        let err = read_bytes(h, true)
+        let status = ssh.wait_exit_on(h)
+        ssh.close_on(h)
+        remove_home(config)
+        let echoed = if relay.errors { slices.equal(err, relay.data) && out.len == 0 } else { slices.equal(out, relay.data) && err.len == 0 }
+        let ended = match relay.signal {
+            some(s) => status.exited && status.code == 0 && "SIG{status.signal}" == signals.name(s)
+            none => status.exited && status.code == relay.code && status.signal == ""
+        }
+        echoed && ended
+    })
 }
 
-fn test_unknown_account_is_refused(t: *testing.T) {
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = connect(ends, Config { account: fn(name) { none } })
+fn opens(config: Config, user: str) -> bool {
+    using ends = net.socketpair() or return false
+    using conn = connect(ends, config, user)
     using opened = ssh.open_session(conn) catch {
-        e => return
+        e => return false
     }
-    testing.error(t, "a session opened without an account")
+    true
+}
+
+fn test_a_session_opens_only_for_a_user_the_account_lookup_knows(t: *testing.T) {
+    let home = file.temp_dir("login-home") or panic("temp dir")
+    let _ = t.check_property(12, 86, fn(mut r: rand.Rng) -> str { letters(mut r, 1, 8) }, fn(user: str) -> bool {
+        let known = user.len % 2 == 0
+        let config = Config { account: fn(name) { if known && name == user { some(account_in(home)) } else { none } } }
+        opens(config, user) == known
+    })
+    file.remove_all(home) or {}
+}
+
+struct Offered {
+    patterns: str[]
+    names: str[]
+    values: str[]
+}
+
+fn test_env_requests_are_admitted_by_the_accept_env_patterns_and_reach_the_command(t: *testing.T) {
+    let _ = t.check_property(12, 87, fn(mut r: rand.Rng) -> Offered {
+        var patterns: str[] = []
+        for _ in 0..rand.between(mut r, 1, 3) {
+            patterns.push(random_pattern(mut r))
+        }
+        var names: str[] = []
+        var values: str[] = []
+        for _ in 0..rand.between(mut r, 1, 5) {
+            let name = "A{random_variable(mut r)}"
+            if !slices.contains(names, name) {
+                names.push(name)
+                values.push(letters(mut r, 1, 6))
+            }
+        }
+        Offered { patterns, names, values }
+    }, fn(o: Offered) -> bool {
+        var config = home_config()
+        config.terminals = false
+        config.accept_env = o.patterns
+        using ends = net.socketpair() or return false
+        using conn = connect(ends, config, "tester")
+        using ch = ssh.open_session(conn) or return false
+        var pty_granted = true
+        ssh.pty_on(ch.handle, ssh.Pty { term: "xterm", columns: 80, rows: 24 }) or {
+            pty_granted = false
+        }
+        var agrees = !pty_granted
+        var echo: str[] = []
+        var want: str[] = []
+        for i, name in o.names {
+            var granted = true
+            ssh.env_on(ch.handle, name, o.values[i]) or {
+                granted = false
+            }
+            agrees = agrees && granted == admitted(o.patterns, name)
+            echo.push("${{{name}:-unset}}")
+            want.push(if admitted(o.patterns, name) { o.values[i] } else { "unset" })
+        }
+        ssh.exec_on(ch.handle, "echo {text.join(echo, " ")}") or return false
+        let printed = read_until(ch.handle, "")
+        remove_home(config)
+        agrees && printed == "{text.join(want, " ")}\n"
+    })
+}
+
+struct Screen {
+    term: str
+    columns: i64
+    rows: i64
+    lang: str
+    wider: i64
+    taller: i64
+}
+
+fn test_a_pty_session_runs_on_a_terminal_of_the_requested_type_and_size(t: *testing.T) {
+    let _ = t.check_property(8, 88, fn(mut r: rand.Rng) -> Screen {
+        Screen { term: rand.pick(mut r, ["xterm", "vt100", "dumb", "screen"]) ?? "xterm", columns: rand.between(mut r, 20, 300), rows: rand.between(mut r, 5, 200), lang: letters(mut r, 1, 6), wider: rand.between(mut r, 20, 300), taller: rand.between(mut r, 5, 200) }
+    }, fn(s: Screen) -> bool {
+        let config = home_config()
+        using ends = net.socketpair() or return false
+        using conn = connect(ends, config, "tester")
+        using ch = ssh.open_session(conn) or return false
+        ssh.pty_on(ch.handle, ssh.Pty { term: s.term, columns: s.columns, rows: s.rows }) or return false
+        ssh.env_on(ch.handle, "LANG", s.lang) or return false
+        var secret = true
+        ssh.env_on(ch.handle, "SECRET", "1") or {
+            secret = false
+        }
+        ssh.exec_on(ch.handle, "echo $TERM $LANG ${{SECRET:-unset}}; stty size; tty; echo resize; read line; stty size") or return false
+        let before = read_until(ch.handle, "resize\n")
+        ssh.window_change_on(ch.handle, s.wider, s.taller, 0, 0) or return false
+        ssh.env_on(ch.handle, "LANG", s.lang) or return false
+        ssh.write_on(ch.handle, bytes("\n")) or return false
+        let lines = text.lines(before + read_until(ch.handle, ""))
+        let status = ssh.wait_exit_on(ch.handle)
+        remove_home(config)
+        !secret && lines.len >= 5 && lines[0] == "{s.term} {s.lang} unset" && lines[1] == "{s.rows} {s.columns}" && text.starts_with(lines[2], "/dev/pts/") && lines[lines.len - 1] == "{s.taller} {s.wider}" && status.exited && status.code == 0
+    })
 }
 
 fn test_closing_the_channel_hangs_up_and_records_the_session(t: *testing.T) {
+    signals.reset([signals.Signal.Hangup]) or t.fatal("reset SIGHUP")
     let dir = file.temp_dir("login-records") or panic("temp dir")
-    defer file.remove_all(dir) or {}
-    let keep = records("{dir}/utmp", "{dir}/wtmp")
-    let seen = chan[Record](2)
-    var config = home_config()
-    defer remove_home(config)
-    config.launcher = local(fn(r) {
-        keep(r)
-        seen <- r
+    let round = new(Shaped { launch: Launch { account: Account { name: "", uid: 0, gid: 0, home: "", shell: "" }, program: "", env: [:] }, slave: 0 })
+    let _ = t.check_property(4, 89, fn(mut r: rand.Rng) -> str { letters(mut r, 1, 10) }, fn(user: str) -> bool {
+        round.slave += 1
+        let current = "{dir}/utmp{round.slave}"
+        let history = "{dir}/wtmp{round.slave}"
+        let keep = records(current, history)
+        let seen = chan[Record](2)
+        let home = file.temp_dir("login-home") or return false
+        var config = Config { account: fn(name) { some(Account { name: user, uid: sys.euid(), gid: sys.egid(), home, shell: "/bin/sh" }) } }
+        config.launcher = local(fn(rec) {
+            keep(rec)
+            seen <- rec
+        })
+        using ends = net.socketpair() or return false
+        using conn = connect(ends, config, user)
+        using ch = ssh.open_session(conn) or return false
+        ssh.pty_on(ch.handle, ssh.Pty { term: "dumb", columns: 80, rows: 24 }) or return false
+        ssh.exec_on(ch.handle, "cat") or return false
+        let started = (<-seen) ?? return false
+        let running = utmp.read_entries(current) or return false
+        ssh.close_on(ch.handle)
+        let ended = (<-seen) ?? return false
+        let after_end = utmp.read_entries(current) or return false
+        let history_entries = utmp.read_entries(history) or return false
+        file.remove_all(home) or {}
+        running.len == 1 && running[0].kind == utmp.Kind.User && running[0].user == user && running[0].pid == started.pid && !started.ended && ended.ended && ended.pid == started.pid && after_end.len == 1 && after_end[0].kind == utmp.Kind.Dead && history_entries.len == 2 && history_entries[0].kind == utmp.Kind.User && history_entries[1].kind == utmp.Kind.Dead
     })
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = connect(ends, config)
-    using ch = ssh.open_session(conn) or panic("session")
-    ssh.pty_on(ch.handle, ssh.Pty { term: "dumb", columns: 80, rows: 24 }) or panic("pty")
-    ssh.exec_on(ch.handle, "sleep 30") or panic("exec")
-    let started = (<-seen) ?? panic("start record")
-    let current = utmp.read_entries("{dir}/utmp") or panic("utmp")
-    testing.error_if(t, current.len != 1 || current[0].kind != utmp.Kind.User || current[0].user != "tester", "utmp while running {current}")
-    ssh.close_on(ch.handle)
-    let ended = select {
-        r = <-seen => r ?? panic("end record")
-        after(10000) => panic("the session did not end after its channel closed")
-    }
-    testing.error_if(t, !ended.ended || ended.pid != started.pid, "end record {ended.pid} {ended.ended}")
-    let after_end = utmp.read_entries("{dir}/utmp") or panic("utmp")
-    testing.error_if(t, after_end.len != 1 || after_end[0].kind != utmp.Kind.Dead, "utmp after the end {after_end}")
-    let history = utmp.read_entries("{dir}/wtmp") or panic("wtmp")
-    testing.error_if(t, history.len != 2 || history[0].kind != utmp.Kind.User || history[1].kind != utmp.Kind.Dead, "wtmp {history}")
-}
-
-fn test_terminals_off_refuses_a_pty_and_env_takes_patterns(t: *testing.T) {
-    var config = home_config()
-    defer remove_home(config)
-    config.terminals = false
-    config.accept_env = ["L?NG", "X_*_Y"]
-    using ends = net.socketpair() or panic("socketpair")
-    using conn = connect(ends, config)
-    using ch = ssh.open_session(conn) or panic("session")
-    var refused = false
-    ssh.pty_on(ch.handle, ssh.Pty { term: "xterm", columns: 80, rows: 24 }) or {
-        refused = true
-    }
-    testing.error_if(t, !refused, "a pty was granted with terminals off")
-    ssh.env_on(ch.handle, "LANG", "C") or panic("env LANG")
-    ssh.env_on(ch.handle, "X_mid_Y", "1") or panic("env X_mid_Y")
-    var wide = false
-    ssh.env_on(ch.handle, "LAANG", "C") or {
-        wide = true
-    }
-    testing.error_if(t, !wide, "L?NG matched LAANG")
-    ssh.exec_on(ch.handle, "echo $LANG $X_mid_Y") or panic("exec")
-    testing.error_if(t, read_all(ch.handle) != "C 1\n", "environment")
+    file.remove_all(dir) or {}
 }

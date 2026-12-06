@@ -1,6 +1,8 @@
-import std/atspi
 import std/dbus
+import std/file
 import std/net
+import std/rand
+import std/slices
 import std/sync
 import std/testing
 import std/text
@@ -10,8 +12,6 @@ const accessible_api = "org.a11y.atspi.Accessible"
 const component_api = "org.a11y.atspi.Component"
 const action_api = "org.a11y.atspi.Action"
 const text_api = "org.a11y.atspi.Text"
-const root_object = "/org/a11y/atspi/accessible/root"
-const window_object = "/org/a11y/atspi/accessible/window"
 const registry_api = "org.a11y.atspi.Registry"
 const object_prefix = "/org/a11y/atspi/accessible/"
 
@@ -49,52 +49,37 @@ fn accept_side(h: net.ConnHandle, ready: chan[*dbus.ConnectionHandle]) {
     ready <- dbus.accept_over_handle(h, dbus.ServerAuth { guid: peer_guid }) or panic("accept")
 }
 
-fn with_rig(t: *testing.T, body: fn(*testing.T, atspi.Bridge, Rig)) {
-    using var pair = net.socketpair() or {
-        t.fatal("socket pair")
-        return
-    }
+fn with_rig(t: *testing.T, application: str, body: fn(Bridge, Rig) -> bool) -> bool {
+    using var pair = net.socketpair() or return false
     let near = net.detach(mut pair.first)
     let far = net.detach(mut pair.second)
     let ready = chan[*dbus.ConnectionHandle](1)
     spawn accept_side(far, ready)
-    let client = dbus.connect_over_handle(near, false) or {
-        t.fatal("connect")
-        return
-    }
-    let server = match <-ready {
-        some(h) => h
-        none => {
-            t.fatal("the peer did not accept")
-            return
-        }
-    }
+    let client = dbus.connect_over_handle(near, false) or return false
+    let server = (<-ready) ?? return false
     let log = new(Log { lock: sync.mutex(), lines: [], wakes: 0 })
-    dbus.add_filter_on(client, fn(m) { record(log, m)
-        false })
-    let bridge = atspi.serve(server, "demo", fn() { sync.lock(log.lock)
+    let _ = dbus.add_filter_on(client, fn(m) {
+        record(log, m)
+        false
+    })
+    let bridge = serve(server, application, fn() {
+        sync.lock(log.lock)
         log.wakes += 1
-        sync.unlock(log.lock) }) or {
-        t.fatal("serve")
-        return
-    }
-    body(t, bridge, Rig { client, log })
+        sync.unlock(log.lock)
+    }) or return false
+    let agrees = body(bridge, Rig { client, log })
     dbus.shutdown_on(client)
     dbus.shutdown_on(server)
+    agrees
 }
 
-fn ask(t: *testing.T, r: Rig, path: str, interface: str, member: str, args: dbus.Value[]) -> dbus.Value[] {
-    let reply = dbus.call_on(r.client, dbus.method_call("", path, interface, member, args)) catch {
-        e => {
-            t.error("{member} on {path}: {e}")
-            return []
-        }
-    }
+fn ask(r: Rig, path: str, interface: str, member: str, args: dbus.Value[]) -> dbus.Value[] {
+    let reply = dbus.call_on(r.client, dbus.method_call("", path, interface, member, args)) or return []
     reply.body
 }
 
 fn refused(r: Rig, path: str, interface: str, member: str, args: dbus.Value[]) -> str {
-    dbus.call_on(r.client, dbus.method_call("", path, interface, member, args)) catch {
+    let _ = dbus.call_on(r.client, dbus.method_call("", path, interface, member, args)) catch {
         e => return match e {
             Remote(name, message) => name
             _ => "{e}"
@@ -103,34 +88,31 @@ fn refused(r: Rig, path: str, interface: str, member: str, args: dbus.Value[]) -
     ""
 }
 
-fn read_property(t: *testing.T, r: Rig, path: str, interface: str, name: str) -> dbus.Value {
-    dbus.get_property_on(r.client, "", path, interface, name) catch {
-        e => {
-            t.error("{name} of {path}: {e}")
-            return dbus.Value.String("")
-        }
+fn read_property(r: Rig, path: str, interface: str, name: str) -> dbus.Value {
+    dbus.get_property_on(r.client, "", path, interface, name) or dbus.Value.String("?")
+}
+
+fn string_property(r: Rig, path: str, interface: str, name: str) -> str {
+    dbus.string_of(read_property(r, path, interface, name)) or "?"
+}
+
+fn int_property(r: Rig, path: str, interface: str, name: str) -> i64 {
+    dbus.int_of(read_property(r, path, interface, name)) or -9
+}
+
+fn reference_text(v: dbus.Value) -> str {
+    let fields = dbus.fields_of(v) or return "?"
+    if fields.len != 2 {
+        return "?"
     }
+    "{dbus.string_of(fields[0]) or "?"} {dbus.string_of(fields[1]) or "?"}"
 }
 
-fn name_of(t: *testing.T, r: Rig, path: str) -> str {
-    dbus.string_of(read_property(t, r, path, accessible_api, "Name")) or "?"
-}
-
-fn show(v: dbus.Value) -> str {
-    match v {
-        Struct(fields) => {
-            let path = dbus.string_of(fields[1]) or "?"
-            short(path)
-        }
-        _ => "?"
-    }
-}
-
-fn children_of(t: *testing.T, r: Rig, path: str) -> str[] {
+fn children_of(r: Rig, path: str) -> str[] {
     var paths: str[] = []
-    let body = ask(t, r, path, accessible_api, "GetChildren", [])
+    let body = ask(r, path, accessible_api, "GetChildren", [])
     if body.len != 1 {
-        return paths
+        return ["?"]
     }
     for item in dbus.array_of(body[0]) or [] {
         let fields = dbus.fields_of(item) or []
@@ -139,277 +121,607 @@ fn children_of(t: *testing.T, r: Rig, path: str) -> str[] {
     paths
 }
 
-fn states_of(t: *testing.T, r: Rig, path: str) -> i64 {
-    let body = ask(t, r, path, accessible_api, "GetState", [])
-    if body.len != 1 {
-        return 0
+fn first_int(body: dbus.Value[]) -> i64 {
+    if body.len == 0 {
+        return -9
     }
-    let words = dbus.array_of(body[0]) or []
+    dbus.int_of(body[0]) or -9
+}
+
+fn first_bool(body: dbus.Value[]) -> bool? {
+    if body.len == 0 {
+        return none
+    }
+    let b = dbus.bool_of(body[0]) or return none
+    some(b)
+}
+
+fn states_of(r: Rig, path: str) -> i64 {
+    let body = ask(r, path, accessible_api, "GetState", [])
+    if body.len != 1 {
+        return -1
+    }
     var bits = 0
-    for i, w in words {
+    for i, w in dbus.array_of(body[0]) or [] {
         bits |= i64(dbus.uint_of(w) or 0) << (i * 32)
     }
     bits
 }
 
-fn role_of(t: *testing.T, r: Rig, path: str) -> i64 {
-    let body = ask(t, r, path, accessible_api, "GetRole", [])
+fn extents_of(r: Rig, path: str) -> i64[] {
+    let body = ask(r, path, component_api, "GetExtents", [dbus.Value.UInt32(0)])
     if body.len != 1 {
-        return -1
+        return []
     }
-    i64(dbus.uint_of(body[0]) or 0)
+    var out: i64[] = []
+    for p in dbus.fields_of(body[0]) or [] {
+        out.push(dbus.int_of(p) or -9)
+    }
+    out
 }
 
-fn extents_of(t: *testing.T, r: Rig, path: str) -> str {
-    let body = ask(t, r, path, component_api, "GetExtents", [dbus.Value.UInt32(0)])
+fn interfaces_of(r: Rig, path: str) -> str[] {
+    let body = ask(r, path, accessible_api, "GetInterfaces", [])
+    var names: str[] = []
     if body.len != 1 {
-        return "?"
+        return names
     }
-    let parts = dbus.fields_of(body[0]) or []
+    for v in dbus.array_of(body[0]) or [] {
+        names.push(text.trim_prefix(dbus.string_of(v) or "?", "org.a11y.atspi."))
+    }
+    names
+}
+
+fn quarter_floor(v: f64) -> i64 {
+    let q = i64(v * 4.0)
+    if q >= 0 { q / 4 } else { -((-q + 3) / 4) }
+}
+
+fn quarter_ceil(v: f64) -> i64 {
+    -quarter_floor(-v)
+}
+
+fn characters(s: str) -> str[] {
     var out: str[] = []
-    for p in parts {
-        out.push("{dbus.int_of(p) or -1}")
+    var i = 0
+    for i < s.len {
+        let b = s[i]
+        let size = match b {
+            < 0x80 => 1
+            < 0xE0 => 2
+            < 0xF0 => 3
+            _ => 4
+        }
+        out.push(s[i..i + size])
+        i += size
     }
-    text.join(out, ",")
+    out
 }
 
-fn sample() -> atspi.Node[] {
-    [
-        atspi.Node { key: "title", name: "Settings", role: atspi.Role.Heading, x: 10.0, y: 4.0, width: 80.4, height: 20.0, text: some("Settings") },
-        atspi.Node { key: "save", name: "Save", role: atspi.Role.Button, x: 10.0, y: 30.0, width: 60.0, height: 24.0, focusable: true, actionable: true },
-        atspi.Node { key: "name", name: "Name", role: atspi.Role.Entry, x: 10.0, y: 60.0, width: 120.0, height: 24.0, focusable: true, editable: true, text: some("héllo") },
-    ]
+fn code_point(c: str) -> i64 {
+    let b = c[0]
+    if c.len == 1 {
+        return i64(b)
+    }
+    var value = i64(b) & (0xFF >> (c.len + 1))
+    for i in 1..c.len {
+        value = value << 6 | (i64(c[i]) & 0x3F)
+    }
+    value
 }
 
-fn test_tree_is_walkable_by_an_assistive_technology(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        atspi.update(b, "Settings window", true, sample()) or {
-            t.fatal("update")
-            return
+fn random_node(mut r: rand.Rng) -> Node {
+    let roles = [Role.CheckBox, Role.Dialog, Role.Image, Role.Label, Role.List, Role.ListItem, Role.MenuItem, Role.Panel, Role.Button, Role.Entry, Role.Heading, Role.Link]
+    let texts = ["héllo", "", "abc", "日本語", "a😀b", "Settings"]
+    Node {
+        key: "k{rand.below(mut r, 6)}"
+        name: rand.pick(mut r, ["Save", "Name", "", "Help", "Über"]) ?? ""
+        role: rand.pick(mut r, roles) ?? Role.Panel
+        x: f64(rand.between(mut r, -40, 800)) / 4.0
+        y: f64(rand.between(mut r, -40, 800)) / 4.0
+        width: f64(rand.between(mut r, 0, 400)) / 4.0
+        height: f64(rand.between(mut r, 0, 200)) / 4.0
+        visible: rand.chance(mut r, 0.8)
+        focused: rand.chance(mut r, 0.2)
+        focusable: rand.chance(mut r, 0.5)
+        actionable: rand.chance(mut r, 0.5)
+        editable: rand.chance(mut r, 0.3)
+        text: if rand.chance(mut r, 0.5) { rand.pick(mut r, texts) } else { none }
+    }
+}
+
+struct Frame {
+    title: str
+    active: bool
+    nodes: Node[]
+}
+
+fn random_frame(mut r: rand.Rng) -> Frame {
+    var nodes: Node[] = []
+    for _ in 0..rand.between(mut r, 0, 6) {
+        nodes.push(random_node(mut r))
+    }
+    Frame { title: rand.pick(mut r, ["Settings window", "", "Other"]) ?? "", active: rand.chance(mut r, 0.5), nodes }
+}
+
+fn first_of_each_key(nodes: Node[]) -> Node[] {
+    var out: Node[] = []
+    for n in nodes {
+        if !slices.any(out, fn(o: Node) -> bool { o.key == n.key }) {
+            out.push(n)
         }
-        testing.equal(t, name_of(t, r, root_object), "demo")
-        testing.equal(t, role_of(t, r, root_object), 75)
-        testing.equal_slice(t, children_of(t, r, root_object), ["/org/a11y/atspi/accessible/window"])
-        testing.equal(t, name_of(t, r, window_object), "Settings window")
-        testing.equal(t, role_of(t, r, window_object), 23)
-        let items = children_of(t, r, window_object)
-        testing.equal(t, items.len, 3)
-        testing.equal(t, name_of(t, r, items[0]), "Settings")
-        testing.equal(t, role_of(t, r, items[0]), 83)
-        testing.equal(t, name_of(t, r, items[1]), "Save")
-        testing.equal(t, role_of(t, r, items[1]), 43)
-        testing.equal(t, role_of(t, r, items[2]), 79)
-        testing.equal(t, extents_of(t, r, items[0]), "10,4,81,20")
-        testing.equal(t, extents_of(t, r, window_object), "0,0,130,84")
-        testing.equal(t, dbus.int_of(read_property(t, r, window_object, accessible_api, "ChildCount")) or -1, 3)
-        let parent = read_property(t, r, items[1], accessible_api, "Parent")
-        testing.equal(t, show(parent), "window")
-        let index = ask(t, r, items[2], accessible_api, "GetIndexInParent", [])
-        testing.equal(t, dbus.int_of(index[0]) or -1, 2)
-    })
+    }
+    out
 }
 
-fn test_interfaces_follow_what_each_element_can_do(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        atspi.update(b, "Settings window", true, sample()) or {
-            t.fatal("update")
-            return
+struct Model {
+    frame: Frame
+    numbers: [str: i64]
+    count: i64
+}
+
+fn same_node(a: Node, b: Node) -> bool {
+    a.key == b.key && a.name == b.name && a.role == b.role && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height && a.visible == b.visible && a.focused == b.focused && a.focusable == b.focusable && a.actionable == b.actionable && a.editable == b.editable && a.text == b.text
+}
+
+fn find_node(nodes: Node[], key: str) -> i64 {
+    for i, n in nodes {
+        if n.key == key {
+            return i
         }
-        let items = children_of(t, r, window_object)
-        var seen: str[] = []
-        for p in items {
-            let body = ask(t, r, p, accessible_api, "GetInterfaces", [])
-            var names: str[] = []
-            for v in dbus.array_of(body[0]) or [] {
-                names.push(text.trim_prefix(dbus.string_of(v) or "?", "org.a11y.atspi."))
+    }
+    -1
+}
+
+fn flag(on: bool) -> i64 {
+    if on { 1 } else { 0 }
+}
+
+fn changes_of(path: str, old: Node?, n: Node) -> str[] {
+    var lines: str[] = []
+    let was = old ?? Node { key: n.key, visible: false }
+    if n.visible != was.visible {
+        lines.push("{path} Object.StateChanged showing {flag(n.visible)}")
+        lines.push("{path} Object.StateChanged visible {flag(n.visible)}")
+    }
+    if n.focused != was.focused {
+        lines.push("{path} Object.StateChanged focused {flag(n.focused)}")
+        if n.focused {
+            lines.push("{path} Focus.Focus  0")
+        }
+    }
+    if old != none && n.name != was.name {
+        lines.push("{path} Object.PropertyChange accessible-name 0")
+    }
+    lines
+}
+
+fn apply_model(m: *Model, f: Frame) -> str[] {
+    let next = first_of_each_key(f.nodes)
+    let before = m.frame.nodes
+    var unchanged = before.len == next.len && f.title == m.frame.title && f.active == m.frame.active
+    for i in 0..next.len {
+        unchanged = unchanged && i < before.len && same_node(before[i], next[i])
+    }
+    if unchanged {
+        return []
+    }
+    for n in next {
+        if m.numbers[n.key] == none {
+            m.numbers[n.key] = m.count
+            m.count += 1
+        }
+    }
+    var lines: str[] = []
+    for i, n in next {
+        let path = "e{m.numbers[n.key] ?? -1}"
+        let at = find_node(before, n.key)
+        if at < 0 {
+            lines.push("window Object.ChildrenChanged add {i}")
+            for line in changes_of(path, none, n) {
+                lines.push(line)
             }
-            seen.push(text.join(names, "+"))
+        } else {
+            for line in changes_of(path, some(before[at]), n) {
+                lines.push(line)
+            }
         }
-        testing.equal_slice(t, seen, ["Accessible+Component+Text", "Accessible+Component+Action", "Accessible+Component+Text"])
-        testing.equal(t, refused(r, items[0], action_api, "DoAction", [dbus.Value.Int32(0)]), "org.freedesktop.DBus.Error.UnknownInterface")
+    }
+    for i, n in before {
+        if find_node(next, n.key) < 0 {
+            lines.push("window Object.ChildrenChanged remove {i}")
+        }
+    }
+    if f.active != m.frame.active {
+        lines.push("window Object.StateChanged active {flag(f.active)}")
+        lines.push("window Window.{if f.active { "Activate" } else { "Deactivate" }}  0")
+    }
+    if f.title != m.frame.title {
+        lines.push("window Object.PropertyChange accessible-name 0")
+    }
+    m.frame = Frame { title: f.title, active: f.active, nodes: next }
+    lines
+}
+
+fn model_states(n: Node) -> i64 {
+    var bits = 1 << 8 | 1 << 24
+    if n.visible {
+        bits = bits | 1 << 30 | 1 << 25
+    }
+    if n.focusable {
+        bits = bits | 1 << 11
+    }
+    if n.focused {
+        bits = bits | 1 << 12
+    }
+    if n.editable {
+        bits = bits | 1 << 7 | 1 << 26
+    }
+    if n.role == Role.CheckBox {
+        bits = bits | 1 << 41
+    }
+    bits
+}
+
+fn model_interfaces(n: Node) -> str[] {
+    var names = ["Accessible", "Component"]
+    if n.actionable {
+        names.push("Action")
+    }
+    if n.text != none {
+        names.push("Text")
+    }
+    names
+}
+
+fn element_agrees(b: Bridge, r: Rig, m: *Model, i: i64, n: Node) -> bool {
+    let path = "{object_prefix}e{m.numbers[n.key] ?? -1}"
+    let me = bus_name(b)
+    let chars = characters(n.text ?? "")
+    var agrees = element_path(b, n.key) == path
+    agrees = agrees && string_property(r, path, accessible_api, "Name") == n.name
+    agrees = agrees && string_property(r, path, accessible_api, "AccessibleId") == n.key
+    agrees = agrees && first_int(ask(r, path, accessible_api, "GetRole", [])) == n.role.index
+    agrees = agrees && first_int(ask(r, path, accessible_api, "GetIndexInParent", [])) == i
+    agrees = agrees && reference_text(read_property(r, path, accessible_api, "Parent")) == "{me} {window_path}"
+    agrees = agrees && slices.equal(interfaces_of(r, path), model_interfaces(n))
+    agrees = agrees && states_of(r, path) == model_states(n)
+    agrees = agrees && slices.equal(extents_of(r, path), [quarter_floor(n.x), quarter_floor(n.y), quarter_ceil(n.width), quarter_ceil(n.height)])
+    if n.text != none {
+        agrees = agrees && int_property(r, path, text_api, "CharacterCount") == chars.len
+        let whole = ask(r, path, text_api, "GetText", [dbus.Value.Int32(0), dbus.Value.Int32(-1)])
+        agrees = agrees && whole.len == 1 && (dbus.string_of(whole[0]) or "?") == (n.text ?? "")
+        for at in [0, 1, chars.len - 1, chars.len] {
+            let code = first_int(ask(r, path, text_api, "GetCharacterAtOffset", [dbus.Value.Int32(i32(at))]))
+            agrees = agrees && code == (if at >= 0 && at < chars.len { code_point(chars[at]) } else { 0 })
+            for end in [at, chars.len, chars.len + 1] {
+                let wanted = if at < 0 || at > end || end > chars.len { "?" } else { text.join(chars[at..end], "") }
+                let got = ask(r, path, text_api, "GetText", [dbus.Value.Int32(i32(at)), dbus.Value.Int32(i32(end))])
+                let said = if got.len == 1 { dbus.string_of(got[0]) or "!" } else { "?" }
+                agrees = agrees && said == wanted
+            }
+        }
+    } else {
+        agrees = agrees && refused(r, path, text_api, "GetText", [dbus.Value.Int32(0), dbus.Value.Int32(-1)]) == "org.freedesktop.DBus.Error.UnknownInterface"
+    }
+    agrees
+}
+
+fn tree_agrees(b: Bridge, r: Rig, m: *Model, application: str, gone: str[]) -> bool {
+    let me = bus_name(b)
+    let nodes = m.frame.nodes
+    var width = 0
+    var height = 0
+    var paths: str[] = []
+    for n in nodes {
+        width = if quarter_ceil(n.x + n.width) > width { quarter_ceil(n.x + n.width) } else { width }
+        height = if quarter_ceil(n.y + n.height) > height { quarter_ceil(n.y + n.height) } else { height }
+        paths.push("{object_prefix}e{m.numbers[n.key] ?? -1}")
+    }
+    var agrees = string_property(r, root_path, accessible_api, "Name") == application
+    agrees = agrees && first_int(ask(r, root_path, accessible_api, "GetRole", [])) == Role.Application.index
+    agrees = agrees && slices.equal(children_of(r, root_path), [window_path])
+    agrees = agrees && string_property(r, window_path, accessible_api, "Name") == m.frame.title
+    agrees = agrees && first_int(ask(r, window_path, accessible_api, "GetRole", [])) == Role.Frame.index
+    agrees = agrees && int_property(r, window_path, accessible_api, "ChildCount") == nodes.len
+    agrees = agrees && slices.equal(children_of(r, window_path), paths)
+    agrees = agrees && reference_text(read_property(r, window_path, accessible_api, "Parent")) == "{me} {root_path}"
+    agrees = agrees && slices.equal(extents_of(r, window_path), [0, 0, width, height])
+    agrees = agrees && (states_of(r, window_path) & 2) == (if m.frame.active { 2 } else { 0 })
+    for i, n in nodes {
+        agrees = agrees && element_agrees(b, r, m, i, n)
+    }
+    for key in gone {
+        if find_node(nodes, key) < 0 {
+            let number = m.numbers[key] ?? -1
+            agrees = agrees && element_path(b, key) == "" && refused(r, "{object_prefix}e{number}", accessible_api, "GetRole", []) == "org.freedesktop.DBus.Error.UnknownObject"
+        }
+    }
+    agrees
+}
+
+fn test_the_tree_and_its_events_follow_a_model_of_each_update(t: *testing.T) {
+    let _ = t.check_commands(40, 111, 5, random_frame, fn(frames: Frame[]) -> bool {
+        with_rig(t, "demo", fn(b: Bridge, r: Rig) -> bool {
+            let m = new(Model { frame: Frame { title: "", active: false, nodes: [] }, numbers: [:], count: 0 })
+            var seen: str[] = []
+            for f in frames {
+                let want = apply_model(m, f)
+                update(b, f.title, f.active, f.nodes) or return false
+                let _ = string_property(r, root_path, accessible_api, "Name")
+                sync.lock(r.log.lock)
+                let lines = r.log.lines
+                r.log.lines = []
+                sync.unlock(r.log.lock)
+                if !slices.equal(lines, want) {
+                    return false
+                }
+                for n in f.nodes {
+                    seen.push(n.key)
+                }
+                if !tree_agrees(b, r, m, "demo", seen) {
+                    return false
+                }
+            }
+            true
+        })
     })
 }
 
-fn test_states_report_focus_and_editability(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        var nodes = sample()
-        nodes[2].focused = true
-        atspi.update(b, "Settings window", true, nodes) or {
-            t.fatal("update")
-            return
+enum Poke {
+    Act(at: i64, index: i64)
+    Grab(at: i64)
+    Take
+}
+
+struct Session {
+    frame: Frame
+    pokes: Poke[]
+}
+
+fn random_session(mut r: rand.Rng) -> Session {
+    var pokes: Poke[] = []
+    for _ in 0..rand.between(mut r, 1, 10) {
+        pokes.push(match rand.below(mut r, 5) {
+            < 2 => Poke.Act(rand.below(mut r, 8), rand.between(mut r, -1, 2))
+            < 4 => Poke.Grab(rand.below(mut r, 8))
+            _ => Poke.Take
+        })
+    }
+    var frame = random_frame(mut r)
+    frame.nodes.push(random_node(mut r))
+    Session { frame, pokes }
+}
+
+fn same_actions(a: Action[], b: Action[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        let same = match a[i] {
+            Click(k) => match b[i] {
+                Click(k2) => k == k2
+                _ => false
+            }
+            Focus(k) => match b[i] {
+                Focus(k2) => k == k2
+                _ => false
+            }
         }
-        let items = children_of(t, r, window_object)
-        let focusable = 1 << 11
-        let focused = 1 << 12
-        let editable = 1 << 7
-        let showing = 1 << 25
-        testing.equal(t, states_of(t, r, items[1]) & (focusable | focused | editable | showing), focusable | showing)
-        testing.equal(t, states_of(t, r, items[2]) & (focusable | focused | editable | showing), focusable | focused | editable | showing)
-        testing.equal(t, states_of(t, r, window_object) & (1 << 1), 1 << 1)
+        if !same {
+            return false
+        }
+    }
+    true
+}
+
+fn test_actions_and_focus_requests_queue_as_a_model_of_the_elements_says(t: *testing.T) {
+    let _ = t.check_property(60, 112, random_session, fn(s: Session) -> bool {
+        with_rig(t, "demo", fn(b: Bridge, r: Rig) -> bool {
+            update(b, s.frame.title, s.frame.active, s.frame.nodes) or return false
+            let nodes = first_of_each_key(s.frame.nodes)
+            var queued: Action[] = []
+            var wakes = 0
+            for p in s.pokes {
+                let ok = match p {
+                    Act(at, index) => {
+                        let n = nodes[at % nodes.len]
+                        let path = element_path(b, n.key)
+                        if n.actionable {
+                            let done = first_bool(ask(r, path, action_api, "DoAction", [dbus.Value.Int32(i32(index))]))
+                            if index == 0 {
+                                queued.push(Action.Click(n.key))
+                                wakes += 1
+                            }
+                            done == some(index == 0)
+                        } else {
+                            refused(r, path, action_api, "DoAction", [dbus.Value.Int32(i32(index))]) == "org.freedesktop.DBus.Error.UnknownInterface"
+                        }
+                    }
+                    Grab(at) => {
+                        let n = nodes[at % nodes.len]
+                        let grabbed = first_bool(ask(r, element_path(b, n.key), component_api, "GrabFocus", []))
+                        if n.focusable {
+                            queued.push(Action.Focus(n.key))
+                            wakes += 1
+                        }
+                        grabbed == some(n.focusable)
+                    }
+                    Take => {
+                        let taken = take_actions(b)
+                        let agrees = same_actions(taken, queued)
+                        queued = []
+                        agrees
+                    }
+                }
+                if !ok {
+                    return false
+                }
+            }
+            sync.lock(r.log.lock)
+            let woken = r.log.wakes
+            sync.unlock(r.log.lock)
+            same_actions(take_actions(b), queued) && take_actions(b).len == 0 && woken == wakes && first_bool(ask(r, window_path, component_api, "GrabFocus", [])) == some(false)
+        })
     })
 }
 
-fn test_text_serves_characters_not_bytes(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        atspi.update(b, "Settings window", true, sample()) or {
-            t.fatal("update")
-            return
-        }
-        let entry = children_of(t, r, window_object)[2]
-        testing.equal(t, dbus.int_of(read_property(t, r, entry, text_api, "CharacterCount")) or -1, 5)
-        let body = ask(t, r, entry, text_api, "GetText", [dbus.Value.Int32(1), dbus.Value.Int32(3)])
-        testing.equal(t, dbus.string_of(body[0]) or "?", "él")
-        let whole = ask(t, r, entry, text_api, "GetText", [dbus.Value.Int32(0), dbus.Value.Int32(-1)])
-        testing.equal(t, dbus.string_of(whole[0]) or "?", "héllo")
-        let letter = ask(t, r, entry, text_api, "GetCharacterAtOffset", [dbus.Value.Int32(1)])
-        testing.equal(t, dbus.int_of(letter[0]) or -1, 233)
-        testing.equal(t, refused(r, entry, text_api, "GetText", [dbus.Value.Int32(2), dbus.Value.Int32(9)]), "org.freedesktop.DBus.Error.InvalidArgs")
+struct Probe {
+    frame: Frame
+    points: i64[]
+}
+
+fn random_probe(mut r: rand.Rng) -> Probe {
+    var points: i64[] = []
+    for _ in 0..16 {
+        points.push(rand.between(mut r, -20, 260))
+    }
+    Probe { frame: random_frame(mut r), points }
+}
+
+fn covers(n: Node, x: i64, y: i64) -> bool {
+    let left = quarter_floor(n.x)
+    let top = quarter_floor(n.y)
+    x >= left && y >= top && x < left + quarter_ceil(n.width) && y < top + quarter_ceil(n.height)
+}
+
+fn test_hit_testing_finds_the_topmost_visible_element_a_model_finds(t: *testing.T) {
+    let _ = t.check_property(60, 113, random_probe, fn(p: Probe) -> bool {
+        with_rig(t, "demo", fn(b: Bridge, r: Rig) -> bool {
+            update(b, p.frame.title, p.frame.active, p.frame.nodes) or return false
+            let nodes = first_of_each_key(p.frame.nodes)
+            let me = bus_name(b)
+            for k in 0..p.points.len / 2 {
+                let x = p.points[2 * k]
+                let y = p.points[2 * k + 1]
+                var want = " /org/a11y/atspi/null"
+                var i = nodes.len - 1
+                for i >= 0 {
+                    if nodes[i].visible && covers(nodes[i], x, y) {
+                        want = "{me} {element_path(b, nodes[i].key)}"
+                        break
+                    }
+                    i -= 1
+                }
+                let hit = ask(r, window_path, component_api, "GetAccessibleAtPoint", [dbus.Value.Int32(i32(x)), dbus.Value.Int32(i32(y)), dbus.Value.UInt32(0)])
+                if hit.len != 1 || reference_text(hit[0]) != want {
+                    return false
+                }
+                for n in nodes {
+                    let path = element_path(b, n.key)
+                    let inside = first_bool(ask(r, path, component_api, "Contains", [dbus.Value.Int32(i32(x)), dbus.Value.Int32(i32(y)), dbus.Value.UInt32(0)]))
+                    let own = ask(r, path, component_api, "GetAccessibleAtPoint", [dbus.Value.Int32(i32(x)), dbus.Value.Int32(i32(y)), dbus.Value.UInt32(0)])
+                    let own_want = if covers(n, x, y) { "{me} {path}" } else { " /org/a11y/atspi/null" }
+                    if inside != some(covers(n, x, y)) || own.len != 1 || reference_text(own[0]) != own_want {
+                        return false
+                    }
+                }
+            }
+            true
+        })
     })
 }
 
-fn test_hit_testing_finds_the_topmost_element(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        atspi.update(b, "Settings window", true, sample()) or {
-            t.fatal("update")
-            return
-        }
-        let hit = ask(t, r, window_object, component_api, "GetAccessibleAtPoint", [dbus.Value.Int32(20), dbus.Value.Int32(40), dbus.Value.UInt32(0)])
-        testing.equal(t, show(hit[0]), "e1")
-        let miss = ask(t, r, window_object, component_api, "GetAccessibleAtPoint", [dbus.Value.Int32(300), dbus.Value.Int32(40), dbus.Value.UInt32(0)])
-        testing.equal(t, show(miss[0]), "/org/a11y/atspi/null")
-        let inside = ask(t, r, children_of(t, r, window_object)[1], component_api, "Contains", [dbus.Value.Int32(11), dbus.Value.Int32(31), dbus.Value.UInt32(0)])
-        testing.equal(t, dbus.bool_of(inside[0]) or false, true)
-    })
-}
-
-fn test_actions_wait_for_the_application_thread(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        atspi.update(b, "Settings window", true, sample()) or {
-            t.fatal("update")
-            return
-        }
-        let items = children_of(t, r, window_object)
-        let done = ask(t, r, items[1], action_api, "DoAction", [dbus.Value.Int32(0)])
-        testing.equal(t, dbus.bool_of(done[0]) or false, true)
-        let wrong = ask(t, r, items[1], action_api, "DoAction", [dbus.Value.Int32(1)])
-        testing.equal(t, dbus.bool_of(wrong[0]) or true, false)
-        let grabbed = ask(t, r, items[2], component_api, "GrabFocus", [])
-        testing.equal(t, dbus.bool_of(grabbed[0]) or false, true)
-        let heading = ask(t, r, items[0], component_api, "GrabFocus", [])
-        testing.equal(t, dbus.bool_of(heading[0]) or true, false)
-        let taken = atspi.take_actions(b)
-        testing.equal(t, taken.len, 2)
-        match taken[0] {
-            Click(key) => testing.equal(t, key, "save")
-            _ => t.error("the first action_api is not a click")
-        }
-        match taken[1] {
-            Focus(key) => testing.equal(t, key, "name")
-            _ => t.error("the second action_api is not a focus")
-        }
-        testing.equal(t, atspi.take_actions(b).len, 0)
-        sync.lock(r.log.lock)
-        testing.equal(t, r.log.wakes, 2)
-        sync.unlock(r.log.lock)
-    })
-}
-
-fn test_updates_emit_the_events_orca_follows(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        atspi.update(b, "Settings window", false, sample()) or {
-            t.fatal("update")
-            return
-        }
-        var next = sample()
-        next[1].focused = true
-        next.push(atspi.Node { key: "help", name: "Help", role: atspi.Role.Link, x: 10.0, y: 90.0, width: 30.0, height: 12.0 })
-        atspi.update(b, "Settings window", true, next) or {
-            t.fatal("update")
-            return
-        }
-        next[1].focused = false
-        next[2].focused = true
-        next[1].name = "Save as"
-        atspi.update(b, "Settings window", true, next[1..]) or {
-            t.fatal("update")
-            return
-        }
-        atspi.update(b, "Settings window", true, next[1..]) or {
-            t.fatal("update")
-            return
-        }
-        name_of(t, r, root_object)
-        testing.equal_slice(t, r.log.lines, [
-            "window Object.ChildrenChanged add 0",
-            "e0 Object.StateChanged showing 1",
-            "e0 Object.StateChanged visible 1",
-            "window Object.ChildrenChanged add 1",
-            "e1 Object.StateChanged showing 1",
-            "e1 Object.StateChanged visible 1",
-            "window Object.ChildrenChanged add 2",
-            "e2 Object.StateChanged showing 1",
-            "e2 Object.StateChanged visible 1",
-            "window Object.PropertyChange accessible-name 0",
-            "e1 Object.StateChanged focused 1",
-            "e1 Focus.Focus  0",
-            "window Object.ChildrenChanged add 3",
-            "e3 Object.StateChanged showing 1",
-            "e3 Object.StateChanged visible 1",
-            "window Object.StateChanged active 1",
-            "window Window.Activate  0",
-            "e1 Object.StateChanged focused 0",
-            "e1 Object.PropertyChange accessible-name 0",
-            "e2 Object.StateChanged focused 1",
-            "e2 Focus.Focus  0",
-            "window Object.ChildrenChanged remove 0",
-        ])
-    })
-}
-
-fn test_a_key_keeps_its_path_and_a_gone_key_is_unknown(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        atspi.update(b, "Settings window", true, sample()) or {
-            t.fatal("update")
-            return
-        }
-        let before = atspi.element_path(b, "name")
-        atspi.update(b, "Settings window", true, sample()[1..]) or {
-            t.fatal("update")
-            return
-        }
-        testing.equal(t, atspi.element_path(b, "name"), before)
-        testing.equal(t, atspi.element_path(b, "title"), "")
-        testing.equal(t, refused(r, atspi.element_path(b, "name"), accessible_api, "GetRole", []), "")
-        testing.equal(t, refused(r, "/org/a11y/atspi/accessible/e0", accessible_api, "GetRole", []), "org.freedesktop.DBus.Error.UnknownObject")
-    })
+struct Desktop {
+    name: str
+    path: str
 }
 
 fn test_registration_keeps_the_registrys_answer_as_the_parent(t: *testing.T) {
-    with_rig(t, fn(t: *testing.T, b: atspi.Bridge, r: Rig) {
-        let seen = chan[str](1)
-        let service = dbus.serve_on(r.client)
-        dbus.export(service, root_object, dbus.InterfaceSpec {
-            name: "org.a11y.atspi.Socket",
-            methods: [dbus.MethodSpec {
-                name: "Embed",
-                in_signature: "(so)",
-                out_signature: "(so)",
-                handler: fn(c: dbus.Call) -> dbus.Value[] ! dbus.Error {
-                    let fields = dbus.fields_of(c.message.body[0])?
-                    seen <- "{dbus.string_of(fields[1])?} {c.message.destination}"
-                    [dbus.Value.Struct([dbus.Value.String(":1.1"), dbus.Value.ObjectPath("/org/a11y/atspi/accessible/root")])]
-                },
-            }],
-        }) or {
-            t.fatal("export")
-            return
-        }
-        atspi.register(b) or {
-            t.fatal("register")
-            return
-        }
-        testing.equal(t, (<-seen) ?? "no call", "{root_object} {registry_api}")
-        let parent = dbus.fields_of(read_property(t, r, root_object, accessible_api, "Parent")) or []
-        testing.equal(t, dbus.string_of(parent[0]) or "?", ":1.1")
+    let _ = t.check_property(20, 114, fn(mut r: rand.Rng) -> Desktop {
+        Desktop { name: ":1.{rand.below(mut r, 1000)}", path: "/org/a11y/{rand.pick(mut r, ["a", "b_c", "atspi/accessible/root"]) ?? "a"}" }
+    }, fn(d: Desktop) -> bool {
+        with_rig(t, "demo", fn(b: Bridge, r: Rig) -> bool {
+            let before = reference_text(read_property(r, root_path, accessible_api, "Parent"))
+            let seen = chan[str](1)
+            let service = dbus.serve_on(r.client)
+            dbus.export(service, root_path, dbus.InterfaceSpec {
+                name: "org.a11y.atspi.Socket",
+                methods: [dbus.MethodSpec {
+                    name: "Embed",
+                    in_signature: "(so)",
+                    out_signature: "(so)",
+                    handler: fn(c: dbus.Call) -> dbus.Value[] ! dbus.Error {
+                        seen <- "{reference_text(c.message.body[0])} {c.message.destination}"
+                        [dbus.Value.Struct([dbus.Value.String(d.name), dbus.Value.ObjectPath(d.path)])]
+                    },
+                }],
+            }) or return false
+            register(b) or return false
+            let embedded = (<-seen) ?? "no call"
+            let after = reference_text(read_property(r, root_path, accessible_api, "Parent"))
+            before == " /org/a11y/atspi/null" && embedded == "{bus_name(b)} {root_path} {registry_api}" && after == "{d.name} {d.path}"
+        })
     })
+}
+
+fn test_a_node_given_only_a_key_and_a_name_serves_the_documented_defaults(t: *testing.T) {
+    let _ = t.check_property(20, 116, fn(mut r: rand.Rng) -> str[] {
+        var names: str[] = []
+        for _ in 0..rand.between(mut r, 1, 4) {
+            names.push(rand.pick(mut r, ["Save", "Name", "", "Über", "x"]) ?? "")
+        }
+        names
+    }, fn(names: str[]) -> bool {
+        with_rig(t, "demo", fn(b: Bridge, r: Rig) -> bool {
+            var nodes: Node[] = []
+            for i, name in names {
+                nodes.push(Node { key: "d{i}", name })
+            }
+            update(b, "", false, nodes) or return false
+            let m = new(Model { frame: Frame { title: "", active: false, nodes: [] }, numbers: [:], count: 0 })
+            var explicit: Node[] = []
+            for i, name in names {
+                explicit.push(Node { key: "d{i}", name, role: Role.Panel, x: 0.0, y: 0.0, width: 0.0, height: 0.0, visible: true, focused: false, focusable: false, actionable: false, editable: false, text: none })
+            }
+            let _ = apply_model(m, Frame { title: "", active: false, nodes: explicit })
+            tree_agrees(b, r, m, "demo", [])
+        })
+    })
+}
+
+fn header_name(r: Role) -> str {
+    let camel = testing.format(r)
+    var out = "ATSPI_ROLE_"
+    for i in 0..camel.len {
+        if i > 0 && camel[i] >= 'A' && camel[i] <= 'Z' {
+            out = "{out}_"
+        }
+        out = "{out}{text.upper(camel[i..i + 1])}"
+    }
+    out
+}
+
+fn header_roles(header: str) -> [str: i64] {
+    var numbers: [str: i64] = [:]
+    var counting = false
+    for line in text.lines(header) {
+        let entry = text.trim(line)
+        if entry == "ATSPI_ROLE_INVALID," {
+            counting = true
+        }
+        if counting && text.starts_with(entry, "ATSPI_ROLE_") && text.ends_with(entry, ",") && !text.contains(entry, "=") {
+            numbers[entry[..entry.len - 1]] = numbers.len
+        }
+        if entry == "ATSPI_ROLE_LAST_DEFINED," {
+            counting = false
+        }
+    }
+    numbers
+}
+
+fn test_each_role_number_is_its_place_in_the_installed_atspi_role_enumeration(t: *testing.T) {
+    let header = file.read_text("/usr/include/at-spi-2.0/atspi/atspi-constants.h") catch {
+        _ => {
+            t.skip("the AT-SPI headers are not installed")
+            return
+        }
+    }
+    let numbers = header_roles(header)
+    for r in [Role.CheckBox, Role.Dialog, Role.Frame, Role.Image, Role.Label, Role.List, Role.ListItem, Role.Menu, Role.MenuItem, Role.PageTab, Role.Panel, Role.Button, Role.Entry, Role.Application, Role.Heading, Role.Link] {
+        let name = header_name(r)
+        if numbers[name] != some(r.index) {
+            t.error("{name} is {numbers[name] ?? -1} in the header and {r.index} in the module")
+        }
+    }
 }
