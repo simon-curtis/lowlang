@@ -774,7 +774,7 @@ print(xs.len + middle.len)
 | `u8[][]` | A slice of slices. |
 | `fn() -> i64[]` | A function returning a slice. |
 
-`[]T` is the prefix spelling of `T[]`. The compiler's own source uses it, because the release in `bootstrap.txt` reads only that form.
+`[]T` is the prefix spelling of `T[]`. The compiler's own source uses it.
 
 Elements of `u8`, `u16`, `u32`, `i32` and `f32` are packed at their natural width; other elements take a word each.
 
@@ -2342,7 +2342,7 @@ A program that does not check prints the error and exits with status 1. `--targe
 | `module.Type.member` | A field of a struct or a variant of an enum. |
 | `file.low:line:col` | The definition of the name at that place. With no column, or with a column that is on no name, it is the definition around the line. |
 
-A module is a directory such as `compiler/check`, `std/name`, or an import path of the project of the current directory, such as a dependency's module. The module and its imports are type-checked, so the command does not need a `main`. On Windows a path may separate its parts with `\` and write its drive letter in either case.
+A module is a directory such as `compiler/check`, `std/text`, or an import path of the project of the current directory, such as a dependency's module. The module and its imports are type-checked, so the command does not need a `main`. On Windows a path may separate its parts with `\` and write its drive letter in either case.
 
 The text output has these sections, in this order.
 
@@ -10225,6 +10225,8 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
 - `compiler/tests/fetch` writes tagged versions into local repositories with `std/git`, served in place of `https://` through `GIT_CONFIG_*`. It checks that resolution picks the newest accepted tag, keeps a locked version, moves with `update` and names every range when none is accepted. With a package index checkout it checks that `publish` records the tag, commit and hash, refuses a listed version, a tree that does not build, an unpushed tag and a declared version that differs, that `yank` and its undo change only the flag, that resolution takes versions and hashes from the index, skips yanked versions, names them when only they match, builds a locked yanked version with a warning, and fails on an index hash that differs from the fetched tree or from `build.lock`. With versions published it checks that `low doc index` lists every version newest first with the yanked ones marked, names modules by their import path, leaves out `testdata`, `_` directories and the files at the top of the index, honours the `modules` directory of `build.low` and reports it as `dir`, resolves each `dep` to the newest indexed version its range accepts that is not yanked, and lists nothing for an unset, absent or empty index. It skips without `git`.
 - `compiler/tests/check` requires each public builtin in `compiler/check/builtins.low` to have an entry in `## Builtins` with the same name, parameters and `mut` markers, and each entry to name a builtin.
 - `compiler/tests/check` requires each module directory under `std/` to have exactly one row in the module table of `## Standard library`.
+- `compiler/tests/check` requires each repository path that `AGENTS.md`, `README.md`, `docs/design.md`, `docs/modules.md` or `editors/README.md` names in a code span to exist, as a file, a directory or a `.low` file of that name.
+- `compiler/tests/compiler` loads `compiler/low` and fails when `fixture` or `testdir` is in its import closure.
 - `compiler/tests/lsp` starts the server over its protocol and checks diagnostics, hover, go-to-definition, references, rename, completion, signature help, inlay hints and symbols. One test opens each `testdata/run` fixture of at most 5,000 bytes in turn, requests hover and definition at every word, and closes it before opening the next. Further tests open a module's test file. They check that it answers every request through the test build of its module, that edits to the module's other files reach it, and that no answer names a generated file.
 - `low test site/gen` renders the pages of indexed packages from modules written in the test, with no network. It checks that every version and module has a page. It checks that the landing page marks yanked versions and names the newest version that is not yanked as the default. It checks that signatures link the version's other modules, the standard library and the modules of the version of another package that `deps` names. It checks that an item of a package at `github.com` links its line at the version's commit, below the version's `dir`. It checks that search lists the package and the modules of its default version only. It checks that the packages index lists packages only when the index has some.
 - `compiler/tests/editors` compares the keyword, contextual keyword, builtin function, type, constant and constraint lists of the editor grammars and `site/gen/highlight.low` with the lexer and the checker. It requires the copied editor files to match their sources. It requires the Zed `rev` to name a commit whose `editors/tree-sitter-low/src` tree equals the one at `HEAD`, read with `std/git`. The rev check skips outside a git checkout and when the commit is not in it.

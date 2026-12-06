@@ -146,6 +146,7 @@ The source at release N builds with release N-1, so the compiler uses a language
 
 | Rule | A range breaks it when |
 |---|---|
+| `subject` | a commit's subject is not `<type>(<topics>): <description>` or `<type>: <description>` |
 | `fixture` | a `feat` or `fix` commit changes `compiler/lexer`, `compiler/parser` or `compiler/check`, and nothing under `testdata/` or `compiler/tests/`, or a `_test.low` file, changes |
 | `docs` | a `feat` commit changes `compiler/lexer`, `compiler/parser` or `compiler/check/builtins.low`, and `docs/design.md` does not change |
 | `std-module` | a new `std/` module has no `examples/` program, no row in the `docs/design.md` module table or no category in `site/content/categories.txt` |
