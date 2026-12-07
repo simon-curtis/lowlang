@@ -194,8 +194,9 @@ On Windows they fail with `Unsupported`, and `child_usage` is `none`.
 - `Stream`, a copyable struct of `read`, `write` and `close` closures that views a resource.
 - `Guard` and `Lease` (`guard`, `enter`, `retire`), the shared state that makes a closed descriptor fail with `NotConnected` instead of reaching a reused descriptor.
 - A buffered `Reader` over a stream, or over a buffer with `bytes_reader`. It has these functions:
-  - `read_line`, `read_exact`, `read_up_to` and `read_some`
+  - `read_line`, `read_line_limited`, `read_exact`, `read_up_to` and `read_some`
   - `read_byte`, `buffered` and `fill`
+  - The buffer starts at 16384 bytes and `fill` doubles it when it is full of unconsumed bytes, so `read_line` returns a line of any length. `read_line_limited` fails with `TooLarge` past a byte limit, and is the one to use on input from a peer that is not trusted.
 - `write_all`, `read_all`, `buffer(n)`, `copy`, and the fixed-width integer codec in both byte orders.
 - A `Cursor` over a buffer, which fails with `Error` on a short read. It has these functions:
   - `cursor` makes a cursor over a buffer
