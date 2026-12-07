@@ -1,0 +1,586 @@
+import std/math
+import std/unicode
+
+const area_wrap_kept = 4096
+
+/// One visual row of a line in a text area: the stretch of the line's bytes drawn on it.
+pub struct TextRow {
+    /// The row within its line, `0` for the first.
+    pub index: i64 = 0
+    /// The offset of the first byte of the row in the line.
+    pub start: i64 = 0
+    /// The offset after the last byte of the row. It is the `start` of the next row, or the line's length on the last row.
+    pub end: i64 = 0
+}
+
+struct AreaWrap {
+    text: str
+    runs: TextRun[]
+    inlays: TextInlay[]
+    breaks: i64[]
+    cells: i64[]
+}
+
+struct AreaSpan {
+    from: i64
+    to: i64
+    cell: i64
+    index: i64
+    last: bool
+}
+
+struct AreaAt {
+    line: i64
+    shift: f32
+}
+
+struct AreaEnd {
+    at: AreaAt
+    count: i64
+    hidden: i64
+    blank: i64
+}
+
+struct AreaRowStep {
+    line: i64
+    row: i64
+    short: bool = false
+}
+
+fn area_wrap_limit(a: *AreaState) -> f32 {
+    a.content.width - 1.0
+}
+
+fn area_same_weights(a: TextRun[], b: TextRun[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i, r in a {
+        if r.start != b[i].start || r.end != b[i].end || (r.weight ?? 0) != (b[i].weight ?? 0) {
+            return false
+        }
+    }
+    true
+}
+
+fn area_same_inlays(a: TextInlay[], b: TextInlay[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i, inlay in a {
+        if inlay.column != b[i].column || inlay.text != b[i].text {
+            return false
+        }
+    }
+    true
+}
+
+fn area_wrap_fresh(a: *AreaState) -> bool {
+    let limit = area_wrap_limit(a)
+    if a.wrap_width == limit && a.wrap_tab == a.tab_size && a.wrap_style == a.style {
+        return true
+    }
+    a.wraps = [:]
+    a.wrap_end = none
+    a.wrap_width = limit
+    a.wrap_tab = a.tab_size
+    a.wrap_style = a.style
+    false
+}
+
+fn area_rows_change(a: *AreaState, soft_wrap: bool) -> bool {
+    let held = a.wrap == soft_wrap
+    a.wrap = soft_wrap
+    if !soft_wrap {
+        return !held
+    }
+    a.scroll_x = 0.0
+    !area_wrap_fresh(a) || !held
+}
+
+fn area_keep_top_line(a: *AreaState, src: LineSource, count: i64) {
+    let above = f32(area_blank_above(src, count, a.first)) * a.line_height
+    if a.shift > above {
+        a.shift = above
+    }
+}
+
+fn area_word_byte(text: str, at: i64) -> bool {
+    text[at] != ' ' && text[at] != '\t'
+}
+
+fn area_break(sh: AreaShaped, runs: TextRun[], limit: f32) -> AreaWrap {
+    var out = AreaWrap { text: sh.text, runs, inlays: sh.inlays, breaks: [], cells: [] }
+    var inlaid: f32 = -1.0
+    var row_from = 0
+    var row_x: f32 = 0.0
+    var word = 0
+    var word_x: f32 = 0.0
+    var word_cell = 0
+    var spaced = false
+    for p in sh.pieces {
+        if is_inlay(p) {
+            if inlaid < 0.0 {
+                inlaid = p.x
+            }
+            continue
+        }
+        var at = p.start
+        var cell = p.cell
+        for at < p.end {
+            var stop = unicode.grapheme_end(sh.text, at)
+            if stop > p.end {
+                stop = p.end
+            }
+            let left = if inlaid < 0.0 { p.x + glyph_x(p.layout, cell - p.cell) } else { inlaid }
+            inlaid = -1.0
+            let after = area_cells(sh.text[at..stop], cell, sh.tab)
+            let inked = area_word_byte(sh.text, at)
+            if inked {
+                if spaced {
+                    word = at
+                    word_x = left
+                    word_cell = cell
+                }
+                let right = p.x + glyph_x(p.layout, after - p.cell)
+                for right - row_x > limit && at > row_from {
+                    if word > row_from {
+                        row_from = word
+                        row_x = word_x
+                        out.cells.push(word_cell)
+                    } else {
+                        row_from = at
+                        row_x = left
+                        out.cells.push(cell)
+                    }
+                    out.breaks.push(row_from)
+                }
+            }
+            spaced = !inked
+            at = stop
+            cell = after
+        }
+    }
+    out
+}
+
+fn area_wrap_of(st: *State, a: *AreaState, line: i64, text: str, runs: TextRun[], inlays: TextInlay[]) -> AreaWrap {
+    match a.wraps[line] {
+        some(kept) => {
+            if kept.text == text && area_same_weights(kept.runs, runs) && area_same_inlays(kept.inlays, inlays) {
+                var known = kept
+                known.runs = runs
+                known.inlays = inlays
+                return known
+            }
+        }
+        none => {}
+    }
+    let limit = area_wrap_limit(a)
+    let whole = area_shape(st, a.style, a.tab_size, text, runs, inlays)
+    let made = if whole.width > limit { area_break(whole, runs, limit) } else { AreaWrap { text, runs, inlays, breaks: [], cells: [] } }
+    if a.wraps.len >= area_wrap_kept {
+        a.wraps = [:]
+    }
+    a.wraps[line] = made
+    made
+}
+
+fn area_line_wrap(st: *State, a: *AreaState, src: LineSource, line: i64) -> AreaWrap {
+    let text = src.line_text(line)
+    let runs = src.line_runs(line)
+    let inlays = area_inlays(a, src, line)
+    if !a.wrap {
+        return AreaWrap { text, runs, inlays, breaks: [], cells: [] }
+    }
+    area_wrap_of(st, a, line, text, runs, inlays)
+}
+
+fn area_line_rows(st: *State, a: *AreaState, src: LineSource, line: i64) -> i64 {
+    area_line_wrap(st, a, src, line).breaks.len + 1
+}
+
+fn area_row_span(w: AreaWrap, row: i64) -> AreaSpan {
+    let index = math.clamp(row, 0, w.breaks.len)
+    let last = index == w.breaks.len
+    AreaSpan {
+        from: if index == 0 { 0 } else { w.breaks[index - 1] }
+        to: if last { w.text.len } else { w.breaks[index] }
+        cell: if index == 0 { 0 } else { w.cells[index - 1] }
+        index
+        last
+    }
+}
+
+fn area_wrap_row(w: AreaWrap, column: i64) -> i64 {
+    var lo = 0
+    var hi = w.breaks.len
+    for lo < hi {
+        let mid = (lo + hi) / 2
+        if w.breaks[mid] <= column {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn area_span_at(w: AreaWrap, column: i64) -> AreaSpan {
+    area_row_span(w, area_wrap_row(w, math.clamp(column, 0, w.text.len)))
+}
+
+fn area_span_stop(text: str, span: AreaSpan) -> i64 {
+    if span.last {
+        return span.to
+    }
+    let before = previous_grapheme(text, span.to)
+    if before < span.from { span.from } else { before }
+}
+
+fn area_span_shape(st: *State, a: *AreaState, w: AreaWrap, span: AreaSpan) -> AreaShaped {
+    area_shape_span(st, a.style, a.tab_size, w.text, w.runs, w.inlays, span)
+}
+
+fn area_span_column(sh: AreaShaped, span: AreaSpan, x: f32) -> i64 {
+    math.clamp(area_column_at(sh, x), span.from, area_span_stop(sh.text, span))
+}
+
+fn area_tail_blank(src: LineSource, count: i64, line: i64) -> i64 {
+    if area_next_visible(src, count, line, 1) >= 0 {
+        return 0
+    }
+    let rows = area_blank_before(src, count) - area_blank_before(src, line)
+    if rows < 0 { 0 } else { rows }
+}
+
+fn area_block_height(st: *State, a: *AreaState, src: LineSource, count: i64, line: i64) -> f32 {
+    f32(area_blank_above(src, count, line) + area_line_rows(st, a, src, line) + area_tail_blank(src, count, line)) * a.line_height
+}
+
+fn area_wrap_normalise(st: *State, a: *AreaState, src: LineSource, count: i64) {
+    for a.shift < 0.0 {
+        let above = area_next_visible(src, count, a.first, -1)
+        if above < 0 {
+            a.shift = 0.0
+            return
+        }
+        a.first = above
+        a.shift += area_block_height(st, a, src, count, above)
+    }
+    for {
+        let height = area_block_height(st, a, src, count, a.first)
+        if a.shift < height {
+            return
+        }
+        let below = area_next_visible(src, count, a.first, 1)
+        if below < 0 {
+            return
+        }
+        a.first = below
+        a.shift -= height
+    }
+}
+
+fn area_wrap_reach(st: *State, a: *AreaState, src: LineSource, count: i64) -> AreaAt {
+    match a.wrap_end {
+        some(end) => {
+            if end.count == count && end.hidden == src.hidden_before(count) && end.blank == area_blank_before(src, count) {
+                return end.at
+            }
+        }
+        none => {}
+    }
+    area_wrap_last(st, a, src, count)
+}
+
+fn area_wrap_last(st: *State, a: *AreaState, src: LineSource, count: i64) -> AreaAt {
+    let at = area_wrap_end(st, a, src, count)
+    a.wrap_end = AreaEnd { at, count, hidden: src.hidden_before(count), blank: area_blank_before(src, count) }
+    at
+}
+
+fn area_wrap_end(st: *State, a: *AreaState, src: LineSource, count: i64) -> AreaAt {
+    var line = area_bottom_line(src, count)
+    var over = area_block_height(st, a, src, count, line) - a.content.height
+    for over < 0.0 {
+        let above = area_next_visible(src, count, line, -1)
+        if above < 0 {
+            return AreaAt { line, shift: 0.0 }
+        }
+        line = above
+        over += area_block_height(st, a, src, count, line)
+    }
+    AreaAt { line, shift: over }
+}
+
+fn area_wrap_settle(st: *State, a: *AreaState, src: LineSource, count: i64) {
+    let near = area_visible_near(src, count, a.first)
+    if near != a.first {
+        a.first = near
+        a.shift = 0.0
+    }
+    area_wrap_normalise(st, a, src, count)
+    let below = area_next_visible(src, count, a.first, 1)
+    if below >= 0 && f32(area_row_count(src, count) - area_block_row(src, count, below)) * a.line_height >= a.content.height {
+        return
+    }
+    let last = area_wrap_last(st, a, src, count)
+    if a.first > last.line || (a.first == last.line && a.shift > last.shift) {
+        a.first = last.line
+        a.shift = last.shift
+    }
+}
+
+fn area_wrap_scroll_by(st: *State, a: *AreaState, src: LineSource, count: i64, dy: f32) {
+    area_wrap_settle(st, a, src, count)
+    a.shift += dy
+    area_wrap_settle(st, a, src, count)
+}
+
+fn area_wrap_offset(st: *State, a: *AreaState, src: LineSource, count: i64, at: AreaAt) -> f32 {
+    let lh = a.line_height
+    let base = f32(area_block_row(src, count, at.line)) * lh
+    let above = f32(area_blank_above(src, count, at.line)) * lh
+    if at.shift <= above {
+        return base + at.shift
+    }
+    let rows = f32(area_line_rows(st, a, src, at.line))
+    let into = at.shift - above
+    if into <= rows * lh {
+        return base + above + into / rows
+    }
+    base + above + lh + into - rows * lh
+}
+
+fn area_wrap_place(st: *State, a: *AreaState, src: LineSource, count: i64, target: f32) {
+    let lh = a.line_height
+    let row = if target < 0.0 { 0 } else { i64(floor(target / lh)) }
+    let line = area_block_line(src, count, row)
+    let above = f32(area_blank_above(src, count, line)) * lh
+    let into = larger(target, 0.0) - f32(area_block_row(src, count, line)) * lh
+    a.first = line
+    if into <= above {
+        a.shift = into
+    } else if into <= above + lh {
+        a.shift = above + (into - above) * f32(area_line_rows(st, a, src, line))
+    } else {
+        a.shift = into - lh + f32(area_line_rows(st, a, src, line)) * lh
+    }
+    area_wrap_settle(st, a, src, count)
+}
+
+fn area_wrap_gap(st: *State, a: *AreaState, src: LineSource, count: i64, line: i64) -> f32? {
+    var gap = 0.0 - a.shift
+    var at = a.first
+    for at != line {
+        if at < 0 || at > line {
+            return none
+        }
+        gap += area_block_height(st, a, src, count, at)
+        if gap >= a.content.height {
+            return none
+        }
+        at = area_next_visible(src, count, at, 1)
+    }
+    some(gap)
+}
+
+fn area_wrap_row_top(st: *State, a: *AreaState, src: LineSource, count: i64, p: TextPosition) -> f32? {
+    let gap = area_wrap_gap(st, a, src, count, p.line) ?? return none
+    let row = area_span_at(area_line_wrap(st, a, src, p.line), p.column).index
+    some(gap + f32(area_blank_above(src, count, p.line) + row) * a.line_height)
+}
+
+fn area_wrap_reveal(st: *State, a: *AreaState, src: LineSource, count: i64, target: TextPosition) {
+    let lh = a.line_height
+    let line = area_visible_near(src, count, target.line)
+    let at = area_pos(line, if line == target.line { target.column } else { 0 })
+    let offset = f32(area_blank_above(src, count, line) + area_span_at(area_line_wrap(st, a, src, line), at.column).index) * lh
+    var top = if line < a.first { -1.0 } else { a.content.height }
+    match area_wrap_row_top(st, a, src, count, at) {
+        some(found) => {
+            top = found
+        }
+        none => {}
+    }
+    if top >= 0.0 && top + lh <= a.content.height + 0.001 {
+        return
+    }
+    a.first = line
+    a.shift = if top < 0.0 { offset } else { offset + lh - a.content.height }
+    area_wrap_settle(st, a, src, count)
+}
+
+fn area_wrap_rows(st: *State, a: *AreaState, src: LineSource, count: i64, composing: bool) -> AreaRow[] {
+    var out: AreaRow[] = []
+    let lh = a.line_height
+    let below = a.content.y + a.content.height
+    var top = a.content.y - a.shift
+    var line = a.first
+    for line >= 0 && top < below {
+        let text = area_row_text(a, src.line_text(line), composing, line)
+        var runs: TextRun[] = []
+        var marks: TextMark[] = []
+        var inlays: TextInlay[] = []
+        if !(composing && line == a.caret.line) {
+            runs = src.line_runs(line)
+            marks = src.line_marks(line)
+            inlays = area_inlays(a, src, line)
+        }
+        let wrap = area_wrap_of(st, a, line, text, runs, inlays)
+        top += f32(area_blank_above(src, count, line)) * lh
+        for row in 0..wrap.breaks.len + 1 {
+            if top + lh > a.content.y && top < below {
+                let span = area_row_span(wrap, row)
+                out.push(AreaRow { line, text, shaped: area_span_shape(st, a, wrap, span), marks, top, from: span.from, to: span.to, last: span.last })
+            }
+            top += lh
+        }
+        line = area_next_visible(src, count, line, 1)
+    }
+    out
+}
+
+fn area_wrap_point(st: *State, a: *AreaState, src: LineSource, count: i64, x: f32, y: f32) -> TextPosition {
+    let lh = a.line_height
+    if y > a.content.y + a.content.height {
+        return area_doc_end(src, count)
+    }
+    var top = a.content.y - a.shift
+    var line = a.first
+    for line >= 0 {
+        let wrap = area_line_wrap(st, a, src, line)
+        let text_top = top + f32(area_blank_above(src, count, line)) * lh
+        let foot = text_top + f32(wrap.breaks.len + 1) * lh
+        if y < foot {
+            let span = area_row_span(wrap, if y < text_top { 0 } else { i64(floor((y - text_top) / lh)) })
+            return area_pos(line, area_span_column(area_span_shape(st, a, wrap, span), span, x - a.content.x))
+        }
+        top = foot
+        line = area_next_visible(src, count, line, 1)
+    }
+    area_doc_end(src, count)
+}
+
+fn area_wrap_walk(st: *State, a: *AreaState, src: LineSource, count: i64, from: AreaRowStep, delta: i64) -> AreaRowStep {
+    let dir = if delta < 0 { -1 } else { 1 }
+    var left = if delta < 0 { -delta } else { delta }
+    var line = from.line
+    var row = from.row
+    var rows = area_line_rows(st, a, src, line)
+    for left > 0 {
+        if row + dir >= 0 && row + dir < rows {
+            row += dir
+        } else {
+            let next = area_next_visible(src, count, line, dir)
+            if next < 0 {
+                return AreaRowStep { line, row, short: true }
+            }
+            line = next
+            rows = area_line_rows(st, a, src, line)
+            row = if dir > 0 { 0 } else { rows - 1 }
+        }
+        left -= 1
+    }
+    AreaRowStep { line, row }
+}
+
+fn area_wrap_target(st: *State, a: *AreaState, src: LineSource, count: i64, from: TextPosition, delta: i64, x: f32) -> AreaReached {
+    let here = area_span_at(area_line_wrap(st, a, src, from.line), from.column)
+    let step = area_wrap_walk(st, a, src, count, AreaRowStep { line: from.line, row: here.index }, delta)
+    if step.short {
+        return AreaReached { to: area_pos(step.line, if delta < 0 { 0 } else { src.line_text(step.line).len }), short: true }
+    }
+    let wrap = area_line_wrap(st, a, src, step.line)
+    let span = area_row_span(wrap, step.row)
+    AreaReached { to: area_pos(step.line, area_span_column(area_span_shape(st, a, wrap, span), span, x)) }
+}
+
+fn area_wrap_x(st: *State, a: *AreaState, src: LineSource, p: TextPosition) -> f32 {
+    let wrap = area_line_wrap(st, a, src, p.line)
+    let column = math.clamp(p.column, 0, wrap.text.len)
+    area_x(area_span_shape(st, a, wrap, area_span_at(wrap, column)), column)
+}
+
+fn area_wrap_edge(st: *State, a: *AreaState, src: LineSource, p: TextPosition, end: bool) -> i64 {
+    let wrap = area_line_wrap(st, a, src, p.line)
+    let column = math.clamp(p.column, 0, wrap.text.len)
+    let span = area_span_at(wrap, column)
+    if end {
+        let stop = area_span_stop(wrap.text, span)
+        return if column == stop { wrap.text.len } else { stop }
+    }
+    if column == span.from { 0 } else { span.from }
+}
+
+fn area_wrap_rect(st: *State, a: *AreaState, src: LineSource, to: TextPosition, x_b: f32) -> AreaSel[] {
+    var sels: AreaSel[] = []
+    let down = area_before(a.drag_from, to)
+    let top = if down { a.drag_from } else { to }
+    let bottom = if down { to } else { a.drag_from }
+    let left = if a.drag_x < x_b { a.drag_x } else { x_b }
+    let right = if a.drag_x < x_b { x_b } else { a.drag_x }
+    let forward = x_b >= a.drag_x
+    for line in top.line..bottom.line + 1 {
+        if area_hidden(src, line) {
+            continue
+        }
+        let wrap = area_line_wrap(st, a, src, line)
+        let first = if line == top.line { area_span_at(wrap, top.column).index } else { 0 }
+        let last = if line == bottom.line { area_span_at(wrap, bottom.column).index } else { wrap.breaks.len }
+        let aimed = if line == to.line { area_span_at(wrap, to.column).index } else { -1 }
+        for row in first..last + 1 {
+            let span = area_row_span(wrap, row)
+            let shaped = area_span_shape(st, a, wrap, span)
+            let near = area_span_column(shaped, span, left)
+            let far = area_span_column(shaped, span, right)
+            sels.push(AreaSel { anchor: area_pos(line, if forward { near } else { far }), caret: area_pos(line, if forward { far } else { near }), newest: row == aimed })
+        }
+    }
+    sels
+}
+
+/// Returns how many rows line `line` takes in the text area whose key is `key`: `1` for a line that fits or an area without `soft_wrap`, more for a line `soft_wrap` continues on further rows, and `0` for a line `line_hidden` hides or one outside the document. It is measured at the width and text style of the last frame, so a gutter that leaves that many rows for the line stays level with the area. An area that was not drawn gives `1`.
+pub fn text_area_line_rows(cx: Context, key: str, line: i64) -> i64 {
+    let at = area_drawn(cx.state, key)
+    if at < 0 {
+        return 1
+    }
+    let src = area_source(cx.state.hitboxes[at].element)
+    if line < 0 || line >= area_count(src) || area_hidden(src, line) {
+        return 0
+    }
+    area_line_rows(cx.state, area_state(cx.state, key), src, line)
+}
+
+/// Returns the row that holds position `p` in the text area whose key is `key`, as the last frame's width and text style break its line. A column where one row ends and the next starts belongs to the row that starts there. So the caret stops of a row run from `start` up to the grapheme before `end`, and up to `end` itself on the last row of the line. An area without `soft_wrap` gives one row that spans the line, and an area that is not in the tree gives an empty row. The function moves a position outside the document into it.
+pub fn text_area_row_at(cx: Context, key: str, p: TextPosition) -> TextRow {
+    let at = find(cx.state, key)
+    if at < 0 {
+        return TextRow {}
+    }
+    let src = area_source(cx.state.hitboxes[at].element)
+    let span = area_span_at(area_line_wrap(cx.state, area_state(cx.state, key), src, math.clamp(p.line, 0, area_count(src) - 1)), p.column)
+    TextRow { index: span.index, start: span.from, end: span.to }
+}
+
+fn area_wrap_inlay_hit(st: *State, a: *AreaState, src: LineSource, count: i64, x: f32, y: f32) -> TextInlayHit? {
+    let lh = a.line_height
+    var top = a.content.y - a.shift
+    var line = a.first
+    for line >= 0 && top <= y {
+        let text_top = top + f32(area_blank_above(src, count, line)) * lh
+        let foot = text_top + f32(area_line_rows(st, a, src, line)) * lh
+        if y >= text_top - lh && y < text_top {
+            return area_label_hit(st, a, src, count, line, text_top - lh, x)
+        }
+        if y >= text_top && y < foot {
+            let row = i64(floor((y - text_top) / lh))
+            return area_inline_hit(st, a, src, line, row, text_top + f32(row) * lh, x)
+        }
+        top = foot
+        line = area_next_visible(src, count, line, 1)
+    }
+    none
+}
