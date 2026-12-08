@@ -1,0 +1,732 @@
+import std/container/sumtree
+import std/math
+import std/slices
+import std/text/rope
+import strings = std/text
+
+/// Which neighbour an anchor stays with when text is inserted at its place.
+pub enum Bias {
+    /// The anchor stays after the byte before it, so text inserted at its place comes after the anchor.
+    Left
+    /// The anchor stays before the byte after it, so text inserted at its place comes before the anchor.
+    Right
+}
+
+/// A place in a buffer that no edit moves.
+///
+/// An anchor names a byte of one insertion, so it needs no update when other text changes. Make one with `anchor_at`, and read where it is in any later snapshot with `offset_of`.
+///
+/// When the byte that an anchor names is deleted, the anchor resolves to the place where that byte was. Text that replaces the byte in the same edit comes before the anchor. Text inserted at that place later comes after it, whatever its `bias`.
+pub struct Anchor {
+    /// The id of the operation that inserted the text the anchor is in.
+    pub stamp: u64 = 0
+    /// The byte offset in the text of that operation.
+    pub offset: i64 = 0
+    /// The side the anchor stays on.
+    pub bias: Bias = Bias.Left
+}
+
+/// A replacement of the bytes from `start` up to `end` with `text`.
+pub struct Edit {
+    /// The offset of the first byte that the edit replaces.
+    pub start: i64
+    /// The offset after the last byte that the edit replaces. It equals `start` for an insertion.
+    pub end: i64
+    /// The replacement. An empty `text` is a deletion.
+    pub text: str = ""
+}
+
+/// One replacement inside an `EditOp`, in terms that every replica reads the same way.
+pub struct Part {
+    /// The byte that the replacement follows. Its `bias` is `Left`, and an `offset` of `0` is the start of the buffer.
+    pub start: Anchor
+    /// The last byte that the replacement deletes. It equals `start` when the replacement deletes nothing.
+    pub end: Anchor
+    /// The text that the replacement inserts.
+    pub text: str
+}
+
+/// An edit made by one replica, for every other replica to apply.
+pub struct EditOp {
+    /// The id of the operation. See `operation_id`.
+    pub id: u64
+    /// The operations that the replica had applied when it made this one.
+    pub version: Version
+    /// The replacements, in the order a replica applies them.
+    pub parts: Part[]
+}
+
+/// How many times one edit is undone.
+pub struct UndoCount {
+    /// The id of the edit.
+    pub edit: u64
+    /// The number of undo and redo steps applied to the edit. An odd number means the edit is undone.
+    pub count: i64
+}
+
+/// An undo or a redo made by one replica, for every other replica to apply.
+pub struct UndoOp {
+    /// The id of the operation.
+    pub id: u64
+    /// The operations that the replica had applied when it made this one.
+    pub version: Version
+    /// The new count of each edit that the step undoes or redoes.
+    pub counts: UndoCount[]
+}
+
+/// A change to a buffer that other replicas apply with `apply`.
+pub enum Operation {
+    /// An edit.
+    Edited(EditOp)
+    /// An undo or a redo.
+    Undone(UndoOp)
+}
+
+/// The line break that a file uses.
+pub enum LineEnding {
+    /// `\n`.
+    Lf
+    /// `\r\n`.
+    CrLf
+}
+
+/// The text of a buffer at one moment.
+///
+/// A snapshot is a value that never changes, and taking one copies no text. Later edits to the buffer do not show in it. A snapshot is safe to read from another green thread while the buffer changes.
+pub struct Snapshot {
+    content: rope.Rope
+    fragments: sumtree.Tree[Fragment, FragmentSum]
+    slices: sumtree.Tree[Slice, Key]
+    undos: sumtree.Tree[Undo, Key]
+    seen: Version
+    tick: i64
+}
+
+struct Transaction {
+    edits: u64[]
+    first_ms: i64
+    last_ms: i64
+    sealed: bool
+}
+
+/// A text that several replicas can edit at the same time.
+///
+/// Make one with `open` and keep it behind the pointer that `open` returns. Each replica holds its own buffer of the same text. `edit`, `undo` and `redo` change the buffer and return an `Operation`. Send that operation to the other replicas, which take it with `apply`. Replicas that applied the same operations hold the same text, in whatever order the operations arrived.
+///
+/// A buffer is not safe for two green threads to change at once. Hand other green threads a `snapshot`.
+pub struct Buffer {
+    replica: u64
+    clock: u64
+    now: Snapshot
+    spans: [u64: Span[]]
+    undo_stack: Transaction[]
+    redo_stack: Transaction[]
+    pending: Transaction
+    depth: i64
+    group_ms: i64
+    deferred: Operation[]
+    ending: LineEnding
+}
+
+struct Walk {
+    out: sumtree.Tree[Fragment, FragmentSum]
+    cur: Fragment?
+    rest: sumtree.Tree[Fragment, FragmentSum]
+}
+
+/// Returns a buffer that holds `text`, for the replica with the number `replica`.
+///
+/// Every replica of one buffer must have its own number from `0` to `65535` and must open the same `text`. Small numbers keep versions small. The function reads `\r\n` and `\r` as line breaks and stores each as `\n`. `line_ending` reports which one the text used.
+pub fn open(replica: i64, text: str) -> *Buffer {
+    let ending = if strings.contains(text, "\r\n") { LineEnding.CrLf } else { LineEnding.Lf }
+    let clean = normalised(text)
+    var fragments = sumtree.empty(fragment_ops())
+    var index = sumtree.empty(slice_ops())
+    if clean.len > 0 {
+        let id = spaced([], [locator_end], false)
+        fragments = sumtree.append(fragments, Fragment { id, stamp: 0, from: 0, text: clean, visible: true, deletions: [], tick: 0 })
+        index = sumtree.append(index, Slice { stamp: 0, end: clean.len, id })
+    }
+    new(Buffer {
+        replica: u64(replica) & replica_mask
+        clock: 0
+        now: Snapshot { content: rope.from_text(clean), fragments, slices: index, undos: sumtree.empty(undo_ops()), seen: Version {}, tick: 0 }
+        spans: [:]
+        undo_stack: []
+        redo_stack: []
+        pending: Transaction { edits: [], first_ms: 0, last_ms: 0, sealed: false }
+        depth: 0
+        group_ms: 300
+        deferred: []
+        ending
+    })
+}
+
+/// Returns the text of `buffer` as it is now. The snapshot shares its text with the buffer, so the call copies nothing.
+pub fn snapshot(buffer: *Buffer) -> Snapshot {
+    buffer.now
+}
+
+/// Returns the replica number that `buffer` was opened with.
+pub fn replica(buffer: *Buffer) -> i64 {
+    i64(buffer.replica)
+}
+
+/// Returns the line break that the text had when `buffer` was opened.
+pub fn line_ending(buffer: *Buffer) -> LineEnding {
+    buffer.ending
+}
+
+/// Returns the number of operations that `buffer` holds back because an operation they depend on has not arrived.
+pub fn waiting(buffer: *Buffer) -> i64 {
+    buffer.deferred.len
+}
+
+/// Applies `edits` to `buffer` as one operation and returns it. Returns `none` when no edit changes anything.
+///
+/// Every offset comes from the text as it is before the call. The function moves each offset into the text and applies the edits in order of `start`. An edit that starts inside the edit before it starts where that edit ends. Each `\r\n` and `\r` in an edit's text becomes `\n`. An offset inside a code point is not moved. Use `clip` first.
+///
+/// Outside `begin` and `commit`, the operation is one undo step. The call empties the redo history.
+pub fn edit(buffer: *Buffer, edits: Edit[]) -> Operation? {
+    let ordered = arranged(buffer, edits)
+    if ordered.len == 0 {
+        return none
+    }
+    buffer.clock += 1
+    let id = buffer.clock << replica_bits | buffer.replica
+    let before = buffer.now.seen
+    buffer.now.tick += 1
+    var parts: Part[] = []
+    var spans: Span[] = []
+    var shift = 0
+    var from = 0
+    for change in ordered {
+        parts.push(buffer.edit_here(id, change.start + shift, change.end + shift, change.text, from, mut spans))
+        from += change.text.len
+        shift += change.text.len - (change.end - change.start)
+    }
+    buffer.now.seen = with(before, id)
+    if spans.len > 0 {
+        buffer.spans[id] = spans
+    }
+    buffer.redo_stack = []
+    if buffer.depth > 0 {
+        buffer.pending.edits.push(id)
+    } else {
+        buffer.undo_stack.push(Transaction { edits: [id], first_ms: 0, last_ms: 0, sealed: true })
+    }
+    Operation.Edited(EditOp { id, version: before, parts })
+}
+
+/// Replaces the bytes of `buffer` from `start` up to `end` with `text`, as `edit` does with one `Edit`.
+pub fn replace(buffer: *Buffer, start: i64, end: i64, text: str) -> Operation? {
+    buffer.edit([Edit { start, end, text }])
+}
+
+/// Applies an operation that another replica made.
+///
+/// The buffer ignores an operation that it has applied before. It holds back an operation that depends on one that has not arrived, and applies it when that one arrives. So operations can come in any order and more than once. `apply` never changes the undo history of `buffer`.
+pub fn apply(buffer: *Buffer, op: Operation) {
+    if !buffer.accepted(op) {
+        return
+    }
+    var progress = true
+    for progress && buffer.deferred.len > 0 {
+        progress = false
+        let held = buffer.deferred
+        buffer.deferred = []
+        for held_op in held {
+            if buffer.accepted(held_op) {
+                progress = true
+            }
+        }
+    }
+}
+
+/// Starts an undo step at the time `now_ms`, in milliseconds on any steady clock.
+///
+/// Every `edit` up to the matching `commit` belongs to one step. Calls nest, and the outermost pair makes the step.
+pub fn begin(buffer: *Buffer, now_ms: i64) {
+    buffer.depth += 1
+    if buffer.depth == 1 {
+        buffer.pending = Transaction { edits: [], first_ms: now_ms, last_ms: now_ms, sealed: false }
+    }
+}
+
+/// Ends the undo step that `begin` started, at the time `now_ms`.
+///
+/// A step that starts within the group interval of the end of the step before it joins that step. So a run of typed characters undoes as one. The interval is 300 milliseconds unless `set_group_interval` changes it. `seal` stops the next step from joining.
+pub fn commit(buffer: *Buffer, now_ms: i64) {
+    if buffer.depth == 0 {
+        return
+    }
+    buffer.depth -= 1
+    if buffer.depth > 0 || buffer.pending.edits.len == 0 {
+        return
+    }
+    var step = buffer.pending
+    step.last_ms = now_ms
+    buffer.pending = Transaction { edits: [], first_ms: 0, last_ms: 0, sealed: false }
+    if buffer.undo_stack.len > 0 {
+        let at = buffer.undo_stack.len - 1
+        let last = buffer.undo_stack[at]
+        if !last.sealed && step.first_ms - last.last_ms <= buffer.group_ms {
+            var edits = slices.clone(last.edits)
+            for id in step.edits {
+                edits.push(id)
+            }
+            buffer.undo_stack[at] = Transaction { edits, first_ms: last.first_ms, last_ms: now_ms, sealed: false }
+            return
+        }
+    }
+    buffer.undo_stack.push(step)
+}
+
+/// Stops the next undo step from joining the last one. An editor calls it when the caret moves between two edits.
+pub fn seal(buffer: *Buffer) {
+    if buffer.undo_stack.len > 0 {
+        buffer.undo_stack[buffer.undo_stack.len - 1].sealed = true
+    }
+}
+
+/// Sets the longest gap in milliseconds between two undo steps that `commit` joins. `0` joins only steps with no gap, and a negative interval joins none.
+pub fn set_group_interval(buffer: *Buffer, ms: i64) {
+    buffer.group_ms = ms
+}
+
+/// Returns `true` when `undo` has a step to undo.
+pub fn can_undo(buffer: *Buffer) -> bool {
+    buffer.undo_stack.len > 0
+}
+
+/// Returns `true` when `redo` has a step to redo.
+pub fn can_redo(buffer: *Buffer) -> bool {
+    buffer.redo_stack.len > 0
+}
+
+/// Undoes the last undo step that this replica made and returns the operation. Returns `none` when there is no step, or inside `begin` and `commit`.
+///
+/// The step is undone wherever its text is now, so edits that other replicas made stay.
+pub fn undo(buffer: *Buffer) -> Operation? {
+    if buffer.depth > 0 {
+        return none
+    }
+    let step = buffer.undo_stack.pop() ?? return none
+    buffer.redo_stack.push(step)
+    buffer.reversed(step)
+}
+
+/// Applies again the last step that `undo` undid and returns the operation. Returns `none` when there is no step, or inside `begin` and `commit`.
+pub fn redo(buffer: *Buffer) -> Operation? {
+    if buffer.depth > 0 {
+        return none
+    }
+    let step = buffer.redo_stack.pop() ?? return none
+    buffer.undo_stack.push(Transaction { edits: step.edits, first_ms: step.first_ms, last_ms: step.last_ms, sealed: true })
+    buffer.reversed(step)
+}
+
+fn reversed(buffer: *Buffer, step: Transaction) -> Operation? {
+    var counts: UndoCount[] = []
+    for id in step.edits {
+        counts.push(UndoCount { edit: id, count: undo_count(buffer.now.undos, id) + 1 })
+    }
+    buffer.clock += 1
+    let op = UndoOp { id: buffer.clock << replica_bits | buffer.replica, version: buffer.now.seen, counts }
+    buffer.now.tick += 1
+    buffer.undo_here(op)
+    buffer.now.seen = with(buffer.now.seen, op.id)
+    Operation.Undone(op)
+}
+
+fn accepted(buffer: *Buffer, op: Operation) -> bool {
+    let id = match op {
+        Edited(made) => made.id
+        Undone(step) => step.id
+    }
+    if observed(buffer.now.seen, id) {
+        return true
+    }
+    let needs = match op {
+        Edited(made) => made.version
+        Undone(step) => step.version
+    }
+    if !includes(buffer.now.seen, needs) {
+        buffer.deferred.push(op)
+        return false
+    }
+    buffer.now.tick += 1
+    match op {
+        Edited(made) => buffer.edit_from(made)
+        Undone(step) => buffer.undo_here(step)
+    }
+    if id >> replica_bits > buffer.clock {
+        buffer.clock = id >> replica_bits
+    }
+    buffer.now.seen = with(buffer.now.seen, id)
+    true
+}
+
+fn normalised(text: str) -> str {
+    if strings.index_byte(text, '\r') < 0 {
+        return text
+    }
+    strings.replace(strings.replace(text, "\r\n", "\n"), "\r", "\n")
+}
+
+fn arranged(buffer: *Buffer, edits: Edit[]) -> Edit[] {
+    let total = rope.size(buffer.now.content)
+    var sorted: Edit[] = []
+    for change in edits {
+        let start = math.clamp(change.start, 0, total)
+        sorted.push(Edit { start, end: math.clamp(change.end, start, total), text: normalised(change.text) })
+    }
+    slices.sort_stable_by(mut sorted, fn(first: Edit, second: Edit) -> bool { first.start < second.start })
+    var out: Edit[] = []
+    var reach = 0
+    for change in sorted {
+        let start = if change.start < reach { reach } else { change.start }
+        let end = if change.end < start { start } else { change.end }
+        reach = end
+        if end > start || change.text.len > 0 {
+            out.push(Edit { start, end, text: change.text })
+        }
+    }
+    out
+}
+
+fn peek(walk: *Walk) -> Fragment? {
+    match walk.cur {
+        some(piece) => piece
+        none => sumtree.first(walk.rest)
+    }
+}
+
+fn take(walk: *Walk) -> Fragment? {
+    match walk.cur {
+        some(piece) => {
+            walk.cur = none
+            return piece
+        }
+        none => {}
+    }
+    let piece = sumtree.first(walk.rest) ?? return none
+    walk.rest = sumtree.without_first(walk.rest)
+    piece
+}
+
+fn emit(walk: *Walk, piece: Fragment) {
+    walk.out = sumtree.append(walk.out, piece)
+}
+
+fn finish(walk: *Walk) -> sumtree.Tree[Fragment, FragmentSum] {
+    match walk.cur {
+        some(piece) => walk.emit(piece)
+        none => {}
+    }
+    sumtree.concat(walk.out, walk.rest)
+}
+
+fn next_edge(walk: *Walk) -> Edge {
+    match walk.peek() {
+        some(piece) => edge(piece)
+        none => Edge { id: [locator_end] }
+    }
+}
+
+fn place_after(walk: *Walk) -> Anchor {
+    match sumtree.last(walk.out) {
+        some(piece) => end_of(piece)
+        none => Anchor {}
+    }
+}
+
+fn head_of(buffer: *Buffer, before: Edge, piece: Fragment, at: i64) -> Fragment {
+    var head = piece
+    head.id = between(before, edge(piece))
+    head.tick = buffer.now.tick
+    head.text = piece.text[..at]
+    buffer.now.slices = put(buffer.now.slices, Key { owner: piece.stamp, part: u64(piece.from + at) }, Slice { stamp: piece.stamp, end: piece.from + at, id: head.id })
+    head
+}
+
+fn tail_of(piece: Fragment, at: i64) -> Fragment {
+    var tail = piece
+    tail.from = piece.from + at
+    tail.text = piece.text[at..]
+    tail
+}
+
+fn split_off(buffer: *Buffer, walk: *Walk, piece: Fragment, at: i64) -> Fragment {
+    walk.cur = tail_of(piece, at)
+    buffer.head_of(edge_after(sumtree.summary(walk.out)), piece, at)
+}
+
+fn inserted(buffer: *Buffer, before: Edge, after: Edge, id: u64, from: i64, text: str) -> Fragment {
+    let piece = Fragment { id: between(before, after), stamp: id, from, text, visible: true, deletions: [], tick: buffer.now.tick }
+    buffer.now.slices = put(buffer.now.slices, Key { owner: id, part: u64(from + text.len) }, Slice { stamp: id, end: from + text.len, id: piece.id })
+    piece
+}
+
+fn deleted(piece: Fragment, id: u64, tick: i64) -> Fragment {
+    var gone = piece
+    var deletions: u64[] = []
+    for prior in piece.deletions {
+        deletions.push(prior)
+    }
+    deletions.push(id)
+    gone.deletions = deletions
+    gone.tick = tick
+    gone.visible = false
+    gone
+}
+
+fn end_of(piece: Fragment) -> Anchor {
+    Anchor { stamp: piece.stamp, offset: piece.from + piece.text.len, bias: Bias.Left }
+}
+
+fn edit_here(buffer: *Buffer, id: u64, start: i64, end: i64, text: str, from: i64, mut spans: Span[]) -> Part {
+    buffer.now.content = rope.replace(buffer.now.content, start, end, text)
+    match sumtree.find(buffer.now.fragments, by_offset(), start, sumtree.Bias.Right) {
+        some(found) => {
+            if end <= found.end.visible {
+                return buffer.edit_inside(id, found, start, end, text, from, mut spans)
+            }
+        }
+        none => {}
+    }
+    buffer.edit_across(id, start, end, text, from, mut spans)
+}
+
+fn edit_inside(buffer: *Buffer, id: u64, found: sumtree.Found[Fragment, Spot], start: i64, end: i64, text: str, from: i64, mut spans: Span[]) -> Part {
+    let cut = start - found.start.visible
+    var rest = found.item
+    var before = edge_before(found.start)
+    var out: Fragment[] = []
+    var after = Anchor {}
+    if cut > 0 {
+        let head = buffer.head_of(before, rest, cut)
+        rest = tail_of(rest, cut)
+        before = edge(head)
+        after = end_of(head)
+        out.push(head)
+    } else if before.id.len > 0 {
+        match sumtree.find(buffer.now.fragments, by_locator(), before.id, sumtree.Bias.Left) {
+            some(prior) => { after = end_of(prior.item) }
+            none => {}
+        }
+    }
+    if text.len > 0 {
+        let fresh = buffer.inserted(before, edge(rest), id, from, text)
+        before = edge(fresh)
+        out.push(fresh)
+    }
+    var last = after
+    if end > start {
+        var gone = rest
+        if end - start < rest.text.len {
+            gone = buffer.head_of(before, rest, end - start)
+            out.push(deleted(gone, id, buffer.now.tick))
+            out.push(tail_of(rest, end - start))
+        } else {
+            out.push(deleted(gone, id, buffer.now.tick))
+        }
+        spans.push(Span { stamp: gone.stamp, start: gone.from, end: gone.from + gone.text.len })
+        last = end_of(gone)
+    } else {
+        out.push(rest)
+    }
+    buffer.now.fragments = sumtree.replace_at(buffer.now.fragments, by_offset(), start, sumtree.Bias.Right, out)
+    Part { start: after, end: last, text }
+}
+
+fn edit_across(buffer: *Buffer, id: u64, start: i64, end: i64, text: str, from: i64, mut spans: Span[]) -> Part {
+    let halves = sumtree.split(buffer.now.fragments, by_offset(), start, sumtree.Bias.Right)
+    let walk = new(Walk { out: halves.left, cur: none, rest: halves.right })
+    let cut = start - sumtree.summary(halves.left).visible
+    if cut > 0 {
+        match walk.take() {
+            some(piece) => walk.emit(buffer.split_off(walk, piece, cut))
+            none => {}
+        }
+    }
+    let after = place_after(walk)
+    if text.len > 0 {
+        walk.emit(buffer.inserted(edge_after(sumtree.summary(walk.out)), next_edge(walk), id, from, text))
+    }
+    var last = after
+    var left = end - start
+    for left > 0 {
+        let piece = walk.take() ?? break
+        if !piece.visible {
+            walk.emit(piece)
+            continue
+        }
+        let gone = if piece.text.len > left { buffer.split_off(walk, piece, left) } else { piece }
+        left -= gone.text.len
+        spans.push(Span { stamp: gone.stamp, start: gone.from, end: gone.from + gone.text.len })
+        last = end_of(gone)
+        walk.emit(deleted(gone, id, buffer.now.tick))
+    }
+    buffer.now.fragments = walk.finish()
+    Part { start: after, end: last, text }
+}
+
+fn walk_after(buffer: *Buffer, place: Anchor) -> *Walk {
+    let walk = new(Walk { out: sumtree.empty(fragment_ops()), cur: none, rest: buffer.now.fragments })
+    if place.offset <= 0 {
+        return walk
+    }
+    let entry = slice_at(buffer.now.slices, place.stamp, place.offset, sumtree.Bias.Left) ?? return walk
+    let halves = sumtree.split(buffer.now.fragments, by_locator(), entry.id, sumtree.Bias.Left)
+    walk.out = halves.left
+    walk.rest = halves.right
+    let piece = walk.take() ?? return walk
+    let at = place.offset - piece.from
+    if at < piece.text.len {
+        walk.emit(buffer.split_off(walk, piece, at))
+    } else {
+        walk.emit(piece)
+    }
+    walk
+}
+
+fn edit_from(buffer: *Buffer, op: EditOp) {
+    var spans: Span[] = []
+    var from = 0
+    for part in op.parts {
+        buffer.part_from(op, part, from, mut spans)
+        from += part.text.len
+    }
+    if spans.len > 0 {
+        buffer.spans[op.id] = spans
+    }
+}
+
+fn part_from(buffer: *Buffer, op: EditOp, part: Part, from: i64, mut spans: Span[]) {
+    if buffer.inserted_inside(op, part, from) {
+        return
+    }
+    let walk = buffer.walk_after(part.start)
+    if part.text.len > 0 {
+        for {
+            let ahead = peek(walk) ?? break
+            if observed(op.version, ahead.stamp) || ahead.stamp < op.id {
+                break
+            }
+            let _ = walk.take()
+            walk.emit(ahead)
+        }
+        let at = sumtree.summary(walk.out).visible
+        walk.emit(buffer.inserted(edge_after(sumtree.summary(walk.out)), next_edge(walk), op.id, from, part.text))
+        buffer.now.content = rope.replace(buffer.now.content, at, at, part.text)
+    }
+    if part.end.stamp != part.start.stamp || part.end.offset != part.start.offset {
+        for {
+            let piece = walk.take() ?? break
+            let ends = piece.stamp == part.end.stamp && piece.from < part.end.offset && part.end.offset <= piece.from + piece.text.len
+            if !shown_at(buffer.now.undos, piece, op.version) {
+                walk.emit(piece)
+                if ends {
+                    break
+                }
+                continue
+            }
+            let gone = if ends && part.end.offset < piece.from + piece.text.len { buffer.split_off(walk, piece, part.end.offset - piece.from) } else { piece }
+            spans.push(Span { stamp: gone.stamp, start: gone.from, end: gone.from + gone.text.len })
+            if gone.visible {
+                let at = sumtree.summary(walk.out).visible
+                buffer.now.content = rope.replace(buffer.now.content, at, at + gone.text.len, "")
+            }
+            walk.emit(deleted(gone, op.id, buffer.now.tick))
+            if ends {
+                break
+            }
+        }
+    }
+    buffer.now.fragments = walk.finish()
+}
+
+fn inserted_inside(buffer: *Buffer, op: EditOp, part: Part, from: i64) -> bool {
+    if part.text.len == 0 || part.start.offset <= 0 || part.end.stamp != part.start.stamp || part.end.offset != part.start.offset {
+        return false
+    }
+    let entry = slice_at(buffer.now.slices, part.start.stamp, part.start.offset, sumtree.Bias.Left) ?? return false
+    let cursor = sumtree.cursor(buffer.now.fragments, by_locator())
+    cursor.seek(entry.id, sumtree.Bias.Left)
+    let piece = cursor.item() ?? return false
+    let at = part.start.offset - piece.from
+    let visible = cursor.start().visible + if piece.visible { at } else { 0 }
+    var out: Fragment[] = []
+    if at < piece.text.len {
+        let head = buffer.head_of(edge_before(cursor.start()), piece, at)
+        out.push(head)
+        out.push(buffer.inserted(edge(head), edge(piece), op.id, from, part.text))
+        out.push(tail_of(piece, at))
+    } else {
+        cursor.advance()
+        var after = Edge { id: [locator_end] }
+        match cursor.item() {
+            some(ahead) => {
+                if !observed(op.version, ahead.stamp) && ahead.stamp > op.id {
+                    return false
+                }
+                after = edge(ahead)
+            }
+            none => {}
+        }
+        out.push(piece)
+        out.push(buffer.inserted(edge(piece), after, op.id, from, part.text))
+    }
+    buffer.now.fragments = sumtree.replace_at(buffer.now.fragments, by_locator(), entry.id, sumtree.Bias.Left, out)
+    buffer.now.content = rope.replace(buffer.now.content, visible, visible, part.text)
+    true
+}
+
+fn undo_here(buffer: *Buffer, op: UndoOp) {
+    var touched: u64[][] = []
+    for counted in op.counts {
+        buffer.now.undos = put(buffer.now.undos, Key { owner: counted.edit, part: op.id }, Undo { edit: counted.edit, by: op.id, count: counted.count })
+        pieces_of(buffer.now.slices, counted.edit, 0, 1 << 62, mut touched)
+        for span in buffer.spans[counted.edit] ?? [] {
+            pieces_of(buffer.now.slices, span.stamp, span.start, span.end, mut touched)
+        }
+    }
+    for id in touched {
+        buffer.refresh(id)
+    }
+}
+
+fn pieces_of(index: sumtree.Tree[Slice, Key], stamp: u64, start: i64, end: i64, mut out: u64[][]) {
+    let cursor = sumtree.cursor(index, by_key())
+    cursor.seek(Key { owner: stamp, part: u64(start) }, sumtree.Bias.Right)
+    for {
+        let entry = cursor.item() ?? break
+        if entry.stamp != stamp || entry.end > end {
+            break
+        }
+        out.push(entry.id)
+        cursor.advance()
+    }
+}
+
+fn refresh(buffer: *Buffer, id: u64[]) {
+    let found = sumtree.find(buffer.now.fragments, by_locator(), id, sumtree.Bias.Left) ?? return
+    var piece = found.item
+    let visible = shown(buffer.now.undos, piece)
+    if visible != piece.visible {
+        let at = found.start.visible
+        buffer.now.content = if visible { rope.replace(buffer.now.content, at, at, piece.text) } else { rope.replace(buffer.now.content, at, at + piece.text.len, "") }
+        piece.visible = visible
+    }
+    piece.tick = buffer.now.tick
+    buffer.now.fragments = sumtree.replace_at(buffer.now.fragments, by_locator(), id, sumtree.Bias.Left, [piece])
+}
+
+fn slice_at(index: sumtree.Tree[Slice, Key], stamp: u64, offset: i64, bias: sumtree.Bias) -> Slice? {
+    let found = sumtree.find(index, by_key(), Key { owner: stamp, part: u64(offset) }, bias) ?? return none
+    if found.item.stamp != stamp {
+        return none
+    }
+    found.item
+}

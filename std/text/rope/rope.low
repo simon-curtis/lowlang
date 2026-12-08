@@ -1,0 +1,418 @@
+import std/container/sumtree
+import std/math
+import strings = std/text
+
+const chunk_max = 512
+const chunk_small = 128
+
+/// A place in a text: a line and a byte offset into that line, both counted from zero.
+pub struct Point {
+    /// The line, `0` for the first. A line ends at a `\n`.
+    pub line: i64 = 0
+    /// The byte offset into the line, `0` before its first byte.
+    pub column: i64 = 0
+}
+
+/// What a rope knows about a run of text without reading it.
+pub struct Summary {
+    /// The length in bytes.
+    pub size: i64 = 0
+    /// The number of `\n` bytes.
+    pub breaks: i64 = 0
+    /// The number of bytes before the first `\n`, or `size` when there is none.
+    pub first_line: i64 = 0
+    /// The number of bytes after the last `\n`, or `size` when there is none.
+    pub last_line: i64 = 0
+    /// The length in bytes of the longest line, without its `\n`.
+    pub longest: i64 = 0
+    /// The first line that has the length `longest`.
+    pub longest_line: i64 = 0
+}
+
+struct Place {
+    size: i64 = 0
+    breaks: i64 = 0
+    tail: i64 = 0
+}
+
+/// A text held in pieces in a `sumtree.Tree`, with an index of its lines.
+///
+/// Make one with `from_text`. A rope is a value that never changes. `replace` returns a new rope that shares the unchanged pieces with the old one. So a copy is a snapshot, and green threads can read one rope at the same time.
+///
+/// Offsets and columns count UTF-8 bytes, and a line ends at a `\n`. `replace`, `point_at`, `offset_at` and `line_text` take `O(log n)` time. A rope keeps alive each string that it took pieces from.
+pub struct Rope {
+    tree: sumtree.Tree[str, Summary]
+}
+
+/// Returns a rope that holds `source`. The pieces share the bytes of `source`, so the function copies no text.
+pub fn from_text(source: str) -> Rope {
+    Rope { tree: sumtree.from_items(rope_ops(), pieces_of(source)) }
+}
+
+/// Returns the length of `rope` in bytes.
+pub fn size(rope: Rope) -> i64 {
+    sumtree.summary(rope.tree).size
+}
+
+/// Returns the number of lines in `rope`. An empty rope has one line, and a text that ends with `\n` has an empty last line.
+pub fn line_count(rope: Rope) -> i64 {
+    sumtree.summary(rope.tree).breaks + 1
+}
+
+/// Returns the summary of the whole of `rope`.
+pub fn summary(rope: Rope) -> Summary {
+    sumtree.summary(rope.tree)
+}
+
+/// Returns the summary of `source`, as a rope that holds `source` reports it.
+pub fn summary_of(source: str) -> Summary {
+    measure(source)
+}
+
+/// Returns a rope where `with` takes the place of the bytes from `start` up to `end`.
+///
+/// The function moves `start` and `end` into the rope, and it reads an `end` before `start` as `start`. It copies at most a few pieces near the edit.
+pub fn replace(rope: Rope, start: i64, end: i64, with: str) -> Rope {
+    let total = size(rope)
+    let from = math.clamp(start, 0, total)
+    let to = math.clamp(end, from, total)
+    if from == to && with.len == 0 {
+        return rope
+    }
+    let bias = if from == total { sumtree.Bias.Left } else { sumtree.Bias.Right }
+    match sumtree.find(rope.tree, by_size(), from, bias) {
+        some(found) => {
+            if to <= found.end.size {
+                let within = spliced(found.item[..from - found.start.size], with, found.item[to - found.start.size..])
+                if within.len >= chunk_small || found.item.len == total {
+                    return Rope { tree: sumtree.replace_at(rope.tree, by_size(), from, bias, pieces_of(within)) }
+                }
+            }
+        }
+        none => {}
+    }
+    let first = sumtree.split(rope.tree, by_size(), from, sumtree.Bias.Right)
+    var left = first.left
+    let cut = from - sumtree.summary(left).size
+    let second = sumtree.split(first.right, by_size(), to - from + cut, sumtree.Bias.Right)
+    var right = second.right
+    var head = ""
+    match sumtree.first(first.right) {
+        some(piece) => { head = piece[..cut] }
+        none => {}
+    }
+    var tail = ""
+    let over = to - from + cut - sumtree.summary(second.left).size
+    if over > 0 {
+        match sumtree.first(right) {
+            some(piece) => {
+                tail = piece[over..]
+                right = sumtree.without_first(right)
+            }
+            none => {}
+        }
+    }
+    var middle = spliced(head, with, tail)
+    if middle.len < chunk_small {
+        match sumtree.last(left) {
+            some(before) => {
+                if before.len + middle.len <= chunk_max {
+                    middle = before + middle
+                    left = sumtree.without_last(left)
+                }
+            }
+            none => {}
+        }
+    }
+    if middle.len < chunk_small {
+        match sumtree.first(right) {
+            some(after) => {
+                if after.len + middle.len <= chunk_max {
+                    middle = middle + after
+                    right = sumtree.without_first(right)
+                }
+            }
+            none => {}
+        }
+    }
+    Rope { tree: sumtree.concat(sumtree.extend(left, pieces_of(middle)), right) }
+}
+
+/// Returns a rope of the text of `head` followed by the text of `tail`.
+pub fn concat(head: Rope, tail: Rope) -> Rope {
+    Rope { tree: sumtree.concat(head.tree, tail.tree) }
+}
+
+/// Returns a rope of the bytes of `rope` from `start` up to `end`. The function moves both offsets into the rope.
+pub fn slice(rope: Rope, start: i64, end: i64) -> Rope {
+    let total = size(rope)
+    let from = math.clamp(start, 0, total)
+    let to = math.clamp(end, from, total)
+    replace(replace(rope, to, total, ""), 0, from, "")
+}
+
+/// Returns the whole text of `rope` as one string.
+pub fn text(rope: Rope) -> str {
+    strings.join(sumtree.items(rope.tree), "")
+}
+
+/// Returns the bytes of `rope` from `start` up to `end` as one string. The function moves both offsets into the rope.
+///
+/// A range inside one piece shares the bytes of that piece, and a longer range is copied.
+pub fn text_in(rope: Rope, start: i64, end: i64) -> str {
+    let parts = pieces(rope, start, end)
+    match parts.len {
+        0 => ""
+        1 => parts[0]
+        _ => strings.join(parts, "")
+    }
+}
+
+/// Returns the bytes of `rope` from `start` up to `end` as the pieces that hold them, in order. The function copies no text.
+pub fn pieces(rope: Rope, start: i64, end: i64) -> str[] {
+    let total = size(rope)
+    let from = math.clamp(start, 0, total)
+    let to = math.clamp(end, from, total)
+    var out: str[] = []
+    if from == to {
+        return out
+    }
+    let cursor = sumtree.cursor(rope.tree, by_size())
+    cursor.seek(from, sumtree.Bias.Right)
+    for {
+        let piece = cursor.item() ?? break
+        let at = cursor.start().size
+        if at >= to {
+            break
+        }
+        let low = if from > at { from - at } else { 0 }
+        let high = if to - at < piece.len { to - at } else { piece.len }
+        out.push(piece[low..high])
+        cursor.advance()
+    }
+    out
+}
+
+/// Returns the line and column of the byte offset `offset`. The function moves the offset into the rope.
+pub fn point_at(rope: Rope, offset: i64) -> Point {
+    let sum = sumtree.summary(rope.tree)
+    let at = math.clamp(offset, 0, sum.size)
+    let found = sumtree.find(rope.tree, by_size(), at, sumtree.Bias.Right) ?? return Point { line: sum.breaks, column: sum.last_line }
+    let within = at - found.start.size
+    var breaks = 0
+    var line_from = 0
+    for {
+        let next = strings.index_byte(found.item[line_from..within], '\n')
+        if next < 0 {
+            break
+        }
+        breaks += 1
+        line_from += next + 1
+    }
+    if breaks == 0 {
+        return Point { line: found.start.breaks, column: found.start.tail + within }
+    }
+    Point { line: found.start.breaks + breaks, column: within - line_from }
+}
+
+/// Returns the byte offset of `point`.
+///
+/// A line before the first gives `0`, and a line after the last gives the length of the rope. A column past the end of its line gives the end of that line.
+pub fn offset_at(rope: Rope, point: Point) -> i64 {
+    if point.line < 0 {
+        return 0
+    }
+    let from = line_start(rope, point.line)
+    let to = line_end(rope, point.line)
+    math.clamp(from + point.column, from, to)
+}
+
+/// Returns the byte offset where line `line` starts. A line after the last gives the length of the rope.
+pub fn line_start(rope: Rope, line: i64) -> i64 {
+    if line <= 0 {
+        return 0
+    }
+    let sum = sumtree.summary(rope.tree)
+    if line > sum.breaks {
+        return sum.size
+    }
+    let found = sumtree.find(rope.tree, by_breaks(), line, sumtree.Bias.Left) ?? return sum.size
+    var at = 0
+    for _ in 0..line - found.start.breaks {
+        at += strings.index_byte(found.item[at..], '\n') + 1
+    }
+    found.start.size + at
+}
+
+/// Returns the length in bytes of line `line`, without its `\n`. A line outside the rope has length `0`.
+pub fn line_size(rope: Rope, line: i64) -> i64 {
+    if line < 0 {
+        return 0
+    }
+    line_end(rope, line) - line_start(rope, line)
+}
+
+/// Returns the text of line `line`, without its `\n`. A line outside the rope is empty.
+pub fn line_text(rope: Rope, line: i64) -> str {
+    if line < 0 {
+        return ""
+    }
+    text_in(rope, line_start(rope, line), line_end(rope, line))
+}
+
+/// Returns the texts of `count` lines from line `first`, each without its `\n`. The result is shorter when the rope ends first.
+pub fn lines(rope: Rope, first: i64, count: i64) -> str[] {
+    var out: str[] = []
+    let last = line_count(rope)
+    let from = if first < 0 { 0 } else { first }
+    if from >= last || count <= 0 {
+        return out
+    }
+    let to = if from + count < last { from + count } else { last }
+    let whole = text_in(rope, line_start(rope, from), line_end(rope, to - 1))
+    var at = 0
+    for _ in from..to - 1 {
+        let next = strings.index_byte(whole[at..], '\n')
+        out.push(whole[at..at + next])
+        at += next + 1
+    }
+    out.push(whole[at..])
+    out
+}
+
+/// Returns the nearest offset at or before `offset` that does not split a UTF-8 code point. The function moves the offset into the rope.
+pub fn clip(rope: Rope, offset: i64) -> i64 {
+    let total = size(rope)
+    let at = math.clamp(offset, 0, total)
+    if at == total {
+        return at
+    }
+    let from = if at > 3 { at - 3 } else { 0 }
+    let near = text_in(rope, from, at + 1)
+    var back = 0
+    for back < 3 && near.len - 1 - back > 0 && continues(near[near.len - 1 - back]) {
+        back += 1
+    }
+    if continues(near[near.len - 1 - back]) {
+        return at
+    }
+    at - back
+}
+
+fn line_end(rope: Rope, line: i64) -> i64 {
+    let sum = sumtree.summary(rope.tree)
+    if line >= sum.breaks {
+        return sum.size
+    }
+    line_start(rope, line + 1) - 1
+}
+
+fn continues(byte: u8) -> bool {
+    byte >= 0x80 && byte < 0xC0
+}
+
+fn spliced(head: str, with: str, tail: str) -> str {
+    if head.len == 0 && tail.len == 0 {
+        return with
+    }
+    head + with + tail
+}
+
+fn pieces_of(source: str) -> str[] {
+    var out: str[] = []
+    if source.len == 0 {
+        return out
+    }
+    let count = (source.len + chunk_max - 1) / chunk_max
+    let each = (source.len + count - 1) / count
+    var at = 0
+    for at < source.len {
+        var end = if at + each < source.len { at + each } else { source.len }
+        var back = 0
+        for end < source.len && back < 3 && end - 1 > at && continues(source[end]) {
+            end -= 1
+            back += 1
+        }
+        if end < source.len && continues(source[end]) {
+            end += back
+        }
+        out.push(source[at..end])
+        at = end
+    }
+    out
+}
+
+fn measure(source: str) -> Summary {
+    var breaks = 0
+    var first = source.len
+    var longest = 0
+    var longest_line = 0
+    var from = 0
+    for {
+        let next = strings.index_byte(source[from..], '\n')
+        if next < 0 {
+            break
+        }
+        if breaks == 0 {
+            first = next
+        }
+        if next > longest {
+            longest = next
+            longest_line = breaks
+        }
+        breaks += 1
+        from += next + 1
+    }
+    let last = source.len - from
+    if last > longest {
+        longest = last
+        longest_line = breaks
+    }
+    Summary { size: source.len, breaks, first_line: first, last_line: last, longest, longest_line }
+}
+
+fn add_summaries(left: Summary, right: Summary) -> Summary {
+    var longest = left.longest
+    var longest_line = left.longest_line
+    let joint = left.last_line + right.first_line
+    if joint > longest {
+        longest = joint
+        longest_line = left.breaks
+    }
+    if right.longest > longest {
+        longest = right.longest
+        longest_line = left.breaks + right.longest_line
+    }
+    Summary {
+        size: left.size + right.size
+        breaks: left.breaks + right.breaks
+        first_line: if left.breaks == 0 { left.first_line + right.first_line } else { left.first_line }
+        last_line: if right.breaks == 0 { left.last_line + right.last_line } else { right.last_line }
+        longest
+        longest_line
+    }
+}
+
+fn rope_ops() -> sumtree.Ops[str, Summary] {
+    sumtree.Ops[str, Summary] { zero: Summary {}, measure, add: add_summaries }
+}
+
+fn moved(place: Place, sum: Summary) -> Place {
+    Place { size: place.size + sum.size, breaks: place.breaks + sum.breaks, tail: if sum.breaks == 0 { place.tail + sum.last_line } else { sum.last_line } }
+}
+
+fn order_size(target: i64, at: Place) -> i64 {
+    target - at.size
+}
+
+fn order_breaks(target: i64, at: Place) -> i64 {
+    target - at.breaks
+}
+
+fn by_size() -> sumtree.Dim[Summary, Place, i64] {
+    sumtree.Dim[Summary, Place, i64] { zero: Place {}, add: moved, cmp: order_size }
+}
+
+fn by_breaks() -> sumtree.Dim[Summary, Place, i64] {
+    sumtree.Dim[Summary, Place, i64] { zero: Place {}, add: moved, cmp: order_breaks }
+}
