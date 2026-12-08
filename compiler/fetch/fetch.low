@@ -1,12 +1,12 @@
 import compiler
 import diag
-import std/archive/tar
 import std/base64
 import std/builder
 import std/crypto/hash
 import std/file
+import std/git
+import std/git/remote
 import std/path
-import std/process
 import std/semver
 import std/slices
 import std/text
@@ -197,8 +197,29 @@ fn tags_of(r: *Resolution, source: str) -> []Tag ! Error {
 }
 
 fn list_remote(source: str) -> []Tag ! Error {
-    let listed = git(["ls-remote", "--tags", url_of(source)])?
-    parse_tags(listed)
+    var options = remote_options(source)?
+    options.prefixes = ["refs/tags/"]
+    let listing = remote.list(url_of(source), options) catch {
+        e => fail Failed("list the tags of {source}: {remote.message(e)}")
+    }
+    var tags: []Tag = []
+    for found in listing.refs {
+        let name = text.strip_prefix(found.name, "refs/tags/") ?? continue
+        let version = semver.parse(name) or continue
+        var commit = found.id
+        if found.peeled != "" {
+            commit = found.peeled
+        }
+        tags.push(Tag { version, name, commit })
+    }
+    newest_first(mut tags)
+    tags
+}
+
+fn remote_options(source: str) -> remote.Options ! Error {
+    remote.defaults() catch {
+        e => fail Failed("{source}: {remote.message(e)}")
+    }
 }
 
 fn unmoved(r: *Resolution, source: str, found: []Tag) ! Error {
@@ -214,31 +235,6 @@ fn unmoved(r: *Resolution, source: str, found: []Tag) ! Error {
             fail Failed("{source}: {tag.name} has the hash {tag.hash} in the package index and {held.hash} in build.lock; a published version never changes")
         }
     }
-}
-
-fn parse_tags(listed: str) -> []Tag {
-    let commits: [str: str] = [:]
-    let peeled: [str: str] = [:]
-    for line in text.lines(listed) {
-        let fields = text.fields(line)
-        if fields.len != 2 {
-            continue
-        }
-        let name = text.strip_prefix(fields[1], "refs/tags/") ?? continue
-        if text.ends_with(name, "^{{}}") {
-            peeled[name[0..name.len - 3]] = fields[0]
-        } else {
-            commits[name] = fields[0]
-        }
-    }
-    var tags: []Tag = []
-    for name in commits {
-        let version = semver.parse(name) or continue
-        let commit = peeled[name] ?? commits[name] ?? continue
-        tags.push(Tag { version, name, commit })
-    }
-    newest_first(mut tags)
-    tags
 }
 
 fn newest_first(mut tags: []Tag) {
@@ -280,16 +276,11 @@ fn expected_hash(r: *Resolution, picked: compiler.Locked) -> Expected {
     Expected { hash: picked.hash, holder: "the package index" }
 }
 
-fn archive_of(cache: str, picked: compiler.Locked) -> []u8 ! Error {
-    let mirror = ensure_mirror(cache, picked.source, picked.commit)?
-    let archived = run_git(["-c", "core.autocrlf=false", "-c", "core.eol=lf", "--git-dir", mirror, "archive", "--format=tar", picked.commit])?
-    require_plain_entries(archived.stdout, picked)?
-    archived.stdout
-}
-
-fn extract_archive(archive: []u8, picked: compiler.Locked, dir: str) ! Error {
-    tar.extract(archive, dir) catch {
-        e => fail Failed("extract {picked.source} {picked.version}: {e}")
+fn export_tree(cache: str, picked: compiler.Locked, dir: str) ! Error {
+    let repo = ensure_mirror(cache, picked.source, picked.commit)?
+    repo.require_plain_entries(picked)?
+    git.export(repo, picked.commit, dir) catch {
+        e => fail Failed("extract {picked.source} {picked.version}: {git.message(e)}")
     }
 }
 
@@ -297,10 +288,9 @@ fn materialise(cache: str, picked: compiler.Locked, expected: Expected) -> str !
     let tree = compiler.cached_dir(cache, picked.source, picked.commit)
     let parent = path.dir(tree)
     make_dir(parent)?
-    let archive = archive_of(cache, picked)?
     let staging = staging_dir(parent, "{path.base(tree)}.tmp-*")?
     defer file.remove_all(staging) or {}
-    extract_archive(archive, picked, staging)?
+    export_tree(cache, picked, staging)?
     let actual = hash_tree(staging)?
     if expected.hash != "" && actual != expected.hash {
         fail Failed("{picked.source} {picked.version}: {expected.holder} holds {expected.hash} but the fetched tree hashes to {actual}")
@@ -309,40 +299,57 @@ fn materialise(cache: str, picked: compiler.Locked, expected: Expected) -> str !
     actual
 }
 
-fn require_plain_entries(archive: []u8, picked: compiler.Locked) ! Error {
-    let r = tar.bytes_reader(archive)
-    for {
-        let found = tar.next(r) catch {
-            e => fail Failed("read the archive of {picked.source} {picked.version}: {e}")
+fn require_plain_entries(repo: *git.Repository, picked: compiler.Locked) ! Error {
+    let entries = git.export_entries(repo, picked.commit) catch {
+        e => fail Failed("read the tree of {picked.source} {picked.version}: {git.message(e)}")
+    }
+    for entry in entries {
+        match entry.mode {
+            Symlink => fail Failed("{picked.source} {picked.version}: {entry.path} is a symbolic link; a dependency tree holds only files and directories")
+            _ => {}
         }
-        let entry = found ?? break
-        let what = match entry.kind {
-            File => continue
-            Dir => continue
-            Symlink => "a symbolic link"
-            Hardlink => "a hard link"
-            Other => "neither a file nor a directory"
-        }
-        fail Failed("{picked.source} {picked.version}: {entry.name} is {what}; a dependency tree holds only files and directories")
     }
 }
 
-fn ensure_mirror(cache: str, source: str, commit: str) -> str ! Error {
+fn ensure_mirror(cache: str, source: str, commit: str) -> *git.Repository ! Error {
     let mirror = path.join([cache, "git", source])
     if file.is_dir(mirror) {
-        let present = git_succeeds(["--git-dir", mirror, "cat-file", "-e", "{commit}^{{commit}}"])?
-        if !present {
-            git(["--git-dir", mirror, "fetch", "--quiet", "origin"])?
+        let repo = open_mirror(source, mirror)?
+        if !repo.holds_commit(commit) {
+            repo.mirror_fetch(source)?
         }
-        return mirror
+        return repo
     }
     let parent = path.dir(mirror)
     make_dir(parent)?
     let staging = staging_dir(parent, "{path.base(mirror)}.tmp-*")?
     defer file.remove_all(staging) or {}
-    let _ = git(["clone", "--quiet", "--mirror", url_of(source), staging])?
+    let fresh = git.init(staging, true) catch {
+        e => fail Failed("create the mirror of {source}: {git.message(e)}")
+    }
+    fresh.mirror_fetch(source)?
     adopt(staging, mirror)?
-    mirror
+    open_mirror(source, mirror)
+}
+
+fn open_mirror(source: str, mirror: str) -> *git.Repository ! Error {
+    git.open(mirror) catch {
+        e => fail Failed("open the mirror of {source}: {git.message(e)}")
+    }
+}
+
+fn holds_commit(repo: *git.Repository, commit: str) -> bool {
+    git.peel(repo, commit, git.Kind.Commit) catch {
+        _ => return false
+    }
+    true
+}
+
+fn mirror_fetch(repo: *git.Repository, source: str) ! Error {
+    let options = remote_options(source)?
+    remote.fetch(repo, url_of(source), options) catch {
+        e => fail Failed("fetch {source}: {remote.message(e)}")
+    }
 }
 
 fn make_dir(dir: str) ! Error {
@@ -403,37 +410,6 @@ fn list_files(root: str, inside: str, mut names: []str) ! Error {
             names.push(found)
         }
     }
-}
-
-fn run_git(args: []str) -> process.Output ! Error {
-    let command = process.command("git", args)
-    let out = process.run(command, []) catch {
-        e => fail Failed("git: {e}")
-    }
-    let printed = text.join(args, " ")
-    match out.status {
-        Exited(code) => {
-            if code != 0 {
-                let detail = text.trim(str(out.stderr))
-                fail Failed("git {printed} exited with status {code}: {detail}")
-            }
-        }
-        Signaled(_) => fail Failed("git {printed} was ended by a signal")
-    }
-    out
-}
-
-fn git(args: []str) -> str ! Error {
-    let out = run_git(args)?
-    str(out.stdout)
-}
-
-fn git_succeeds(args: []str) -> bool ! Error {
-    let command = process.command("git", args)
-    let out = process.run(command, []) catch {
-        e => fail Failed("git: {e}")
-    }
-    process.success(out.status)
 }
 
 fn by_source(entries: [str: compiler.Locked]) -> []compiler.Locked {
