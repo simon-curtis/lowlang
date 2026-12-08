@@ -1,0 +1,259 @@
+import std/bits
+import std/io
+import std/math
+
+const entropy_prefix_size = 32
+const entropy_suffix_size = 48
+const entropy_raw_size = entropy_prefix_size + entropy_suffix_size
+const entropy_small_lim = 128
+const entropy_block_size = 1 << 18
+const entropy_cell_size = 1 << 12
+const entropy_min_dis = 32
+const entropy_max_stride = 32
+const entropy_first_new = 131
+const entropy_min_new_len = 3
+const entropy_mode_sub = 1
+const entropy_mode_delta = 2
+const entropy_mode_stored = 4
+const entropy_block_header_size = 18
+const entropy_streams = 10
+const s_cmd = 0
+const s_lit = 1
+const s_o1 = 2
+const s_o2l = 3
+const s_o2h = 4
+const s_o3l = 5
+const s_o3m = 6
+const s_o3h = 7
+const s_f1 = 8
+const s_f2 = 9
+
+/// The state of an entropy stream's decode that outlives one block.
+struct EntropyDecoder {
+    d: *Decoder
+    lits: u8[]
+    totals: u8[]
+    table: u16[]
+    rep: i64
+    end: i64
+}
+
+fn entropy_decode(d: *Decoder) ! io.Error {
+    let src = d.src
+    let n = d.size
+    if n <= entropy_small_lim {
+        small_decode(d)?
+        return
+    }
+    if src.len < header_size + entropy_raw_size {
+        fail Malformed
+    }
+    let pend = src.len - entropy_raw_size
+    put(d, 0, pend, entropy_prefix_size)
+    let book = entropy_codebook()
+    let e = new(EntropyDecoder { d, lits: __make(256), totals: __make(256), table: __make(huff_table_size), rep: entropy_min_dis, end: pend })
+    for c in 0..256 {
+        e.lits[c] = u8(book.lits[c])
+        e.totals[c] = u8(book.lits[c] + book.lens[c])
+    }
+    let body_end = n - entropy_suffix_size
+    var p = header_size
+    var out = entropy_prefix_size
+    for out < body_end {
+        let len = math.min((out / entropy_block_size + 1) * entropy_block_size, body_end) - out
+        if p >= pend {
+            fail Malformed
+        }
+        let mode = i64(src[p])
+        if mode & entropy_mode_stored != 0 {
+            if mode != entropy_mode_stored || pend - p < 1 + len {
+                fail Malformed
+            }
+            put(d, out, p + 1, len)
+            p += 1 + len
+        } else {
+            room(d, out + len)
+            p = entropy_block(e, p, out, len)?
+        }
+        out += len
+    }
+    if p != pend {
+        fail Malformed
+    }
+    put(d, body_end, src.len - entropy_suffix_size, entropy_suffix_size)
+}
+
+fn entropy_block(e: *EntropyDecoder, at: i64, bs: i64, len: i64) -> i64 ! io.Error {
+    let src = e.d.src
+    let pend = e.end
+    if pend - at < entropy_block_header_size {
+        fail Malformed
+    }
+    let mode = i64(src[at])
+    let cmd_cnt = io.le24(src, at + 1)
+    let lit_cnt = io.le24(src, at + 4)
+    let o1_cnt = io.le24(src, at + 7)
+    let o2_cnt = io.le24(src, at + 10)
+    let o3_cnt = io.le24(src, at + 13)
+    let coded = io.le16(src, at + 16)
+    let wide_cnt = o2_cnt + o3_cnt
+    let off_cnt = o1_cnt + wide_cnt
+    if cmd_cnt < 1 || cmd_cnt > len || lit_cnt > len || off_cnt > cmd_cnt || entropy_min_new_len * off_cnt > len || mode > entropy_mode_sub | entropy_mode_delta || coded >> entropy_streams != 0 {
+        fail Malformed
+    }
+    let be = bs + len
+    var p = at + entropy_block_header_size
+    let strides = p
+    if mode & entropy_mode_delta != 0 {
+        let cells = (be - 1) / entropy_cell_size - bs / entropy_cell_size + 1
+        if pend - p < cells {
+            fail Malformed
+        }
+        for c in 0..cells {
+            if i64(src[p + c]) > entropy_max_stride {
+                fail Malformed
+            }
+        }
+        p += cells
+    }
+    let plain = [cmd_cnt, lit_cnt, o1_cnt, o2_cnt, o2_cnt, o3_cnt, o3_cnt, o3_cnt, (off_cnt + 7) / 8, (wide_cnt + 7) / 8]
+    let stored: i64[] = __make(entropy_streams)
+    for s in 0..entropy_streams {
+        stored[s] = plain[s]
+        if (coded >> s) & 1 != 0 {
+            if plain[s] == 0 || pend - p < 3 {
+                fail Malformed
+            }
+            stored[s] = io.le24(src, p)
+            p += 3
+        }
+    }
+    let q: u8[][] = __make(entropy_streams)
+    for s in 0..entropy_streams {
+        if pend - p < stored[s] {
+            fail Malformed
+        }
+        if (coded >> s) & 1 != 0 {
+            let plane: u8[] = __make(plain[s])
+            huff_decode(plane, src, p, p + stored[s], e.table)?
+            q[s] = plane
+        } else {
+            q[s] = src[p..p + stored[s]]
+        }
+        p += stored[s]
+    }
+    if !flags_ok(q[s_f1], off_cnt, wide_cnt) || !flags_ok(q[s_f2], wide_cnt, o3_cnt) {
+        fail Malformed
+    }
+    let cmds = q[s_cmd]
+    var news = 0
+    for c in cmds {
+        if i64(c) >= entropy_first_new {
+            news += 1
+        }
+    }
+    if news != off_cnt {
+        fail Malformed
+    }
+    let dists = merge_offsets(q, o1_cnt, o2_cnt, o3_cnt)
+    run_commands(e, cmds, q[s_lit], dists, bs, be, mode & entropy_mode_sub != 0)?
+    if mode & entropy_mode_delta != 0 {
+        let out = e.d.out
+        var c = bs / entropy_cell_size
+        let c0 = c
+        for c * entropy_cell_size < be {
+            let stride = i64(src[strides + c - c0])
+            if stride != 0 {
+                for i in math.max(bs, c * entropy_cell_size)..math.min(be, (c + 1) * entropy_cell_size) {
+                    out[i] = out[i] + out[i - stride]
+                }
+            }
+            c += 1
+        }
+    }
+    p
+}
+
+fn flags_ok(flags: u8[], count: i64, ones: i64) -> bool {
+    let size = (count + 7) / 8
+    if count & 7 != 0 && i64(flags[size - 1]) >> (count & 7) != 0 {
+        return false
+    }
+    var total = 0
+    for b in flags[..size] {
+        total += bits.popcount(u64(b))
+    }
+    total == ones
+}
+
+fn flag(flags: u8[], i: i64) -> bool {
+    (flags[i / 8] >> u8(i % 8)) & 1 != 0
+}
+
+fn merge_offsets(q: u8[][], o1_cnt: i64, o2_cnt: i64, o3_cnt: i64) -> i64[] {
+    let wide_cnt = o2_cnt + o3_cnt
+    let wide: i64[] = __make(wide_cnt)
+    var two = 0
+    var three = 0
+    for i in 0..wide_cnt {
+        if flag(q[s_f2], i) {
+            wide[i] = i64(q[s_o3l][three]) | i64(q[s_o3m][three]) << 8 | i64(q[s_o3h][three]) << 16
+            three += 1
+        } else {
+            wide[i] = i64(q[s_o2l][two]) | i64(q[s_o2h][two]) << 8
+            two += 1
+        }
+    }
+    let off_cnt = o1_cnt + wide_cnt
+    let dists: i64[] = __make(off_cnt)
+    var one = 0
+    var taken = 0
+    for i in 0..off_cnt {
+        if flag(q[s_f1], i) {
+            dists[i] = wide[taken] + entropy_min_dis
+            taken += 1
+        } else {
+            dists[i] = i64(q[s_o1][one]) + entropy_min_dis
+            one += 1
+        }
+    }
+    dists
+}
+
+fn run_commands(e: *EntropyDecoder, cmds: u8[], lits: u8[], dists: i64[], bs: i64, be: i64, sub: bool) ! io.Error {
+    let out = e.d.out
+    var rep = e.rep
+    var o = bs
+    var lp = 0
+    var next = 0
+    for c in cmds {
+        let lit = i64(e.lits[c])
+        let total = i64(e.totals[c])
+        if o + total > be || lp + lit > lits.len || o - rep < 0 {
+            fail Malformed
+        }
+        if sub {
+            for i in 0..lit {
+                out[o + i] = lits[lp + i] + out[o + i - rep]
+            }
+        } else {
+            let _ = __memmove(out[o..o + lit], lits[lp..lp + lit])
+        }
+        lp += lit
+        o += lit
+        if i64(c) >= entropy_first_new {
+            rep = dists[next]
+            next += 1
+        }
+        if o - rep < 0 {
+            fail Malformed
+        }
+        let len = total - lit
+        let _ = __memmove(out[o..o + len], out[o - rep..o - rep + len])
+        o += len
+    }
+    if o != be || lp != lits.len {
+        fail Malformed
+    }
+    e.rep = rep
+}
