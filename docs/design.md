@@ -3630,6 +3630,8 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/simd` | Vector reads and writes, `splat`, `mask`, `blend`, `min`, `max`, lane access, byte shuffles and `find_byte`. |
 | `std/text` | Parsing and formatting. |
 | `std/text/diff` | Myers line diff: `diff`, `lines`, `stats`, `distance`, `similarity`, GNU-compatible `unified` and `hunks`, `patch` and `patch_within` for unified diffs, word-level and character-level `inline`, `inline_chars` and `inline_markup`. |
+| `std/text/rope` | `Rope`, a text in a `sumtree.Tree` with a line index: `from_text`, `replace`, `slice`, `concat`, `text`, `text_in`, `pieces`, `point_at`, `offset_at`, `line_start`, `line_text`, `lines`, `clip` and `summary`. |
+| `std/text/buffer` | `Buffer`, a text that several replicas edit at the same time: `open`, `edit`, `replace`, `apply`, `undo`, `redo`, `begin`, `commit` and `seal`. A `Snapshot` reads it, and an `Anchor` is a place that edits do not move: `anchor_at`, `offset_of`, `point_of`, `compare` and `edits_since`. |
 | `std/text/table` | `Table` with per-column `Align`, width limits, truncation and wrapping, and `Border` styles `None`, `Ascii`, `Unicode`, `Markdown` and `Tabs`. |
 | `std/text/naming` | `words`, `snake`, `kebab`, `dotted`, `screaming_snake`, `camel`, `pascal`, `title`, `sentence`, matching `is_` predicates, and `slug` and `slug_with` (transliterate Latin letters and cut at a word boundary). |
 | `std/text/number` | `format_bytes` and `parse_bytes` in decimal and binary units, `grouped`, `ordinal`, `percent`, `compact`, `si`, English `words`, and `roman` with `parse_roman`. |
@@ -3685,6 +3687,7 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/container/set` | `Set[T]` over a map, in insertion order: `set`, `from_slice`, `add` and `remove` (returning whether the set changed), `has`, `size`, `items`, `union`, `intersection`, `difference` and `is_subset`. |
 | `std/container/ordered` | An ordered AVL `Tree[K, V]`: `tree`, `put`, `get`, `remove`, `contains`, `size`, `height`, `is_valid`, `first`, `last`, `floor_entry`, `ceiling_entry`, `each`, `each_range`, `keys`, `values`, `entries` and the half-open `range(lo, hi)`. |
 | `std/container/sorted` | `Sorted[T]`, an ordered set over `ordered.Tree`: `sorted`, `from_slice`, `add`, `remove`, `has`, `size`, `items`, `first`, `last`, `floor_item`, `ceiling_item` and `range`. |
+| `std/container/sumtree` | `Tree[T, S]`, a B-tree that never changes and keeps a summary of the items below each node: `empty`, `from_items`, `append`, `extend`, `concat`, `split`, `find`, `replace_at`, `without_first`, `without_last`, `scan` and a `Cursor`. A seek follows a `Dim` built from the summaries. |
 | `std/archive` | The filesystem layer shared by `std/archive/tar`, `std/archive/cpio` and `std/archive/zip`, built on `std/file` and `std/sys`. |
 | `std/archive/tar` | Reads and writes ustar, GNU and pax archives with a `Reader`, a `Writer` and filesystem `extract` and `create`. |
 | `std/archive/cpio` | Reads and writes `newc`, CRC and odc archives, and detects the format per entry: `Reader`, `Writer`, `extract` and `create`. |
@@ -4547,7 +4550,26 @@ The fixtures `testdata/run/std_math_stats`, `std_math_complex`, `std_math_matrix
 
 ### Text
 
-This section covers `diff.unified`, `number.format_bytes`, `parse_bytes`, `si` and `naming.words`.
+This section covers `std/text/buffer`, `diff.unified`, `number.format_bytes`, `parse_bytes`, `si` and `naming.words`.
+
+#### Text buffers
+
+`std/text/buffer` holds a text that several replicas edit at the same time. Its text is a `rope.Rope`, and its history is a `sumtree.Tree` of fragments. A fragment is a piece of the text of one insertion, and a deleted fragment stays in the tree.
+
+| Part | Rule |
+| --- | --- |
+| Operation id | A sequence number and a replica number in one `u64`. A replica gives each operation a number above every number it has seen. |
+| Edit | An `EditOp` names each place by the byte that the text follows, as an insertion id and an offset. So it reads the same on every replica. |
+| Order of inserts | Inserts that two replicas make at one place are ordered by id, the higher id first. Neither replica saw the other's insert. |
+| Deletion | An edit deletes only text that its replica saw. Text that another replica inserted in the range at the same time stays. |
+| Undo | An `UndoOp` gives each edit a count, and an odd count means undone. The highest count that arrives wins. A fragment shows when its insertion is not undone and each of its deletions is. |
+| Delivery | `apply` ignores an operation it has applied and holds back one whose `version` it does not yet hold. Replicas that applied the same operations hold the same text. |
+| Anchor | An insertion id, an offset and a `Bias`. `offset_of` finds its fragment through an index of the pieces of each insertion, in `O(log n)` time. |
+| Snapshot | A copy of the roots of the trees. Trees share their nodes and no node changes, so a snapshot copies no text and another green thread can read it. |
+| Lines | A buffer stores `\r\n` and `\r` as `\n`. Columns count UTF-8 bytes. |
+
+Every replica opens the same text, and the text of `open` has the id `0`. A fragment is ordered among the others by a list of `u64` digits. A new fragment takes digits between those of its neighbours, close to the neighbour that changed longer ago. So a run of edits that moves forward or backward through the text keeps short lists. Inserts that always land between the two newest fragments add a digit for every three inserts.
+
 
 #### Unified diffs
 
