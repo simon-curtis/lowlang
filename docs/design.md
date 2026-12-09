@@ -186,7 +186,7 @@ Marks a version in the package index as yanked, or with `--undo` as available ag
 
 ### low dev
 
-Runs the program and patches changed functions into it on save. Changing `main`, a type's layout or a function's signature restarts it. The program is a `debug` build. [Hot reload](#hot-reload) describes how.
+Runs the program and patches changed functions into it on save. Changing `main`, a type's layout or a function's signature restarts it. The program is a `debug` build, and with none named it is the one `low build` picks. [Hot reload](#hot-reload) describes how.
 
 ### low ir and low asm
 
@@ -2306,7 +2306,7 @@ It suggests `const name: T = ...`, with the `()` dropped where the function is c
 
 #### low doc output
 
-`low doc dir` prints every module under the directory. `low doc std` documents the standard library. The website builds its package pages from `low doc std --json --target linux/amd64`. `--target` picks the operating system whose files are documented and defaults to the host.
+`low doc dir` prints every module under the directory. `low doc std` documents the standard library, and `low doc std/text` the module `std/text` with the modules below it. A place that is `std` or starts with `std/` is the standard library, never a directory. The website builds its package pages from `low doc std --json --target linux/amd64`. `--target` picks the operating system whose files are documented and defaults to the host.
 
 | Each module has | With |
 | --- | --- |
@@ -2322,7 +2322,7 @@ The output is Markdown. A module is a `#` heading with its path, then a line tha
 
 #### low doc queries
 
-`low doc dir query` and `low doc std query` print one line for each item the query finds, and nothing when it finds none: the heading of the item without its `#` marks, then ` -- ` and the first sentence of its doc comment.
+`low doc dir query` and `low doc std query` print one line for each item the query finds: the heading of the item without its `#` marks, then ` -- ` and the first sentence of its doc comment.
 
 ```
 $ low doc std "hex digit"
@@ -2331,8 +2331,22 @@ fn std/text.hex_digit(c: u8) -> i64  -- Returns the value 0 to 15 of the hexadec
 
 | Query | Finds | Order |
 | --- | --- | --- |
-| Words | The items that hold every word, in any case. | Items whose module path and name hold the words, then items whose one-line declaration does, then items whose whole declaration and doc comment do. |
+| Words | The items that hold every word, in any case. | By where the words are found, as below. |
 | Types around `->` | The functions that take a parameter of each type on the left and return the type on the right. | Functions with no other parameter, then the rest. |
+
+A word is found in an item's name, in its one-line declaration, in the first sentence of its doc comment or in the rest of the doc comment. A word that is none of the name's words and is a segment of the module path only selects the module, so `text hex` finds the items of `std/text` that hold `hex`. The lines are ordered by the worst place any word was found:
+
+| Place | Example for `hex` |
+| --- | --- |
+| A whole word of the name, between `_` | `hex_digit`, `encode_hex` |
+| Inside a word of the name | `hexdump` |
+| The one-line declaration | A parameter `hex: str` |
+| The first sentence of the doc comment | |
+| The rest of the doc comment | |
+
+Lines of one place are ordered by how many of the documented modules import the item's module, most first, so `std/text` and `std/slices` come before a module few others use. Lines of one module are ordered with a name that is exactly the query's words first, then by the shorter name. A typed query orders by the imports too.
+
+A query prints its first 20 lines, and a line on standard error counts the rest. `--limit n` prints the first `n`, and `--limit 0` prints every line. A query that finds nothing prints `nothing public in std matches 'alnum'` on standard error and exits with status 1.
 
 A type is compared as written, without spaces, so `Builder` does not find `*Builder`. The words after the place are one query, with or without quotes around them. The left side takes types with commas between them, with or without names, parentheses and `fn`: `str, str -> bool`, `(s: str) -> i64`. A side without a type accepts anything, as in `() -> Stream` and `Stream ->`. A result without `!` accepts any error, and `-> i64 ! ParseError` names the error too. The last `->` outside brackets splits the query, so a function type on the left keeps its own arrow.
 
@@ -2428,7 +2442,7 @@ The objects come in the order of the text sections. `low refs --json` writes one
 | --- | --- | --- |
 | `context` | `definition`, and optionally `depth`, `budget`, `callers` and `target` | `records`, the objects of [`low context --json`](#low-context-output). |
 | `refs` | `definition`, and optionally `target` | `refs`, the objects of `low refs --json`. |
-| `doc` | `path`, a directory, `std` or `index`, and optionally `query` and `target` | `modules`, the array [`low doc --json`](#low-doc-output) prints, or `packages` for `index`. A [`query`](#low-doc-queries) keeps only the items it finds. |
+| `doc` | `path`, a directory, `std`, a part of it such as `std/text` or `index`, and optionally `query` and `target` | `modules`, the array [`low doc --json`](#low-doc-output) prints, or `packages` for `index`. A [`query`](#low-doc-queries) keeps only the items it finds. |
 | `names` | `file`, and optionally `target` | `names`, the array [`low names`](#low-names-output) prints. |
 | `diagnostics` | `path`, a file or a module directory, and optionally `max_errors` and `target` | `diagnostics`, the errors of the check that `low lint` runs, or its warnings when it has no error, each an object of [JSON diagnostics](#json-diagnostics). |
 | `test` | optionally `paths`, `run`, `skip`, `failfast`, `nocache` and `timeout` | `status`, the exit status of `low test`, `events`, the objects of [`low test --json`](#the-json-test-report), and `stderr`. |
@@ -10226,7 +10240,7 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
 - `compiler/tests/fetch` writes tagged versions into local repositories with `std/git`, served in place of `https://` through `GIT_CONFIG_*`. It checks that resolution picks the newest accepted tag, keeps a locked version, moves with `update` and names every range when none is accepted. With a package index checkout it checks that `publish` records the tag, commit and hash, refuses a listed version, a tree that does not build, an unpushed tag and a declared version that differs, that `yank` and its undo change only the flag, that resolution takes versions and hashes from the index, skips yanked versions, names them when only they match, builds a locked yanked version with a warning, and fails on an index hash that differs from the fetched tree or from `build.lock`. With versions published it checks that `low doc index` lists every version newest first with the yanked ones marked, names modules by their import path, leaves out `testdata`, `_` directories and the files at the top of the index, honours the `modules` directory of `build.low` and reports it as `dir`, resolves each `dep` to the newest indexed version its range accepts that is not yanked, and lists nothing for an unset, absent or empty index. One resolution runs over smart HTTP from `std/git/remote`'s `http_handler`. The tests that publish to the index skip without `git`, which commits to the index checkout.
 - `compiler/tests/mutate` checks `compiler/mutate` against models. On generated source with strings, interpolations, comments, constants, imports and unary operators, the sites equal the ones the generator placed. Every mutant of that source and of the files of `std/path`, `std/text`, `std/crypto/blake2b`, `std/json` and `std/big` lexes to the original tokens but one, the site's. The pick is a function of the sites, count and seed, in source order, and the seed changes it. With a harness whose builds and test verdicts come from a random model, each class follows the model with one job and with four, no test runs after one fails, each limit is ten times the unchanged run or the floor, unchanged tests that fail or do not build, or a test program with no test, run no mutant, and a test that cannot start fails its module. The text and JSON reports are checked on a fixed outcome. On generated outcomes, written floors read back, leave each module that ran its line and nothing else, and are the highest tenth of a percent that one more surviving mutant still meets; a module's line decides before `--min`, which decides for a module without one, as a model of the rule says; and floors files that are unsorted, repeat a module or hold a malformed percent are refused at the right line.
 - `compiler/tests/low` runs `low mutate` on the module `mutate/tally` of the project in `compiler/tests/low/testdata`, whose twelve mutants are each of the four classes, two of them survivors with the unchanged program, and requires the same report twice and the fixture's source unchanged. A run of six modules, `mutate/tally` and five tested modules of the embedded library, with no machine-wide slots, so eight builds share one process at once, must give each module the entry its run alone gives, none of them a failure. It requires status 1 below `--min`, for `mutate/broken`, whose unchanged test fails, and for `mutate/untested`, which has no test, and a killed mutant among six of the embedded `std/path`, picked alike on two runs. `--write-floors` must write `mutate/tally 54.5`, its score of 60% with one more survivor, and `--floors` must pass on that file, fail with the score and floor named for a higher line, fall back to `--min` for a module without a line and exit with status 2 on a malformed line.
-- `compiler/tests/low` checks that `low doc` prints the Markdown of a fixture module, that a query of words or of types around `->` prints one line for each item it finds and nothing when it finds none, and that `--json` with a query keeps only the found items. `compiler/tests/compiler` checks the order of the found items, the forms the left side of a typed query takes and the first sentence that ends a line.
+- `compiler/tests/low` checks that `low doc` prints the Markdown of a fixture module, that a query of words or of types around `->` prints one line for each item it finds, that `--limit` cuts the lines and counts the rest, that a query that finds nothing fails, that `std/text` names one module, and that `--json` with a query keeps only the found items. `compiler/tests/compiler` checks the order of the found items, the forms the left side of a typed query takes and the first sentence that ends a line.
 - `compiler/tests/check` requires each public builtin in `compiler/check/builtins.low` to have an entry in `## Builtins` with the same name, parameters and `mut` markers, and each entry to name a builtin.
 - `compiler/tests/check` requires each module directory under `std/` to have exactly one row in the module table of `## Standard library`.
 - `compiler/tests/check` requires each repository path that `AGENTS.md`, `README.md`, `docs/design.md`, `docs/modules.md` or `editors/README.md` names in a code span to exist, as a file, a directory or a `.low` file of that name.
