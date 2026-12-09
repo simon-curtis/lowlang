@@ -105,20 +105,22 @@ pub enum Event {
 /// A copyable view of a started child process.
 ///
 /// The view holds the process id and the parent's ends of the pipes. It does not kill or reap the child when released. `wait_on` reaps the child, and `Child` kills and reaps it when dropped.
+///
+/// A piped `stdin` closes when the child is reaped. A piped `stdout` or `stderr` closes when a read returns `0`. A caller that stops reading before the end closes that stream, or holds the view in a `Child`.
 pub struct ChildHandle {
     /// The process id of the child.
     pub pid: i64
     /// A stream that writes to the child's standard input, or `none` unless it was `Piped`.
     ///
-    /// Closing it closes the pipe. The child sees this as end of input.
+    /// Closing it closes the pipe. The child sees this as end of input. `wait_on` and `poll_on` close it when they reap the child, and later writes fail with `NotConnected`.
     pub stdin: io.Stream?
     /// A stream that reads the child's standard output, or `none` unless it was `Piped`.
     ///
-    /// Reads return `0` at end of output.
+    /// Reads return `0` at end of output. The first such read closes the pipe, and later reads return `0`. Closing it makes later reads fail with `NotConnected`.
     pub stdout: io.Stream?
     /// A stream that reads the child's standard error, or `none` unless it was `Piped`.
     ///
-    /// Reads return `0` at end of output.
+    /// Reads return `0` at end of output. The first such read closes the pipe, and later reads return `0`. Closing it makes later reads fail with `NotConnected`.
     pub stderr: io.Stream?
     pidfd: sys.FdHandle
     members: sys.FdHandle
@@ -240,6 +242,40 @@ fn stream(h: sys.FdHandle) -> io.Stream? {
     sys.stream_on(h) when h.fd >= 0
 }
 
+struct Reading {
+    handle: sys.FdHandle
+    ended: bool
+}
+
+fn closing_at_end(end: sys.FdHandle) -> io.Stream? {
+    if end.fd < 0 {
+        return none
+    }
+    let reading = new(Reading { handle: end, ended: false })
+    io.Stream {
+        read: fn(buf) { reading.read_output(buf) }
+        write: fn(data) { sys.write_on(end, data) }
+        close: fn() { reading.close_output() }
+    }
+}
+
+fn read_output(reading: *Reading, buf: u8[]) -> i64 ! io.Error {
+    if reading.ended {
+        return 0
+    }
+    let count = sys.read_on(reading.handle, buf)?
+    if count == 0 && buf.len > 0 {
+        reading.ended = true
+        sys.close_on(reading.handle)
+    }
+    count
+}
+
+fn close_output(reading: *Reading) {
+    reading.ended = false
+    sys.close_on(reading.handle)
+}
+
 fn environment(c: Command) -> str[] {
     var out: str[] = []
     for name, value in c.env ?? os.environment() {
@@ -288,7 +324,7 @@ pub fn start(c: Command) -> Child ! io.Error {
 ///
 /// Fails with `NotFound` if the program is not found. Fails with the system error if a pipe or the fork fails or the child's report cannot be read. Fails with the error of a failing `chdir` or `execve` in the child, such as `Denied`, `NotDir` or `NotFound`. In that last case the function has reaped the child.
 ///
-/// The caller must wait for the child with `wait_on` or hand the view to `adopt`.
+/// The caller must wait for the child with `wait_on` or hand the view to `adopt`. A caller that waits closes each piped output it does not read to the end. `start` returns a `Child` that closes every pipe when dropped, and its `handle` is the same view to share with green threads, as `run` does.
 pub fn start_handle(c: Command) -> *ChildHandle ! io.Error {
     var path = c.program
     if c.program_fd < 0 {
@@ -325,8 +361,8 @@ pub fn start_handle(c: Command) -> *ChildHandle ! io.Error {
     sys.close(output.child)
     sys.close(errors.child)
     let stdin = stream(sys.detach(mut input.parent))
-    let stdout = stream(sys.detach(mut output.parent))
-    let stderr = stream(sys.detach(mut errors.parent))
+    let stdout = closing_at_end(sys.detach(mut output.parent))
+    let stderr = closing_at_end(sys.detach(mut errors.parent))
     let handle = new(ChildHandle { pid: spawned.pid, stdin, stdout, stderr, pidfd: spawned.pidfd, members: spawned.group, group: c.group || c.session != Session.Same || c.process_group == 0, status: none })
     match spawned.failure {
         some(e) => {
@@ -376,7 +412,7 @@ pub fn wait(c: Child) -> Exit ! io.Error {
 
 /// Waits for the child behind `c` to end, reaps it and returns how it ended.
 ///
-/// Parks the green thread until the process ends. The function remembers the result, so later calls return it at once. Fails with the system error if the child cannot be reaped. Can fail with `NotConnected` when a concurrent call reaps the child first.
+/// Parks the green thread until the process ends. The function remembers the result, so later calls return it at once. Reaping closes a piped `stdin`, and leaves `stdout` and `stderr` open until they are read to the end. Fails with the system error if the child cannot be reaped. Can fail with `NotConnected` when a concurrent call reaps the child first.
 pub fn wait_on(c: *ChildHandle) -> Exit ! io.Error {
     match c.status {
         some(done) => return done
@@ -385,16 +421,23 @@ pub fn wait_on(c: *ChildHandle) -> Exit ! io.Error {
     using lease = sys.enter(c.pidfd)?
     wait_readable(c.pidfd.fd)
     let reaped = sys.reap(c.pidfd.fd)?
+    c.settle(exit_of(reaped))
+}
+
+fn settle(c: *ChildHandle, status: Exit) -> Exit {
     sys.close_on(c.pidfd)
     sys.close_on(c.members)
-    let status = exit_of(reaped)
+    match c.stdin {
+        some(input) => input.close()
+        none => {}
+    }
     c.status = some(status)
     status
 }
 
 /// Reports whether the child behind `c` ended, stopped or resumed since the last report, without waiting. Returns `none` when nothing changed.
 ///
-/// An ended child is reaped, and later calls and `wait_on` return its exit at once. A job-control shell calls it when `Child` arrives, since a stop does not wake `wait_on`. Windows reports only `Ended`. Fails with the system error if the child cannot be queried.
+/// An ended child is reaped as `wait_on` reaps it, and later calls and `wait_on` return its exit at once. A job-control shell calls it when `Child` arrives, since a stop does not wake `wait_on`. Windows reports only `Ended`. Fails with the system error if the child cannot be queried.
 pub fn poll_on(c: *ChildHandle) -> Event? ! io.Error {
     match c.status {
         some(done) => return some(Ended(done))
@@ -403,13 +446,7 @@ pub fn poll_on(c: *ChildHandle) -> Event? ! io.Error {
     using lease = sys.enter(c.pidfd)?
     let event = sys.poll_child(c.pidfd.fd)? ?? return none
     match event {
-        Ended(how) => {
-            sys.close_on(c.pidfd)
-            sys.close_on(c.members)
-            let status = exit_of(how)
-            c.status = some(status)
-            some(Ended(status))
-        }
+        Ended(how) => some(Ended(c.settle(exit_of(how))))
         Stopped(number) => some(Stopped(signal_of(number)))
         Continued => some(Continued)
     }

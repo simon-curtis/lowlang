@@ -2224,6 +2224,11 @@ The ordinary program's diagnostics for ordinary files do not change.
 | `dropped-result` | A call whose result is neither `void` nor an error, written as a statement. `let _ = f()` drops it on purpose. |
 | `unreachable` | A statement or tail after one that always leaves the block: `return`, `fail`, `break`, `continue` or a call that never returns. |
 | `quadratic-append` | `s += x` or `s = s + x` in a loop on a `str` that the append copies whole: a field, a map value, a `mut` parameter or a variable a closure captures. |
+| `unadopted-handle` | A `let` bound to a view from a `_handle` function that the function only borrows. |
+
+#### Lint: unadopted-handle
+
+`unadopted-handle` flags a `let` whose value is a call to a function named `*_handle`, such as `process.start_handle` or `net.accept_handle`, when every use of the local borrows it. A use borrows the view when it reads a field, or passes the view first to an `_on` function that returns no struct or pointer and whose name does not start with `close`, `shutdown`, `release`, `stop` or `dispose`. Any other use hands the view on: `adopt`, a disposing or wrapping `_on` call such as `close_on` or `stream_on`, a return, a store, a capture or `spawn`. Nothing owns a view that is only borrowed, so an unread pipe or an open descriptor behind it is never closed.
 
 #### Lint: prefer-match
 
@@ -3273,6 +3278,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `type-arity` | error | A generic type or function is given the wrong number of type arguments. | `let c = chan[i64, str](1)` |
 | `type-as-value` | error | A generic type is used as a value. | `struct Box[T] { v: T }` then `let b = Box.v` |
 | `type-mismatch` | error | A value has a type other than the one expected. | `let n: i64 = "a"` |
+| `unadopted-handle` | warning | A view from a `_handle` function is used without ever reaching an owner. | `let child = process.start_handle(c)?` used only with `wait_on(child)` |
 | `unexpected-character` | error | The source holds a character no token starts with. | `1 $ 2` |
 | `unexpected-token` | error | The parser expected one token and found another. | `fn main( {}` |
 | `unhandled-error` | error | A result that can fail is used without `?`, `catch` or `or`. | `parse(s)` as a statement |
@@ -3784,7 +3790,7 @@ An owner keeps the resource's name (`file.File`, `net.Conn`, `net.Listener`, `ne
 
 A view is named `<Owner>Handle`: `FileHandle`, `ConnHandle`, `ListenerHandle`, `SocketHandle`, `SessionHandle`, `ChildHandle`, `RegistrationHandle`, `ReaderHandle`, `WriterHandle`, `DatabaseHandle`, `ConnectionHandle`, `BrowserHandle` and `SdkHandle`. `SocketHandle` names the view in both `net` and `websocket`.
 
-A view is a copyable struct, or a pointer to the shared state when that state is mutable, so closures capture it, slices, channels, optionals and pointer-held structs store it, and `spawn` takes it. A view never closes anything on its own.
+A view is a copyable struct, or a pointer to the shared state when that state is mutable, so closures capture it, slices, channels, optionals and pointer-held structs store it, and `spawn` takes it. A view closes nothing on its own, except the pipes of a `process.ChildHandle`, which close when nothing more can pass through them.
 
 #### Owner and view operations
 
@@ -3823,6 +3829,7 @@ A droppable cannot be stored in a pointer, slice, map, channel, optional or enum
 | --- | --- |
 | `file.Mapping` | Unmaps its region and has no view. Its `data` slice is valid while the `Mapping` is held. A copy used after the release faults. |
 | `process.Child` | A `process.Child` that was not waited for is killed and reaped. |
+| `process.ChildHandle` | A piped `stdin` closes when `wait_on` or `poll_on` reaps the child. A piped `stdout` or `stderr` closes at the first read that returns `0`. An output that is not read to its end stays open until it is closed or its `Child` is released. |
 | `pipe.Reader` and `pipe.Writer` | A `pipe.Reader` or `pipe.Writer` completes, so a peer never waits on an abandoned end. |
 
 ### Networking

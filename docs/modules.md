@@ -3522,6 +3522,8 @@ The module also has these functions:
 
 An `Exit` is `Exited(code)` or `Signaled(signal)`, and `signal` has the same `Signal` type. `wait_exit_on` waits without reaping, so the process group can still be signalled. `poll_on` does not wait. It returns an `Event`, which is `Ended(exit)`, `Stopped(signal)` or `Continued`, or `none` when nothing changed.
 
+A piped `stdin` closes when `wait_on` or `poll_on` reaps the child. A piped `stdout` or `stderr` closes at the first read that returns `0`. A caller of `start_handle` that stops reading an output before its end closes it, since nothing else does.
+
 ## std/perf
 
 On Windows every call fails with `Unsupported`.
