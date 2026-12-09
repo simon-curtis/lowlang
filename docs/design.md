@@ -186,7 +186,7 @@ Marks a version in the package index as yanked, or with `--undo` as available ag
 
 ### low dev
 
-Runs the program and patches changed functions into it on save. Changing `main`, a type's layout or a function's signature restarts it. The program is a `debug` build, and with none named it is the one `low build` picks. [Hot reload](#hot-reload) describes how.
+Runs the program and patches changed functions into it on save. Changing `main`, a type's layout or a function's signature restarts it. The program is a `debug` build, and with none named it is the one `low build` picks. It fetches the project's dependencies and runs its [build hooks](#build-hooks) as `low run` does. [Hot reload](#hot-reload) describes how.
 
 ### low ir and low asm
 
@@ -2596,7 +2596,7 @@ Every program of the project that is linked for `windows/amd64` carries what `ic
 
 #### Build hooks
 
-`pre_build(program, args)` and `post_build(program, args)` run a program in the project root, with the streams of `low`. They run before and after `low build`, `low run` and `low install` compile the program, in the order declared.
+`pre_build(program, args)` and `post_build(program, args)` run a program in the project root, with the streams of `low`. They run before and after `low build`, `low run` and `low install` compile the program, in the order declared. `low dev` runs them around its first build and not around a reload.
 
 A non-zero exit stops the command with `pre_build <program> exited with status <n>`. `low test` and the other commands run no hooks.
 
