@@ -158,7 +158,7 @@ Builds each named program and places its executable in `LOW_BIN` or `~/.low/bin`
 
 - `--target` names the host. `-c` picks the configuration as for `low build`, and defaults to `release`. `--subsystem` is a usage error.
 - With no program named, it builds `.` when that directory holds `.low` files. Otherwise it builds every program the project declares (see [Projects](#projects)), each named as `low build` names it.
-- An executable that cannot be replaced is first renamed to `<name>.old`, and the next install removes that file. A running executable on Windows, for example, cannot be replaced.
+- An executable that cannot be replaced is first renamed to the first free `<name>.old<n>`, counting from 1. Each install removes the `<name>.old` and `<name>.old<n>` files it can, and leaves any that are still running. A running executable on Windows, for example, cannot be replaced.
 
 ### low update
 
