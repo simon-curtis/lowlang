@@ -975,7 +975,7 @@ print("{line} {row} {full} {first} {copy}")
 
 `a + b` concatenates, and `s += b` appends to a place. A chain such as `a + b + c + d`, with any interpolations inside it, is one operation that allocates the result once.
 
-Appending to a `var` in a loop, as `s += b` or `s = s + b`, costs time in proportion to the bytes appended: the variable keeps spare room after its bytes and grows by doubling. A `str` that is a struct field, a map value, a `mut` parameter or an assigned variable a closure captures is copied whole by each append. Build such a string in a local or a `std/builder` `Builder` and store it once.
+Appending to a `var` in a loop, as `s += b` or `s = s + b`, costs time in proportion to the bytes appended: the variable keeps spare room after its bytes and grows by doubling. A `str` that is a struct field, a map value, a `mut` parameter or an assigned variable a closure captures is copied whole by each append, and `quadratic-append` warns about one in a loop. Build such a string in a local or a `std/builder` `Builder` and store it once.
 
 `==` and `!=` compare contents. `<`, `<=`, `>` and `>=` compare bytes in order, which for UTF-8 is code point order.
 
@@ -2223,6 +2223,7 @@ The ordinary program's diagnostics for ordinary files do not change.
 | `prefer-let` | A `var` that is never assigned or passed as `mut`. |
 | `dropped-result` | A call whose result is neither `void` nor an error, written as a statement. `let _ = f()` drops it on purpose. |
 | `unreachable` | A statement or tail after one that always leaves the block: `return`, `fail`, `break`, `continue` or a call that never returns. |
+| `quadratic-append` | `s += x` or `s = s + x` in a loop on a `str` that the append copies whole: a field, a map value, a `mut` parameter or a variable a closure captures. |
 
 #### Lint: prefer-match
 
@@ -3250,6 +3251,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `private` | error | A private name of another module is used. | `import std/text` then `text.first_in_range("a", 0, 1)` |
 | `propagate-type` | error | `?` passes an error of one enum from a function whose error type is another. | `parse(s)?` in a function declared `! ReadError` |
 | `pub-extern` | error | An `extern` block is marked `pub`. | `pub extern "c" {}` |
+| `quadratic-append` | warning | A loop appends to a `str` that each append copies whole. | `for line in lines { page.text += line }` |
 | `rebound` | error | A binding repeats a name already bound in the same scope. | `let n = 1` then `let n = 2` |
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
 | `redeclared` | error | A name is declared twice in one scope: a type, function, constant, field, variant, parameter or drop. | `fn f() {}` then `fn f() {}` |
