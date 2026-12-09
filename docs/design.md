@@ -975,6 +975,8 @@ print("{line} {row} {full} {first} {copy}")
 
 `a + b` concatenates, and `s += b` appends to a place. A chain such as `a + b + c + d`, with any interpolations inside it, is one operation that allocates the result once.
 
+Appending to a `var` in a loop, as `s += b` or `s = s + b`, costs time in proportion to the bytes appended: the variable keeps spare room after its bytes and grows by doubling. A `str` that is a struct field, a map value, a `mut` parameter or an assigned variable a closure captures is copied whole by each append, and `quadratic-append` warns about one in a loop. Build such a string in a local or a `std/builder` `Builder` and store it once.
+
 `==` and `!=` compare contents. `<`, `<=`, `>` and `>=` compare bytes in order, which for UTF-8 is code point order.
 
 Equality checks the lengths, then the pointers, then compares eight bytes at a time with an overlapping final load.
@@ -2221,6 +2223,7 @@ The ordinary program's diagnostics for ordinary files do not change.
 | `prefer-let` | A `var` that is never assigned or passed as `mut`. |
 | `dropped-result` | A call whose result is neither `void` nor an error, written as a statement. `let _ = f()` drops it on purpose. |
 | `unreachable` | A statement or tail after one that always leaves the block: `return`, `fail`, `break`, `continue` or a call that never returns. |
+| `quadratic-append` | `s += x` or `s = s + x` in a loop on a `str` that the append copies whole: a field, a map value, a `mut` parameter or a variable a closure captures. |
 
 #### Lint: prefer-match
 
@@ -3248,6 +3251,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `private` | error | A private name of another module is used. | `import std/text` then `text.first_in_range("a", 0, 1)` |
 | `propagate-type` | error | `?` passes an error of one enum from a function whose error type is another. | `parse(s)?` in a function declared `! ReadError` |
 | `pub-extern` | error | An `extern` block is marked `pub`. | `pub extern "c" {}` |
+| `quadratic-append` | warning | A loop appends to a `str` that each append copies whole. | `for line in lines { page.text += line }` |
 | `rebound` | error | A binding repeats a name already bound in the same scope. | `let n = 1` then `let n = 2` |
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
 | `redeclared` | error | A name is declared twice in one scope: a type, function, constant, field, variant, parameter or drop. | `fn f() {}` then `fn f() {}` |
@@ -9453,6 +9457,7 @@ The derivations are generated as source:
   - A concatenation chain and an interpolation, including interpolations and chains nested inside either, are flattened into one list of pieces. Adjacent literal pieces merge.
   - Every piece is evaluated first, in order. The result buffer is allocated once with the grow routine. Its size is the sum of the literal bytes, the lengths of the `str` pieces and the widest rendering of each number (20 for an integer, 25 for a float, 5 for a `bool`). No rendering exceeds that width. The longest float is a negative value with exponent -6 and 17 significant digits, `-0.0000012345678901234567`.
   - A chain with no number pieces copies each piece with `rt_memmove` at a running offset. With number pieces, the buffer lives in a frame slot. `str` pieces are copied at its length, and numbers go through the prelude's `__append_*`.
+  - A `var` `str` local that no closure captures and nothing passes as `mut` is two SSA words and a third for its capacity. `s += x` and `s = s + x` evaluate the pieces of `x`, then write them at the length when the capacity holds them, and otherwise copy the string with the grow routine first, to a buffer of the needed size plus the capacity. So the first append to a variable allocates exactly, and a variable that keeps appending at least doubles its room each time it grows. The capacity is the room of a buffer that this variable's own append allocated; every other store to the variable sets it to 0, so the next append copies. Only the variable writes past its length and no other `str` covers those bytes, so a copy of the variable, a slice of it and a value read from it keep their contents. With number pieces the three words pass through a frame slot to the prelude's `__append_*`. `s = s + x` is such an append when no piece of `x` assigns `s`.
   - A piece with a width adds the width's size to the estimate. It is appended into the buffer and then padded in place by `__align`. `__align` counts code points from the byte offset where the piece started. A literal piece with a width is kept as a piece rather than merged into the text around it.
   - A piece with a format calls `__append_decimal` (`d`), `__append_radix` (`x`, `X`, `b`, which masks a signed value to its type's width), or `__append_int_layout` or `__append_float_layout` (`f`, `e`, `n` and pictures). The call passes the format's digits, decimals, grouping and mode as constants. An `f32` is widened to `f64` first, which is exact.
   - A piece with a format or a derived rendering can write more than its estimate. A composition containing one appends its literal and `str` pieces with `__append_str`, which grows the buffer when needed, instead of copying at a running offset.
