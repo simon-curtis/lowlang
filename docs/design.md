@@ -3784,7 +3784,7 @@ An owner keeps the resource's name (`file.File`, `net.Conn`, `net.Listener`, `ne
 
 A view is named `<Owner>Handle`: `FileHandle`, `ConnHandle`, `ListenerHandle`, `SocketHandle`, `SessionHandle`, `ChildHandle`, `RegistrationHandle`, `ReaderHandle`, `WriterHandle`, `DatabaseHandle`, `ConnectionHandle`, `BrowserHandle` and `SdkHandle`. `SocketHandle` names the view in both `net` and `websocket`.
 
-A view is a copyable struct, or a pointer to the shared state when that state is mutable, so closures capture it, slices, channels, optionals and pointer-held structs store it, and `spawn` takes it. A view never closes anything on its own.
+A view is a copyable struct, or a pointer to the shared state when that state is mutable, so closures capture it, slices, channels, optionals and pointer-held structs store it, and `spawn` takes it. A view closes nothing on its own, except the pipes of a `process.ChildHandle`, which close when nothing more can pass through them.
 
 #### Owner and view operations
 
@@ -3823,6 +3823,7 @@ A droppable cannot be stored in a pointer, slice, map, channel, optional or enum
 | --- | --- |
 | `file.Mapping` | Unmaps its region and has no view. Its `data` slice is valid while the `Mapping` is held. A copy used after the release faults. |
 | `process.Child` | A `process.Child` that was not waited for is killed and reaped. |
+| `process.ChildHandle` | A piped `stdin` closes when `wait_on` or `poll_on` reaps the child. A piped `stdout` or `stderr` closes at the first read that returns `0`. An output that is not read to its end stays open until it is closed or its `Child` is released. |
 | `pipe.Reader` and `pipe.Writer` | A `pipe.Reader` or `pipe.Writer` completes, so a peer never waits on an abandoned end. |
 
 ### Networking
