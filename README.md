@@ -34,6 +34,12 @@ fn main() {
 
 [low.simoncurtis.dev](https://low.simoncurtis.dev) has the overview and documentation. [docs/design.md](docs/design.md) is the full reference: syntax, standard library and compiler. The roadmap is the GitHub issues labelled `roadmap`, shown on the site's [roadmap page](https://low.simoncurtis.dev/docs/roadmap.html).
 
+[skills/low-style](skills/low-style/SKILL.md) is a skill for coding agents. It teaches them the language and how to find a standard library function with `low doc`.
+
+```sh
+npx skills add simon-curtis/lowlang
+```
+
 ## Usage
 
 `low` is written in Low. Building it from source needs a Linux host with `curl` and `sha256sum`: `./bootstrap.sh` builds the compiler with a published release and writes it to `./low`, or to the path given as its first argument. Compiling, linking and `low dev` need only the `low` binary.
