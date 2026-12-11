@@ -1542,11 +1542,11 @@ The result is a `T?` for a `value` of type `T` or `T?`, so `find(xs, 7) when xs.
 
 #### when with else
 
-`value when cond else fallback` gives `value` when `cond` is true and `fallback` otherwise, as `(value when cond) ?? fallback` does.
+`value when cond else fallback` gives `value` when `cond` is true and `fallback` otherwise, as `if cond { value } else { fallback }` does. A `value` that is a `none` gives `none`.
 
 - `fallback` is checked against the type of `value`, so `spans(tab) when ready else []` is a slice of the type `spans` returns, and an empty `[]` or `[:]` as `value` takes the type of `fallback`.
-- `fallback` is evaluated only when `cond` is false or `value` is a `none`.
-- `fallback` may be a `T?`, which makes the result a `T?`. It may leave, as in `let n = next() when more else break`.
+- `fallback` is evaluated only when `cond` is false.
+- Either side may be a `T?` where the other is a `T`, which makes the result a `T?`. `fallback` may leave, as in `let n = next() when more else break`.
 - `else` binds as loosely as `when`, and a second `when` in `fallback` needs parentheses.
 
 #### Optional types
