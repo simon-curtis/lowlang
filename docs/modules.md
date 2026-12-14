@@ -3990,6 +3990,26 @@ These assertions render values of any type:
 
 The ten checks from `equal` to `close_to` record a failure and return nothing, so you write each one as a statement. The module also has `table` and `table_of`.
 
+`allocations` calls a function and returns the objects and bytes that the calling green thread allocated while it ran. It counts the garbage-collected heap and regions apart. `allocates` fails the test when the heap count differs from the one you name:
+
+```
+fn test_step_allocates_nothing(t: *testing.T) {
+    let m = machine()
+    testing.allocates(t, 0, fn() step(m))
+}
+```
+
+| Allocation | Counted |
+| --- | --- |
+| A `new`, the growth of a slice or map, a string, an interpolation or a closure environment in the call | Yes |
+| The same in a function that the call reaches | Yes |
+| The environment of the closure you pass | No. It is allocated before the call. |
+| An allocation in a green thread that the call spawns | No |
+| An allocation in another green thread that runs at the same time | No |
+| A green thread's stack, and memory that C allocates | No |
+
+The compiler removes an allocation whose result nothing reads. A release build can therefore count fewer allocations than a debug build, and a test must use what its body builds. A call that is watched allocates each small heap object more slowly, so do not time it.
+
 `run` and `run_with` run each test on its own green thread with a timeout. `-run` filters the tests and `-v` prints each test. `run` exits with status 1 when a test fails. `run_with` returns the number of failed tests and does not exit. A `Settings.timeout_ms` of `0` sets no limit, for a parent process that enforces the timeout. A generated list fills the `file` and `line` that `Test` carries for its function.
 
 | Flag | Effect |

@@ -160,6 +160,9 @@
 	.set G_LIMIT, 96
 	.set G_REGION, 112
 	.set G_OSERR, 120
+	.set G_ALLOC_WATCH, 128
+	.set G_ALLOC_HEAP, 136
+	.set G_ALLOC_REGION, 152
 
 	.set REGION_SHIFT, 16
 	.set REGION_BITS, 36

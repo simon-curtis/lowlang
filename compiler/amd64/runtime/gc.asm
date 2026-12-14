@@ -529,6 +529,11 @@ rt_region_advance:
 	ret
 
 rt_region_alloc:
+	cmp qword ptr [rax+G_ALLOC_WATCH], 0
+	je rt_region_alloc_uncounted
+	inc qword ptr [rax+G_ALLOC_REGION]
+	add [rax+G_ALLOC_REGION+8], rdi
+rt_region_alloc_uncounted:
 	mov rcx, [rax+G_REGION]
 	lea rdx, [rdi+1]
 	shl rdx, 3
@@ -686,7 +691,10 @@ rt_region_leave:
 	mov rcx, [rdi+R_PARENT]
 	mov [rax+G_REGION], rcx
 	test rcx, rcx
-	jz rt_alloc_unhold
+	jnz 1f
+	cmp qword ptr [rax+G_ALLOC_WATCH], 0
+	je rt_alloc_unhold
+1:
 	ret
 
 	.globl rt_region_suspend
@@ -696,6 +704,8 @@ rt_region_suspend:
 	test rax, rax
 	jz 1f
 	mov qword ptr [rcx+G_REGION], 0
+	cmp qword ptr [rcx+G_ALLOC_WATCH], 0
+	jne 1f
 	push rax
 	call rt_alloc_unhold
 	pop rax
