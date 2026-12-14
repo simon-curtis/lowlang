@@ -450,15 +450,12 @@ rt_memmove:
 	call rt_alloc_small
 	jmp 2f
 1:
+	mov rax, rcx
 	cmp qword ptr [rcx+G_REGION], 0
 	jne 3f
-	call rt_heap_acquire
-	call rt_alloc_body
-	mov qword ptr [rip+rt_heap_lock], 0
-	call rt_zero_payload
+	call rt_alloc_large
 	jmp 2f
 3:
-	mov rax, rcx
 	call rt_region_alloc
 2:
 	mov rdi, rax
@@ -1383,6 +1380,11 @@ rt_alloc:
 	cmp qword ptr [rax+G_REGION], 0
 	jne rt_region_alloc
 rt_alloc_large:
+	cmp qword ptr [rax+G_ALLOC_WATCH], 0
+	je rt_alloc_large_uncounted
+	inc qword ptr [rax+G_ALLOC_HEAP]
+	add [rax+G_ALLOC_HEAP+8], rdi
+rt_alloc_large_uncounted:
 	push rsi
 	call rt_heap_acquire
 	pop rsi
@@ -1447,8 +1449,11 @@ rt_alloc_bump:
 	TLS_GET rax, TLS_G
 	cmp qword ptr [rax+G_REGION], 0
 	jne rt_region_alloc
+	cmp qword ptr [rax+G_ALLOC_WATCH], 0
+	jne 9f
 	cmp byte ptr [rip+rt_gc_mode], GC_EVERY
 	jne 8f
+9:
 	lea rdi, [rdx-1]
 	jmp rt_alloc_large
 8:

@@ -408,6 +408,30 @@ rt_set_os_error:
 	mov [rax+G_OSERR], rdi
 	ret
 
+	.globl rt_alloc_watch
+rt_alloc_watch:
+	TLS_GET rcx, TLS_G
+	mov rax, [rcx+G_ALLOC_WATCH]
+	mov [rcx+G_ALLOC_WATCH], rdi
+	push rax
+	test rdi, rdi
+	jnz 1f
+	cmp qword ptr [rcx+G_REGION], 0
+	jne 2f
+	call rt_alloc_unhold
+	jmp 2f
+1:
+	call rt_alloc_hold
+2:
+	pop rax
+	ret
+
+	.globl rt_alloc_stat
+rt_alloc_stat:
+	TLS_GET rax, TLS_G
+	mov rax, [rax+G_ALLOC_HEAP+8*rdi]
+	ret
+
 	.globl rt_lock_thread
 rt_lock_thread:
 	TLS_GET rax, TLS_G
@@ -1025,6 +1049,7 @@ rt_spawn_start:
 	mov qword ptr [rbx+G_LOCKEDM], 0
 	mov qword ptr [rbx+G_REGION], 0
 	mov qword ptr [rbx+G_OSERR], 0
+	mov qword ptr [rbx+G_ALLOC_WATCH], 0
 	TLS_GET rax, TLS_G
 	test rax, rax
 	jz 1f
@@ -1081,6 +1106,7 @@ rt_spawn_main:
 	mov qword ptr [rbx+G_CTX], 0
 	mov qword ptr [rbx+G_REGION], 0
 	mov qword ptr [rbx+G_OSERR], 0
+	mov qword ptr [rbx+G_ALLOC_WATCH], 0
 	mov qword ptr [rbx+G_STATUS], G_RUNNABLE
 	mov rdi, rbx
 	call rt_gq_put
@@ -1181,6 +1207,8 @@ rt_set_blocked:
 
 rt_resume:
 	cmp qword ptr [rdi+G_REGION], 0
+	jne 1f
+	cmp qword ptr [rdi+G_ALLOC_WATCH], 0
 	jne 1f
 	call rt_alloc_unhold
 	jmp 2f
