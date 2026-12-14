@@ -1,4 +1,3 @@
-import std/builder
 import std/slices
 import types
 
@@ -29,13 +28,17 @@ struct Optimizer {
     pub ws: *Workspace
     pub u: *types.Universe
     pub doms: *Dominators
-    reps: [str: *Value] = [:]
-    pub added: []str = []
+    buckets: []i64 = []
+    mask: u64 = 0
+    vals: []*Value = []
+    hashes: []u64 = []
+    next: []i64 = []
     facts: []Fact = []
     pub out: []*Value = []
     nonneg: [i64: i64] = [:]
     pub defs: []Definition = []
     visiting: [i64: bool] = [:]
+    forwarded: bool = false
 }
 
 struct Definition {
@@ -43,13 +46,20 @@ struct Definition {
 }
 
 fn new_optimizer(f: *Func, ws: *Workspace, u: *types.Universe, doms: *Dominators) -> *Optimizer {
-    new(Optimizer { func: f, ws, u, doms, defs: repeated(f.values + 1, Definition {}) })
+    var cap = 64
+    let want = f.values * 2
+    for cap < want {
+        cap = cap << 1
+    }
+    new(Optimizer { func: f, ws, u, doms, buckets: repeated(cap, -1), mask: u64(cap - 1), defs: repeated(f.values + 1, Definition {}) })
 }
 
 fn optimize(s: *Ssa, doms: *Dominators) {
     let o = new_optimizer(s.func, s.ws, s.u, doms)
     visit(o, 0)
-    resolve_blocks(s)
+    if o.forwarded {
+        resolve_blocks(s)
+    }
 }
 
 struct VisitFrame {
@@ -79,7 +89,7 @@ fn visit(o: *Optimizer, root: i64) {
 
 fn enter_node(o: *Optimizer, i: i64) -> VisitFrame {
     let b = o.doms.nodes[i]
-    let mark = o.added.len
+    let mark = o.vals.len
     var has_edge = false
     match edge_fact(o, b) {
         some(f) => {
@@ -88,46 +98,158 @@ fn enter_node(o: *Optimizer, i: i64) -> VisitFrame {
         }
         none => {}
     }
-    o.out = []
+    o.out.truncate(0)
     optimize_block(o, b)
-    b.values = o.out
     VisitFrame { node: i, mark, has_edge }
 }
 
 fn leave_node(o: *Optimizer, f: VisitFrame) {
-    for key in o.added[f.mark..] {
-        o.reps.delete(key)
+    var i = o.vals.len
+    for i > f.mark {
+        i -= 1
+        let slot = i64(o.hashes[i] & o.mask)
+        o.buckets[slot] = o.next[i]
     }
-    o.added.truncate(f.mark)
+    o.vals.truncate(f.mark)
+    o.hashes.truncate(f.mark)
+    o.next.truncate(f.mark)
     if f.has_edge {
         o.facts.truncate(o.facts.len - 1)
     }
 }
 
 fn optimize_block(o: *Optimizer, b: *Block) {
-    for v in b.values {
+    var kept = 0
+    var spilled = false
+    var rebuilt: []*Value = []
+    for idx, v in b.values {
         define(o, v)
         for i, a in v.args {
-            v.args[i] = resolve(a)
+            if a.forward != none {
+                v.args[i] = resolve(a)
+            }
         }
         if v.op == OpCheck {
-            check(o, v)
+            if check(o, v) {
+                if spilled {
+                    rebuilt.push(v)
+                } else {
+                    if kept != idx {
+                        b.values[kept] = v
+                    }
+                    kept += 1
+                }
+            }
             continue
         }
         fold(o, v)
+        if o.out.len > 0 {
+            if !spilled {
+                rebuilt = slices.clone(b.values[..kept])
+                spilled = true
+            }
+            for e in o.out {
+                rebuilt.push(e)
+            }
+            o.out.truncate(0)
+        }
         if v.forward != none {
+            o.forwarded = true
             continue
         }
         if cse_op(v.op) && merge(o, v) {
+            o.forwarded = true
             continue
         }
-        o.out.push(v)
+        if spilled {
+            rebuilt.push(v)
+        } else {
+            if kept != idx {
+                b.values[kept] = v
+            }
+            kept += 1
+        }
+    }
+    if spilled {
+        b.values = rebuilt
+    } else {
+        b.values.truncate(kept)
     }
 }
 
+fn mix(h: u64, x: i64) -> u64 {
+    (h ^ u64(x)) * 1099511628211
+}
+
+fn mix_operand(h: u64, a: Operand) -> u64 {
+    if a.konst {
+        return mix(mix(mix(h, 1), a.n), a.bits)
+    }
+    mix(h, a.id)
+}
+
+fn cse_hash(v: *Value) -> u64 {
+    var h: u64 = 14695981039346656037
+    h = mix(h, v.op.index)
+    h = mix(h, v.aux)
+    if v.str.len > 0 {
+        h = mix(h, v.str.len)
+        for i in 0..v.str.len {
+            h = (h ^ u64(v.str[i])) * 1099511628211
+        }
+    }
+    match v.target {
+        some(t) => { h = mix(h, t.id + 1) }
+        none => {}
+    }
+    h = mix(h, type_id(v.type))
+    h = mix(h, type_id(v.from))
+    if v.args.len > 0 {
+        h = mix_operand(h, ref(v.args[0]))
+    }
+    if v.args.len > 1 {
+        h = mix_operand(h, ref(v.args[1]))
+    }
+    h ^ (h >> 32)
+}
+
+fn same_cse_value(x: *Value, y: *Value) -> bool {
+    if x.op != y.op || x.aux != y.aux || x.target != y.target || x.type != y.type || x.from != y.from || x.str != y.str {
+        return false
+    }
+    let xa = if x.args.len > 0 { ref(x.args[0]) } else { Operand {} }
+    let ya = if y.args.len > 0 { ref(y.args[0]) } else { Operand {} }
+    if !same_operand(xa, ya) {
+        return false
+    }
+    let xb = if x.args.len > 1 { ref(x.args[1]) } else { Operand {} }
+    let yb = if y.args.len > 1 { ref(y.args[1]) } else { Operand {} }
+    same_operand(xb, yb)
+}
+
+fn lookup_cse(o: *Optimizer, v: *Value, h: u64) -> *Value? {
+    var idx = o.buckets[i64(h & o.mask)]
+    for idx >= 0 {
+        if o.hashes[idx] == h && same_cse_value(o.vals[idx], v) {
+            return o.vals[idx]
+        }
+        idx = o.next[idx]
+    }
+    none
+}
+
+fn insert_cse(o: *Optimizer, v: *Value, h: u64) {
+    let slot = i64(h & o.mask)
+    let idx = o.vals.len
+    o.vals.push(v)
+    o.hashes.push(h)
+    o.next.push(o.buckets[slot])
+    o.buckets[slot] = idx
+}
+
 fn merge(o: *Optimizer, v: *Value) -> bool {
-    let key = key_of(o, v)
-    match o.reps[key] {
+    let h = cse_hash(v)
+    match lookup_cse(o, v, h) {
         some(rep) => {
             rep.scalar = rep.scalar && v.scalar
             v.forward = rep
@@ -135,26 +257,23 @@ fn merge(o: *Optimizer, v: *Value) -> bool {
         }
         none => {}
     }
-    o.reps[key] = v
-    o.added.push(key)
+    insert_cse(o, v, h)
     false
 }
 
-fn check(o: *Optimizer, v: *Value) {
-    if checked(o, v) || in_range(o, v.args[0], v.args[1], v.block) {
-        return
+fn check(o: *Optimizer, v: *Value) -> bool {
+    var h = cse_hash(v)
+    if lookup_cse(o, v, h) != none || in_range(o, v.args[0], v.args[1], v.block) {
+        return false
     }
-    if tighten(o, v) && checked(o, v) {
-        return
+    if tighten(o, v) {
+        h = cse_hash(v)
+        if lookup_cse(o, v, h) != none {
+            return false
+        }
     }
-    let key = key_of(o, v)
-    o.reps[key] = v
-    o.added.push(key)
-    o.out.push(v)
-}
-
-fn checked(o: *Optimizer, v: *Value) -> bool {
-    o.reps[key_of(o, v)] != none
+    insert_cse(o, v, h)
+    true
 }
 
 fn tighten(o: *Optimizer, c: *Value) -> bool {
@@ -175,69 +294,11 @@ fn ref(v: *Value) -> Operand {
     Operand { id: v.id }
 }
 
-fn put_word(mut k: builder.Builder, n: i64) {
-    var rest = u64(n)
-    for rest >= 128 {
-        k.write_byte(u8(rest & 127) | 128)
-        rest = rest >> 7
-    }
-    k.write_byte(u8(rest))
-}
-
-fn put_operand(mut k: builder.Builder, a: Operand) {
-    if a.konst {
-        put_word(mut k, 1)
-        put_word(mut k, a.n)
-        put_word(mut k, a.bits)
-        return
-    }
-    put_word(mut k, 0)
-    put_word(mut k, a.id)
-}
-
 fn type_id(t: *types.Type?) -> i64 {
     match t {
         some(inner) => inner.id
         none => 0
     }
-}
-
-fn func_number(ws: *Workspace, f: *Func?) -> i64 {
-    match f {
-        some(target) => {
-            match ws.func_ids[target] {
-                some(id) => id
-                none => {
-                    let id = ws.func_ids.len + 1
-                    ws.func_ids[target] = id
-                    id
-                }
-            }
-        }
-        none => 0
-    }
-}
-
-fn key_of(o: *Optimizer, v: *Value) -> str {
-    var a = Operand {}
-    var b = Operand {}
-    if v.args.len > 0 {
-        a = ref(v.args[0])
-    }
-    if v.args.len > 1 {
-        b = ref(v.args[1])
-    }
-    var k = builder.with_capacity(32 + v.str.len)
-    put_word(mut k, v.op.index)
-    put_word(mut k, v.aux)
-    put_word(mut k, v.str.len)
-    k.write(v.str)
-    put_word(mut k, func_number(o.ws, v.target))
-    put_word(mut k, type_id(v.type))
-    put_word(mut k, type_id(v.from))
-    put_operand(mut k, a)
-    put_operand(mut k, b)
-    k.to_str()
 }
 
 fn edge_fact(o: *Optimizer, b: *Block) -> Fact? {

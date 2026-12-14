@@ -65,8 +65,16 @@ struct Assembled {
 
 fn instruction(a: *Assembler, name: str) ! Error {
     let s = a.sc
+    if name == "mov" && !a.disp32 && exec(a.cur) {
+        a.ops.truncate(0)
+        if a.plain_operands(rest(s)) && a.emit_direct_move() {
+            s.pos = s.text.len
+            end_statement(a)
+            return
+        }
+    }
     let line = s.text[s.pos - name.len..]
-    if !a.disp32 && exec(a.cur) {
+    if !a.disp32 && exec(a.cur) && a.assembled.len > 0 {
         match a.assembled[line] {
             some(known) => {
                 s.pos = s.text.len
@@ -93,9 +101,9 @@ fn instruction(a: *Assembler, name: str) ! Error {
     }
     a.ops.truncate(0)
     var plain = false
-    if prefix == 0 && mnemonic == "mov" && a.plain_operands(rest(s)) {
+    if prefix == 0 && a.plain_operands(rest(s)) {
         s.pos = s.text.len
-        plain = true
+        plain = mnemonic == "mov"
     } else if !at_end(s) {
         for {
             if a.ops.len == max_operands {
@@ -138,6 +146,94 @@ fn instruction(a: *Assembler, name: str) ! Error {
         none => {}
     }
     end_statement(a)
+}
+
+fn emit_direct_move(a: *Assembler) -> bool {
+    if a.ops.len != 2 {
+        return false
+    }
+    let dst = a.ops[0]
+    let src = a.ops[1]
+    if dst.kind == OpReg && src.kind == OpReg {
+        if reg_class(dst.reg) != class_gp64 || reg_class(src.reg) != class_gp64 {
+            return false
+        }
+        let d = reg_num(dst.reg)
+        let r = reg_num(src.reg)
+        let b = a.cur
+        let padding = add_plain_prefix_padding(a)
+        b.sec.data.push(u8(0x48 | ((r >> 3) << 2) | (d >> 3)))
+        b.sec.data.push(0x89)
+        b.sec.data.push(u8(0xC0 | ((r & 7) << 3) | (d & 7)))
+        if padding != no_link {
+            reserve_plain_prefix_room(b, padding, 3)
+        }
+        return true
+    }
+    if dst.kind == OpReg && src.kind == OpMem {
+        return emit_direct_memory_move(a, 0x8B, dst.reg, src)
+    }
+    if dst.kind == OpMem && src.kind == OpReg {
+        return emit_direct_memory_move(a, 0x89, src.reg, dst)
+    }
+    false
+}
+
+fn emit_direct_memory_move(a: *Assembler, opcode: u8, reg: i64, m: Operand) -> bool {
+    let disp = m.value.add
+    if m.size != 8 || reg_class(reg) != class_gp64 || disp < -2147483648 || disp > 2147483647 {
+        return false
+    }
+    let r = reg_num(reg)
+    let base = reg_num(m.base)
+    var width = 4
+    if disp == 0 && (base & 7) != 5 {
+        width = 0
+    } else if disp >= -128 && disp <= 127 {
+        width = 1
+    }
+    let mode = match width {
+        0 => 0x00
+        1 => 0x40
+        _ => 0x80
+    }
+    let b = a.cur
+    let padding = add_plain_prefix_padding(a)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | ((r >> 3) << 2) | (base >> 3)))
+    b.sec.data.push(opcode)
+    b.sec.data.push(u8(mode | ((r & 7) << 3) | (base & 7)))
+    if (base & 7) == 4 {
+        b.sec.data.push(0x24)
+    }
+    if width == 1 {
+        b.sec.data.push(u8(disp))
+    } else if width == 4 {
+        b.sec.data.push(u8(disp))
+        b.sec.data.push(u8(disp >> 8))
+        b.sec.data.push(u8(disp >> 16))
+        b.sec.data.push(u8(disp >> 24))
+    }
+    if padding != no_link {
+        reserve_plain_prefix_room(b, padding, b.sec.data.len - before)
+    }
+    true
+}
+
+fn add_plain_prefix_padding(a: *Assembler) -> i64 {
+    let b = a.cur
+    if !a.opts.align_branches || b.last != Other {
+        return no_link
+    }
+    add_pad(b, Prefix, 0, prefix_padding_max)
+}
+
+fn reserve_plain_prefix_room(b: *SecBuilder, k: i64, size: i64) {
+    let st = pad_of(b, b.frags[k])
+    let room = max_instruction_length - size
+    let limit = if prefix_padding_max < room { prefix_padding_max } else { room }
+    st.max_bytes = if limit > 1 { limit - 1 } else { 0 }
+    st.default_prefix = cs_prefix
 }
 
 fn direct_move(a: *Assembler) -> *Assembled? {
@@ -235,6 +331,36 @@ fn plain_operand(a: *Assembler, text: str, mut at: i64) -> Operand? {
         }
         return Operand { kind: OpImm, value: Value { add: value } }
     }
+    if at < text.len && text[at] == '[' {
+        at += 1
+        let base = lookup_reg(a, plain_word(text, mut at))
+        if base == reg_none || reg_class(base) != class_gp64 || at >= text.len {
+            at = start
+            return none
+        }
+        var value = 0
+        if text[at] == '+' || text[at] == '-' {
+            let negative = text[at] == '-'
+            at += 1
+            if at >= text.len || !is_digit(text[at]) {
+                at = start
+                return none
+            }
+            value = plain_decimal(text, mut at) ?? {
+                at = start
+                return none
+            }
+            if negative {
+                value = -value
+            }
+        }
+        if at >= text.len || text[at] != ']' {
+            at = start
+            return none
+        }
+        at += 1
+        return Operand { kind: OpMem, size: 0, seg: reg_none, base, scale: 1, value: Value { add: value } }
+    }
     let word = plain_word(text, mut at)
     if word == "" {
         return none
@@ -279,11 +405,14 @@ fn plain_operand(a: *Assembler, text: str, mut at: i64) -> Operand? {
 }
 
 fn plain_word(text: str, mut at: i64) -> str {
+    let n = text.len
     let start = at
-    for at < text.len && is_ident_char(text[at]) {
-        at += 1
+    var pos = start
+    for pos < n && is_ident_char(text[pos]) {
+        pos += 1
     }
-    text[start..at]
+    at = pos
+    text[start..pos]
 }
 
 fn plain_decimal(text: str, mut at: i64) -> i64? {

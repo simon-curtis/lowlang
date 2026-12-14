@@ -1,0 +1,604 @@
+import std/math
+
+pub struct ChunkBuilder {
+    a: *Assembler
+    after_data: bool
+    failure: Error? = none
+}
+
+pub fn begin_chunk(env: *Env, after_data: bool) -> *ChunkBuilder {
+    let a = new_assembler(env)
+    a.chunk = true
+    if after_data {
+        a.cur.last = Directive
+    }
+    new(ChunkBuilder { a, after_data })
+}
+
+pub fn end_chunk(cb: *ChunkBuilder, wanted: []str) -> Chunk ! Error {
+    match cb.failure {
+        some(e) => fail e
+        none => {}
+    }
+    let a = cb.a
+    finish(a)?
+    let b = chunk_section(a)?
+    check_pinned(a, b)?
+    chunk_of(a, b, wanted, cb.after_data)?
+}
+
+fn record_error(cb: *ChunkBuilder, e: Error) {
+    if cb.failure == none {
+        cb.failure = e
+    }
+}
+
+pub fn emit_line(cb: *ChunkBuilder, line: str) {
+    if cb.failure != none {
+        return
+    }
+    cb.a.line += 1
+    process_line(cb.a, line) catch {
+        e => record_error(cb, e)
+    }
+}
+
+pub fn emit_leave_line(cb: *ChunkBuilder, line: str) {
+    if cb.failure != none {
+        return
+    }
+    cb.a.line += 1
+    cb.a.disp32 = true
+    process_line(cb.a, line) catch {
+        e => record_error(cb, e)
+    }
+}
+
+pub fn emit_label(cb: *ChunkBuilder, name: str) {
+    if cb.failure != none {
+        return
+    }
+    cb.a.line += 1
+    define_label(cb.a, name) catch {
+        e => record_error(cb, e)
+    }
+}
+
+pub fn emit_p2align(cb: *ChunkBuilder, power: i64) {
+    if cb.failure != none {
+        return
+    }
+    cb.a.line += 1
+    emit_align(cb.a, power, 0) catch {
+        e => record_error(cb, e)
+    }
+}
+
+pub fn emit_long_diff(cb: *ChunkBuilder, plus: str, minus: str) {
+    if cb.failure != none {
+        return
+    }
+    let a = cb.a
+    a.line += 1
+    mark_constant_data(a)
+    emit_value(a, 4, Value { sym: plus, neg: minus }) catch {
+        e => record_error(cb, e)
+    }
+}
+
+fn add_direct_padding(a: *Assembler, fusion_kind: i64) -> i64 {
+    let b = a.cur
+    if !a.opts.align_branches || b.last != Other {
+        return no_link
+    }
+    if fusion_kind != fuse_none {
+        return add_pad(b, Fused, fusion_kind, fused_padding_max)
+    }
+    add_pad(b, Prefix, 0, prefix_padding_max)
+}
+
+fn finish_direct_padding(b: *SecBuilder, k: i64, size: i64, prefixes: i64) {
+    if k == no_link {
+        return
+    }
+    let f = b.frags[k]
+    let st = pad_of(b, f)
+    let room = max_instruction_length - size
+    let limit = math.min(prefix_padding_max, room)
+    match f.kind {
+        Prefix => {
+            st.max_bytes = if limit > prefixes { limit - prefixes } else { 0 }
+        }
+        _ => {
+            if limit > prefixes {
+                st.max_prefix = limit - prefixes
+            }
+        }
+    }
+    st.default_prefix = cs_prefix
+}
+
+fn emit_modrm_mem(b: *SecBuilder, reg: i64, base: i64, disp: i64) {
+    var width = 4
+    if disp == 0 && (base & 7) != 5 {
+        width = 0
+    } else if disp >= -128 && disp <= 127 {
+        width = 1
+    }
+    let mode = match width {
+        0 => 0x00
+        1 => 0x40
+        _ => 0x80
+    }
+    b.sec.data.push(u8(mode | ((reg & 7) << 3) | (base & 7)))
+    if (base & 7) == 4 {
+        b.sec.data.push(0x24)
+    }
+    if width == 1 {
+        b.sec.data.push(u8(disp))
+    } else if width == 4 {
+        b.sec.data.push(u8(disp))
+        b.sec.data.push(u8(disp >> 8))
+        b.sec.data.push(u8(disp >> 16))
+        b.sec.data.push(u8(disp >> 24))
+    }
+}
+
+fn push_le32(b: *SecBuilder, v: i64) {
+    b.sec.data.push(u8(v))
+    b.sec.data.push(u8(v >> 8))
+    b.sec.data.push(u8(v >> 16))
+    b.sec.data.push(u8(v >> 24))
+}
+
+fn push_le64(b: *SecBuilder, v: i64) {
+    push_le32(b, v)
+    push_le32(b, v >> 32)
+}
+
+fn fits_i32(v: i64) -> bool {
+    v >= -2147483648 && v <= 2147483647
+}
+
+pub fn emit_mov_rr(cb: *ChunkBuilder, dst: i64, src: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    b.sec.data.push(u8(0x48 | ((src >> 3) << 2) | (dst >> 3)))
+    b.sec.data.push(0x89)
+    b.sec.data.push(u8(0xC0 | ((src & 7) << 3) | (dst & 7)))
+    finish_direct_padding(b, padding, 3, 1)
+    end_statement(a)
+}
+
+pub fn emit_mov_rm(cb: *ChunkBuilder, dst: i64, base: i64, disp: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | ((dst >> 3) << 2) | (base >> 3)))
+    b.sec.data.push(0x8B)
+    emit_modrm_mem(b, dst, base, disp)
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_mov_mr(cb: *ChunkBuilder, base: i64, disp: i64, src: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | ((src >> 3) << 2) | (base >> 3)))
+    b.sec.data.push(0x89)
+    emit_modrm_mem(b, src, base, disp)
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_mov_ri(cb: *ChunkBuilder, dst: i64, value: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | (dst >> 3)))
+    if fits_i32(value) {
+        b.sec.data.push(0xC7)
+        b.sec.data.push(u8(0xC0 | (dst & 7)))
+        push_le32(b, value)
+    } else {
+        b.sec.data.push(u8(0xB8 + (dst & 7)))
+        push_le64(b, value)
+    }
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_mov_r32i(cb: *ChunkBuilder, dst: i64, value: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    var prefixes = 0
+    if dst >= 8 {
+        b.sec.data.push(0x41)
+        prefixes = 1
+    }
+    b.sec.data.push(u8(0xB8 + (dst & 7)))
+    push_le32(b, value)
+    finish_direct_padding(b, padding, b.sec.data.len - before, prefixes)
+    end_statement(a)
+}
+
+pub fn emit_mov_mi(cb: *ChunkBuilder, base: i64, disp: i64, value: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | (base >> 3)))
+    b.sec.data.push(0xC7)
+    emit_modrm_mem(b, 0, base, disp)
+    push_le32(b, value)
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_xor_r32(cb: *ChunkBuilder, reg: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    var prefixes = 0
+    if reg >= 8 {
+        b.sec.data.push(0x45)
+        prefixes = 1
+    }
+    b.sec.data.push(0x31)
+    b.sec.data.push(u8(0xC0 | ((reg & 7) << 3) | (reg & 7)))
+    finish_direct_padding(b, padding, b.sec.data.len - before, prefixes)
+    end_statement(a)
+}
+
+pub fn emit_test_rr(cb: *ChunkBuilder, reg: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_test_and)
+    b.sec.data.push(u8(0x48 | ((reg >> 3) << 2) | (reg >> 3)))
+    b.sec.data.push(0x85)
+    b.sec.data.push(u8(0xC0 | ((reg & 7) << 3) | (reg & 7)))
+    finish_direct_padding(b, padding, 3, 1)
+    end_statement(a)
+}
+
+pub fn emit_cmp_rr(cb: *ChunkBuilder, dst: i64, src: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_alu_cmp)
+    b.sec.data.push(u8(0x48 | ((src >> 3) << 2) | (dst >> 3)))
+    b.sec.data.push(0x39)
+    b.sec.data.push(u8(0xC0 | ((src & 7) << 3) | (dst & 7)))
+    finish_direct_padding(b, padding, 3, 1)
+    end_statement(a)
+}
+
+pub fn emit_cmp_rm(cb: *ChunkBuilder, dst: i64, base: i64, disp: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_alu_cmp)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | ((dst >> 3) << 2) | (base >> 3)))
+    b.sec.data.push(0x3B)
+    emit_modrm_mem(b, dst, base, disp)
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_cmp_mr(cb: *ChunkBuilder, base: i64, disp: i64, src: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_alu_cmp)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | ((src >> 3) << 2) | (base >> 3)))
+    b.sec.data.push(0x39)
+    emit_modrm_mem(b, src, base, disp)
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_cmp_ri(cb: *ChunkBuilder, reg: i64, imm: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_alu_cmp)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | (reg >> 3)))
+    if imm >= -128 && imm <= 127 {
+        b.sec.data.push(0x83)
+        b.sec.data.push(u8(0xF8 | (reg & 7)))
+        b.sec.data.push(u8(imm))
+    } else if reg == 0 {
+        b.sec.data.push(0x3D)
+        push_le32(b, imm)
+    } else {
+        b.sec.data.push(0x81)
+        b.sec.data.push(u8(0xF8 | (reg & 7)))
+        push_le32(b, imm)
+    }
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_cmp_mi(cb: *ChunkBuilder, base: i64, disp: i64, imm: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | (base >> 3)))
+    if imm >= -128 && imm <= 127 {
+        b.sec.data.push(0x83)
+        emit_modrm_mem(b, 7, base, disp)
+        b.sec.data.push(u8(imm))
+    } else {
+        b.sec.data.push(0x81)
+        emit_modrm_mem(b, 7, base, disp)
+        push_le32(b, imm)
+    }
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_lea_rm(cb: *ChunkBuilder, dst: i64, base: i64, disp: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | ((dst >> 3) << 2) | (base >> 3)))
+    b.sec.data.push(0x8D)
+    emit_modrm_mem(b, dst, base, disp)
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+pub fn emit_lea_rr(cb: *ChunkBuilder, dst: i64, base: i64, index: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | ((dst >> 3) << 2) | ((index >> 3) << 1) | (base >> 3)))
+    b.sec.data.push(0x8D)
+    let mod = if (base & 7) == 5 { 0x40 } else { 0x00 }
+    b.sec.data.push(u8(mod | ((dst & 7) << 3) | 4))
+    b.sec.data.push(u8(((index & 7) << 3) | (base & 7)))
+    if (base & 7) == 5 {
+        b.sec.data.push(0)
+    }
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+}
+
+fn alu_opcode(op: str) -> i64 {
+    match op {
+        "add" => 0x00
+        "or" => 0x08
+        "and" => 0x20
+        "sub" => 0x28
+        "xor" => 0x30
+        "cmp" => 0x38
+        _ => -1
+    }
+}
+
+fn alu_digit(op: str) -> i64 {
+    match op {
+        "add" => 0
+        "or" => 1
+        "and" => 4
+        "sub" => 5
+        "xor" => 6
+        "cmp" => 7
+        _ => -1
+    }
+}
+
+fn alu_fuse(op: str) -> i64 {
+    match op {
+        "add" => fuse_alu_cmp
+        "sub" => fuse_alu_cmp
+        "cmp" => fuse_alu_cmp
+        "and" => fuse_test_and
+        _ => fuse_none
+    }
+}
+
+pub fn emit_alu_rr(cb: *ChunkBuilder, op: str, dst: i64, src: i64) -> bool {
+    let base_op = alu_opcode(op)
+    if base_op < 0 {
+        return false
+    }
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, alu_fuse(op))
+    b.sec.data.push(u8(0x48 | ((src >> 3) << 2) | (dst >> 3)))
+    b.sec.data.push(u8(base_op + 1))
+    b.sec.data.push(u8(0xC0 | ((src & 7) << 3) | (dst & 7)))
+    finish_direct_padding(b, padding, 3, 1)
+    end_statement(a)
+    true
+}
+
+pub fn emit_alu_rm(cb: *ChunkBuilder, op: str, dst: i64, base: i64, disp: i64) -> bool {
+    let base_op = alu_opcode(op)
+    if base_op < 0 {
+        return false
+    }
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, alu_fuse(op))
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | ((dst >> 3) << 2) | (base >> 3)))
+    b.sec.data.push(u8(base_op + 3))
+    emit_modrm_mem(b, dst, base, disp)
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+    true
+}
+
+pub fn emit_alu_ri(cb: *ChunkBuilder, op: str, reg: i64, imm: i64) -> bool {
+    let base_op = alu_opcode(op)
+    let digit = alu_digit(op)
+    if base_op < 0 || !fits_i32(imm) {
+        return false
+    }
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, alu_fuse(op))
+    let before = b.sec.data.len
+    b.sec.data.push(u8(0x48 | (reg >> 3)))
+    if imm >= -128 && imm <= 127 {
+        b.sec.data.push(0x83)
+        b.sec.data.push(u8(0xC0 | (digit << 3) | (reg & 7)))
+        b.sec.data.push(u8(imm))
+    } else if reg == 0 {
+        b.sec.data.push(u8(base_op + 5))
+        push_le32(b, imm)
+    } else {
+        b.sec.data.push(0x81)
+        b.sec.data.push(u8(0xC0 | (digit << 3) | (reg & 7)))
+        push_le32(b, imm)
+    }
+    finish_direct_padding(b, padding, b.sec.data.len - before, 1)
+    end_statement(a)
+    true
+}
+
+pub fn emit_lea_rip(cb: *ChunkBuilder, dst: i64, sym_name: str) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let sym = lookup(a, sym_name)
+    b.sec.data.push(u8(0x48 | ((dst >> 3) << 2)))
+    b.sec.data.push(0x8D)
+    b.sec.data.push(u8(((dst & 7) << 3) | 5))
+    let at = b.sec.data.len
+    push_le32(b, 0)
+    add_fixup(b, TextFixup { at, size: 4, kind: pc32, sym: sym.index, addend: -4, line: a.line })
+    finish_direct_padding(b, padding, 7, 1)
+    end_statement(a)
+}
+
+pub fn emit_ret(cb: *ChunkBuilder) {
+    let a = cb.a
+    a.line += 1
+    a.cur.sec.data.push(0xC3)
+    end_statement(a)
+}
+
+pub fn emit_leave(cb: *ChunkBuilder) {
+    let a = cb.a
+    a.line += 1
+    a.cur.sec.data.push(0xC9)
+    end_statement(a)
+}
+
+pub fn emit_push_r64(cb: *ChunkBuilder, reg: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    var prefixes = 0
+    if reg >= 8 {
+        b.sec.data.push(0x41)
+        prefixes = 1
+    }
+    b.sec.data.push(u8(0x50 + (reg & 7)))
+    finish_direct_padding(b, padding, b.sec.data.len - before, prefixes)
+    end_statement(a)
+}
+
+pub fn emit_pop_r64(cb: *ChunkBuilder, reg: i64) {
+    let a = cb.a
+    a.line += 1
+    let b = a.cur
+    let padding = add_direct_padding(a, fuse_none)
+    let before = b.sec.data.len
+    var prefixes = 0
+    if reg >= 8 {
+        b.sec.data.push(0x41)
+        prefixes = 1
+    }
+    b.sec.data.push(u8(0x58 + (reg & 7)))
+    finish_direct_padding(b, padding, b.sec.data.len - before, prefixes)
+    end_statement(a)
+}
+
+pub fn emit_call_sym(cb: *ChunkBuilder, sym_name: str) {
+    let a = cb.a
+    a.line += 1
+    let sym = lookup(a, sym_name)
+    var kind = pc32
+    if needs_plt(sym) {
+        kind = plt32
+    }
+    let b = a.cur
+    let at = b.sec.data.len
+    b.sec.data.push(u8(op_call_near))
+    push_le32(b, 0)
+    add_fixup(b, TextFixup { at: at + 1, size: 4, kind, sym: sym.index, addend: -4, line: a.line })
+    end_statement(a)
+}
+
+pub fn emit_jmp_sym(cb: *ChunkBuilder, sym_name: str, disp32: bool) {
+    let a = cb.a
+    a.line += 1
+    let sym = lookup(a, sym_name)
+    add_branch_padding(a, op_jmp_short)
+    add_jump(a.cur, op_jmp_short, false, sym, 0, a.line, disp32)
+    end_statement(a)
+}
+
+pub fn emit_jcc_sym(cb: *ChunkBuilder, cond: str, sym_name: str, disp32: bool) {
+    let a = cb.a
+    a.line += 1
+    let code = match cond {
+        "e" => 0x04
+        "z" => 0x04
+        "ne" => 0x05
+        "nz" => 0x05
+        "l" => 0x0C
+        "ge" => 0x0D
+        "le" => 0x0E
+        "g" => 0x0F
+        "b" => 0x02
+        "ae" => 0x03
+        "be" => 0x06
+        "a" => 0x07
+        _ => a.env.jumps["j{cond}"] ?? -1
+    }
+    if code < 0 {
+        record_error(cb, failure(a, "unsupported condition {cond}"))
+        return
+    }
+    let opcode = op_jcc_short + code
+    let sym = lookup(a, sym_name)
+    add_branch_padding(a, opcode)
+    add_jump(a.cur, opcode, true, sym, 0, a.line, disp32)
+    end_statement(a)
+}

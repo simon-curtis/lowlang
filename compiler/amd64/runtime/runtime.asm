@@ -937,11 +937,19 @@ rt_link_chunk:
 	mov rax, rdi
 	sub rax, r8
 	shr rax, PAGE_SHIFT
+	bt qword ptr [r9], rax
+	jc 1f
 	lock bts qword ptr [r9], rax
-	lea rax, [rdi+15]
-	sub rax, r8
-	shr rax, PAGE_SHIFT
-	lock bts qword ptr [r9], rax
+1:
+	lea rcx, [rdi+15]
+	sub rcx, r8
+	shr rcx, PAGE_SHIFT
+	cmp rcx, rax
+	je 6f
+	bt qword ptr [r9], rcx
+	jc 6f
+	lock bts qword ptr [r9], rcx
+6:
 	cmp rsi, BIN_MIN
 	jb 4f
 	xor r10d, r10d
@@ -1484,12 +1492,43 @@ rt_alloc_refill:
 	mov rsi, [rbx+M_ALLOC_END]
 	mov qword ptr [rbx+M_ALLOC_CUR], 0
 	mov qword ptr [rbx+M_ALLOC_END], 0
+	test rdi, rdi
+	jz 10f
+	mov rcx, rsi
+	sub rcx, rdi
+	shr rcx, 3
+	mov rax, [rip+rt_alloc_since]
+	sub rax, rcx
+	jnc 11f
+	xor eax, eax
+11:
+	mov [rip+rt_alloc_since], rax
+10:
 	call rt_alloc_retire
 	mov rax, [rip+rt_alloc_since]
 	cmp rax, [rip+rt_gc_threshold]
 	jb 1f
 	call rt_gc
 1:
+	mov rdi, REFILL_MIN
+	cmp r12, rdi
+	cmova rdi, r12
+	call rt_bin_take
+	test rax, rax
+	jnz 3f
+	mov rdi, 512
+	cmp r12, rdi
+	cmova rdi, r12
+	call rt_bin_take
+	test rax, rax
+	jnz 3f
+	mov rax, [rip+rt_heap_bump]
+	sub rax, [rip+rt_heap_start]
+	shr rax, 3
+	mov rcx, [rip+rt_gc_threshold]
+	shl rcx, 2
+	cmp rax, rcx
+	jbe 7f
 	mov rdi, r12
 	call rt_bin_take
 	test rax, rax

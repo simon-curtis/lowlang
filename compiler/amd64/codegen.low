@@ -3,6 +3,7 @@ import diag
 import ir
 import types
 import std/builder
+import std/io
 import std/math
 import std/slices
 import std/unicode
@@ -31,6 +32,7 @@ struct Generator {
     platform: Platform
     plans: [*ir.CSig: *CPlan] = [:]
     text: builder.Builder = builder.builder()
+    cb: *asm.ChunkBuilder? = none
     chunks: []DataChunk = []
     scope: str = ""
     labels: i64 = 0
@@ -53,13 +55,16 @@ struct Generator {
 struct DataChunk {
     key: str
     text: str
+    path: str = ""
+    chunk: asm.Chunk? = none
     file: bool = false
     literal: bool = false
 }
 
 struct Moved {
-    dst: str = ""
-    src: str = ""
+    has: bool = false
+    dst: Operand = Operand { place: General, text: "" }
+    src: Operand = Operand { place: General, text: "" }
 }
 
 struct Frame {
@@ -262,25 +267,45 @@ pub fn generate_pieces(prog: *ir.Program, platform: Platform, options: asm.Optio
             sites.push(MapRef { symbol: owner, at: block.marks[k], map: m })
         }
     }
+    write_tail(g, prog)
+    for m in g.maps {
+        sites.push(MapRef { symbol: m.label, at: 0, map: m })
+    }
+    var head = builder.builder()
+    g.write_data_head(prog, mut head)
     var pieces: []asm.Piece = []
-    var section = ""
-    for p in g.compose(prog, sites) {
-        match p {
-            Source(text) => {
-                pieces.push(asm.Piece.Text("{section}{text}"))
-                section = ""
-            }
-            Data(table) => {
-                pieces.push(asm.Piece.Block(table_chunk(table)))
-                section = "\t.section .rodata\n"
-            }
-            Functions => {
-                for block in blocks {
-                    pieces.push(asm.Piece.Block(block))
+    pieces.push(asm.Piece.Block(map_table_chunk(sites)))
+    pieces.push(asm.Piece.Text(head.to_str()))
+    pieces.push(asm.Piece.Block(literal_table_chunk(g.chunks)))
+    var other = builder.builder()
+    for c in g.chunks {
+        if c.file || c.literal {
+            continue
+        }
+        match c.chunk {
+            some(ch) => {
+                if other.len() > 0 {
+                    pieces.push(asm.Piece.Text("\t.section .rodata\n{other.to_str()}"))
+                    other = builder.builder()
                 }
+                pieces.push(asm.Piece.Block(ch))
             }
+            none => other.write(c.text)
         }
     }
+    if other.len() > 0 {
+        pieces.push(asm.Piece.Text("\t.section .rodata\n{other.to_str()}"))
+    }
+    for c in g.chunks {
+        if c.file {
+            pieces.push(asm.Piece.File(c.key, 16, c.path))
+        }
+    }
+    pieces.push(asm.Piece.Text("\n\t.text\n"))
+    for block in blocks {
+        pieces.push(asm.Piece.Block(block))
+    }
+    pieces.push(asm.Piece.Text(g.text.to_str()))
     Pieces { staged, pieces }
 }
 
@@ -350,39 +375,38 @@ fn build_parts(prog: *ir.Program, platform: Platform, env: *asm.Env, jobs: ir.Ru
         var after_data = false
         for i in span.start..span.start + span.len {
             let f = funcs[i]
-            let b = region { build_one(prog, f, platform, env, after_data, i == span.start) }
+            let b = region { build_direct(prog, f, platform, env, after_data) }
             after_data = b.assembled.chunk.ends_data
             built[i] = b
-            f.body = ir.Body {}
+            if i != span.start {
+                f.body = ir.Body {}
+            }
         }
     })
     for span in spans {
         if span.start > 0 && built[span.start - 1].assembled.chunk.ends_data {
-            built[span.start].assembled = assemble_part(env, built[span.start].part, true)
+            let b = region { build_direct(prog, funcs[span.start], platform, env, true) }
+            built[span.start] = b
         }
-        built[span.start].part.text = ""
+        funcs[span.start].body = ir.Body {}
     }
     built
 }
 
-fn build_one(prog: *ir.Program, f: *ir.Func, platform: Platform, env: *asm.Env, after_data: bool, keep_text: bool) -> Built {
-    var part = region { emit_part(prog, f, platform, none) }
-    let assembled = region { assemble_part(env, part, after_data) }
-    if !keep_text {
-        part.text = ""
-    }
-    Built { part, assembled }
-}
-
-fn assemble_part(env: *asm.Env, part: Part, after_data: bool) -> Assembled {
+fn build_direct(prog: *ir.Program, f: *ir.Func, platform: Platform, env: *asm.Env, after_data: bool) -> Built {
+    let local = prog.with_blocks(f)
+    let cb = asm.begin_chunk(env, after_data)
+    let g = new_generator(prog, platform, none, "")
+    g.cb = cb
+    g.function(local)
     var wanted: []str = []
-    for m in part.maps {
+    for m in g.maps {
         wanted.push(m.label)
     }
-    let chunk = asm.assemble_chunk(env, part.text, wanted, after_data) catch {
-        e => return Assembled { failure: e }
+    let chunk = asm.end_chunk(cb, wanted) catch {
+        e => return Built { part: Part { chunks: g.chunks, maps: g.maps }, assembled: Assembled { failure: e } }
     }
-    Assembled { chunk }
+    Built { part: Part { chunks: g.chunks, maps: g.maps }, assembled: Assembled { chunk } }
 }
 
 fn emit_part(prog: *ir.Program, f: *ir.Func, platform: Platform, table: *FuncTable?) -> Part {
@@ -429,21 +453,219 @@ fn mangle(name: str) -> str {
 
 fn emit(g: *Generator, line: str) {
     g.previous = Moved {}
-    g.text.write("\t{line}\n")
+    match g.cb {
+        some(cb) => asm.emit_line(cb, line)
+        none => {
+            g.text.write_byte('\t')
+            g.text.write(line)
+            g.text.write_byte('\n')
+        }
+    }
 }
 
 fn leave(g: *Generator, line: str) {
     g.previous = Moved {}
-    g.text.write("\t{{disp32}} {line}\n")
+    match g.cb {
+        some(cb) => asm.emit_leave_line(cb, line)
+        none => {
+            g.text.write("\t{{disp32}} ")
+            g.text.write(line)
+            g.text.write_byte('\n')
+        }
+    }
 }
 
 fn align(g: *Generator, power: i64) {
-    g.text.write("\t.p2align {power}\n")
+    match g.cb {
+        some(cb) => asm.emit_p2align(cb, power)
+        none => {
+            g.text.write("\t.p2align ")
+            g.text.write_i64(power)
+            g.text.write_byte('\n')
+        }
+    }
 }
 
 fn label(g: *Generator, name: str) {
     g.previous = Moved {}
-    g.text.write("{name}:\n")
+    match g.cb {
+        some(cb) => asm.emit_label(cb, name)
+        none => {
+            g.text.write(name)
+            g.text.write(":\n")
+        }
+    }
+}
+
+fn emit_jmp(g: *Generator, target: str) {
+    g.previous = Moved {}
+    match g.cb {
+        some(cb) => asm.emit_jmp_sym(cb, target, false)
+        none => g.emit("jmp {target}")
+    }
+}
+
+fn emit_jcc(g: *Generator, cond: str, target: str, disp32: bool) {
+    g.previous = Moved {}
+    match g.cb {
+        some(cb) => asm.emit_jcc_sym(cb, cond, target, disp32)
+        none => {
+            if disp32 {
+                g.leave("j{cond} {target}")
+            } else {
+                g.emit("j{cond} {target}")
+            }
+        }
+    }
+}
+
+fn emit_call_sym(g: *Generator, sym: str) {
+    g.previous = Moved {}
+    match g.cb {
+        some(cb) => asm.emit_call_sym(cb, sym)
+        none => g.emit("call {sym}")
+    }
+}
+
+fn emit_ret(g: *Generator) {
+    g.previous = Moved {}
+    match g.cb {
+        some(cb) => asm.emit_ret(cb)
+        none => g.emit("ret")
+    }
+}
+
+fn emit_leave(g: *Generator) {
+    g.previous = Moved {}
+    match g.cb {
+        some(cb) => asm.emit_leave(cb)
+        none => g.emit("leave")
+    }
+}
+
+fn emit_push(g: *Generator, r: Reg) {
+    g.previous = Moved {}
+    match g.cb {
+        some(cb) => asm.emit_push_r64(cb, r.index)
+        none => g.emit("push {register_name(r)}")
+    }
+}
+
+fn emit_pop(g: *Generator, r: Reg) {
+    g.previous = Moved {}
+    match g.cb {
+        some(cb) => asm.emit_pop_r64(cb, r.index)
+        none => g.emit("pop {register_name(r)}")
+    }
+}
+
+fn emit_test_reg(g: *Generator, r: Reg) {
+    g.previous = Moved {}
+    match g.cb {
+        some(cb) => asm.emit_test_rr(cb, r.index)
+        none => {
+            let name = register_name(r)
+            g.emit("test {name}, {name}")
+        }
+    }
+}
+
+fn emit_lea_rip(g: *Generator, dst: Operand, sym: str) {
+    match g.cb {
+        some(cb) => {
+            if dst.place == General && dst.size == 8 {
+                g.previous = Moved {}
+                asm.emit_lea_rip(cb, dst.reg.index, sym)
+                return
+            }
+            g.previous = Moved {}
+            asm.emit_lea_rip(cb, Reg.R10.index, sym)
+            g.move(dst, gp(R10))
+        }
+        none => g.address(dst, "[rip+{sym}]")
+    }
+}
+
+fn emit_lea_rbp(g: *Generator, dst: Operand, disp: i64) {
+    match g.cb {
+        some(cb) => {
+            if dst.place == General && dst.size == 8 {
+                g.previous = Moved {}
+                asm.emit_lea_rm(cb, dst.reg.index, Reg.Rbp.index, disp)
+                return
+            }
+            g.previous = Moved {}
+            asm.emit_lea_rm(cb, Reg.R10.index, Reg.Rbp.index, disp)
+            g.move(dst, gp(R10))
+        }
+        none => g.address(dst, "[rbp{plus(disp)}]")
+    }
+}
+
+fn try_direct_mov(g: *Generator, dst: Operand, src: Operand) -> bool {
+    let cb = g.cb ?? return false
+    if dst.size != 8 || src.size != 8 {
+        return false
+    }
+    if dst.place == General && src.place == General {
+        g.previous = Moved {}
+        asm.emit_mov_rr(cb, dst.reg.index, src.reg.index)
+        return true
+    }
+    if dst.place == General && src.place == Memory && src.base != NoReg {
+        g.previous = Moved {}
+        asm.emit_mov_rm(cb, dst.reg.index, src.base.index, src.disp)
+        return true
+    }
+    if dst.place == Memory && dst.base != NoReg && src.place == General {
+        g.previous = Moved {}
+        asm.emit_mov_mr(cb, dst.base.index, dst.disp, src.reg.index)
+        return true
+    }
+    if dst.place == General && src.place == Immediate {
+        g.previous = Moved {}
+        asm.emit_mov_ri(cb, dst.reg.index, src.value)
+        return true
+    }
+    if dst.place == Memory && dst.base != NoReg && src.place == Immediate && src.value >= -(1 << 31) && src.value < 1 << 31 {
+        g.previous = Moved {}
+        asm.emit_mov_mi(cb, dst.base.index, dst.disp, src.value)
+        return true
+    }
+    false
+}
+
+fn try_direct_cmp(g: *Generator, x: Operand, y: Operand) -> bool {
+    let cb = g.cb ?? return false
+    if x.size != 8 || y.size != 8 {
+        return false
+    }
+    if x.place == General && y.place == General {
+        g.previous = Moved {}
+        asm.emit_cmp_rr(cb, x.reg.index, y.reg.index)
+        return true
+    }
+    if x.place == General && y.place == Memory && y.base != NoReg {
+        g.previous = Moved {}
+        asm.emit_cmp_rm(cb, x.reg.index, y.base.index, y.disp)
+        return true
+    }
+    if x.place == Memory && x.base != NoReg && y.place == General {
+        g.previous = Moved {}
+        asm.emit_cmp_mr(cb, x.base.index, x.disp, y.reg.index)
+        return true
+    }
+    if x.place == General && y.place == Immediate && y.value >= -(1 << 31) && y.value < 1 << 31 {
+        g.previous = Moved {}
+        asm.emit_cmp_ri(cb, x.reg.index, y.value)
+        return true
+    }
+    if x.place == Memory && x.base != NoReg && y.place == Immediate && y.value >= -(1 << 31) && y.value < 1 << 31 {
+        g.previous = Moved {}
+        asm.emit_cmp_mi(cb, x.base.index, x.disp, y.value)
+        return true
+    }
+    false
 }
 
 fn new_label(g: *Generator) -> str {
@@ -493,9 +715,9 @@ fn exit_on_error(g: *Generator, err: *types.Type, in_registers: bool) {
         tag = abi_stack_result(0, 0)
         variant = abi_stack_result(0, 1)
     }
-    g.emit("cmp {tag.text}, 0")
+    g.emit("cmp {op_text(tag)}, 0")
     g.emit("je {exit}")
-    g.emit("mov rax, {variant.text}")
+    g.emit("mov rax, {op_text(variant)}")
     g.emit("lea rcx, [rip+{g.variant_names(err)}]")
     g.emit("lea rcx, [rcx+4*rax]")
     g.emit("movsxd rdi, dword ptr [rcx]")
@@ -540,7 +762,7 @@ fn data_text(chunks: []DataChunk) -> str {
     }
     for c in chunks {
         if c.file {
-            out.write(c.text)
+            out.write("\t.p2align 4\n{c.key}:\n\t.incbin {asm.quote(c.path)}\n")
         }
     }
     out.to_str()
@@ -586,7 +808,7 @@ fn string_label(g: *Generator, s: str) -> str {
 fn embed_label(g: *Generator, path: str, digest: u64) -> str {
     let l = "{asm.local_prefix}embed_{digest:x}"
     if g.first_use(l) {
-        g.chunks.push(DataChunk { key: l, text: "\t.p2align 4\n{l}:\n\t.incbin {asm.quote(path)}\n", file: true })
+        g.chunks.push(DataChunk { key: l, text: "", path, file: true })
     }
     l
 }
@@ -597,13 +819,35 @@ fn embed_table_label(g: *Generator, spec: str) -> str {
     if !g.first_use(l) {
         return l
     }
+    let rows = ir.embed_rows(spec)
+    if g.cb != none {
+        var data = io.buffer(rows.len * 16)
+        data.truncate(0)
+        var fixups: []asm.ChunkFixup = []
+        let symbols = [asm.ChunkSymbol { name: l, offset: 0, defined: true, global: false }]
+        for row in rows {
+            let name = g.string_label(row.name)
+            let target = "{asm.local_prefix}embed_{row.digest_hex}"
+            if g.first_use(target) {
+                g.chunks.push(DataChunk { key: target, text: "", path: row.file, file: true })
+            }
+            fixups.push(asm.ChunkFixup { offset: data.len, kind: asm.pc32, symbol: name, addend: 0 })
+            io.put_le(mut data, 0, 4)
+            io.put_le(mut data, row.name.len, 4)
+            fixups.push(asm.ChunkFixup { offset: data.len, kind: asm.pc32, symbol: target, addend: 0 })
+            io.put_le(mut data, 0, 4)
+            io.put_le(mut data, row.size, 4)
+        }
+        g.chunks.push(DataChunk { key: l, text: "", chunk: asm.Chunk { section: ".rodata", align: 8, bytes: data, fixups, symbols } })
+        return l
+    }
     var out = builder.builder()
     out.write("\t.p2align 3\n{l}:\n")
-    for row in ir.embed_rows(spec) {
+    for row in rows {
         let name = g.string_label(row.name)
         let data = "{asm.local_prefix}embed_{row.digest_hex}"
         if g.first_use(data) {
-            g.chunks.push(DataChunk { key: data, text: "\t.p2align 4\n{data}:\n\t.incbin {asm.quote(row.file)}\n", file: true })
+            g.chunks.push(DataChunk { key: data, text: "", path: row.file, file: true })
         }
         out.write("\t.long {name} - ., {row.name.len}, {data} - ., {row.size}\n")
     }
@@ -699,9 +943,9 @@ fn body(g: *Generator, f: *ir.Func) {
         g.label(stub.label)
         g.spill_homes(fr, stub.held)
         g.leave_vectors()
-        g.emit("call rt_poll")
+        g.emit_call_sym("rt_poll")
         g.fill_homes(fr, stub.held)
-        g.emit("jmp {stub.resume}")
+        g.emit_jmp(stub.resume)
     }
     g.stubs = []
     g.flush_jump_tables()
@@ -710,7 +954,7 @@ fn body(g: *Generator, f: *ir.Func) {
 fn poll(g: *Generator, fr: *Frame, mb: *Mblock) {
     let stub = PollStub { label: g.new_label(), resume: g.new_label(), held: fr.held_homes(mb) }
     g.emit("TLS_POLL")
-    g.emit("jne {stub.label}")
+    g.emit_jcc("ne", stub.label, false)
     g.label(stub.resume)
     g.stubs.push(stub)
 }
@@ -747,7 +991,7 @@ fn loc(fr: *Frame, r: *Vreg) -> Operand {
         none => {}
     }
     if r.mem != none {
-        return stored("qword ptr {fr.frame_address(r)}")
+        return fr.frame_operand(r)
     }
     match r.pool {
         some(p) => return stored("qword ptr [rip+{fr.gen.float_label(p)}]")
@@ -760,9 +1004,9 @@ fn loc(fr: *Frame, r: *Vreg) -> Operand {
         return abi_incoming(r.arrival)
     }
     if r.returned >= 0 {
-        return stored("qword ptr [rsp+{r.returned}]")
+        return frame_mem(Rsp, r.returned)
     }
-    stored("qword ptr [rbp{fr.frame_offset(r)}]")
+    frame_mem(Rbp, fr.frame_offset(r))
 }
 
 fn frame_offset(fr: *Frame, r: *Vreg) -> i64 {
@@ -777,29 +1021,34 @@ fn slot(fr: *Frame, index: i64) -> i64 {
 }
 
 fn move(g: *Generator, dst: Operand, src: Operand) {
-    let reverse = Moved { dst: src.text, src: dst.text }
-    if same(dst, src) || g.previous == reverse {
+    if same(dst, src) || (g.previous.has && same(g.previous.dst, src) && same(g.previous.src, dst)) {
         return
     }
     if dst.place == Vector {
         g.move_to_xmm(dst, src)
     } else if src.place == Vector {
-        g.emit("movq {dst.text}, {src.text}")
+        g.emit("movq {op_text(dst)}, {op_text(src)}")
     } else if dst.place == Memory && src.place == Memory {
-        g.emit("mov r10, {src.text}")
-        g.emit("mov {dst.text}, r10")
+        if !g.try_direct_mov(gp(R10), src) {
+            g.emit("mov r10, {op_text(src)}")
+        }
+        if !g.try_direct_mov(dst, gp(R10)) {
+            g.emit("mov {op_text(dst)}, r10")
+        }
     } else {
-        g.emit("mov {dst.text}, {src.text}")
-        g.previous = Moved { dst: dst.text, src: src.text }
+        if !g.try_direct_mov(dst, src) {
+            g.emit("mov {op_text(dst)}, {op_text(src)}")
+        }
+        g.previous = Moved { has: true, dst, src }
     }
 }
 
 fn move_to_xmm(g: *Generator, dst: Operand, src: Operand) {
     if src.place == Vector {
-        g.emit("movaps {dst.text}, {src.text}")
+        g.emit("movaps {op_text(dst)}, {op_text(src)}")
         return
     }
-    g.emit("movq {dst.text}, {src.text}")
+    g.emit("movq {op_text(dst)}, {op_text(src)}")
 }
 
 fn float_label(g: *Generator, bits: i64) -> str {
@@ -828,8 +1077,18 @@ fn load_float_bits(g: *Generator, dst: Operand, bits: i64) {
 }
 
 fn save_registers(g: *Generator, fr: *Frame) {
-    for i, r in fr.saved {
-        g.emit("mov qword ptr [rbp-{8 * (i + 1)}], {register_name(r)}")
+    match g.cb {
+        some(cb) => {
+            g.previous = Moved {}
+            for i, r in fr.saved {
+                asm.emit_mov_mr(cb, Reg.Rbp.index, -8 * (i + 1), r.index)
+            }
+        }
+        none => {
+            for i, r in fr.saved {
+                g.emit("mov qword ptr [rbp-{8 * (i + 1)}], {register_name(r)}")
+            }
+        }
     }
 }
 
@@ -940,7 +1199,7 @@ fn block(g: *Generator, fr: *Frame, mb: *Mblock, next: *Mblock?) {
         Plain => {
             let target = fr.final(mb.succs[0])
             if next != target {
-                g.emit("jmp {target.label}")
+                g.emit_jmp(target.label)
             }
         }
         If => g.branch(fr, mb, next)
@@ -955,7 +1214,7 @@ fn branch(g: *Generator, fr: *Frame, mb: *Mblock, next: *Mblock?) {
     let otherwise = fr.final(mb.succs[1])
     if then == otherwise {
         if next != then {
-            g.emit("jmp {then.label}")
+            g.emit_jmp(then.label)
         }
         return
     }
@@ -982,23 +1241,29 @@ fn branch(g: *Generator, fr: *Frame, mb: *Mblock, next: *Mblock?) {
 
 fn jump(g: *Generator, cond: str, then: *Mblock, otherwise: *Mblock, next: *Mblock?) {
     if next == then {
-        g.emit("j{inverse(cond)} {otherwise.label}")
+        g.emit_jcc(inverse(cond), otherwise.label, false)
         return
     }
-    g.emit("j{cond} {then.label}")
+    g.emit_jcc(cond, then.label, false)
     if next != otherwise {
-        g.emit("jmp {otherwise.label}")
+        g.emit_jmp(otherwise.label)
     }
 }
 
 fn test(g: *Generator, loc: Operand) {
     match loc.place {
-        General => g.emit("test {loc.text}, {loc.text}")
+        General => g.emit_test_reg(loc.reg)
         Immediate => {
-            g.emit("mov r10, {loc.text}")
-            g.emit("test r10, r10")
+            if !g.try_direct_mov(gp(R10), loc) {
+                g.emit("mov r10, {op_text(loc)}")
+            }
+            g.emit_test_reg(R10)
         }
-        _ => g.emit("cmp {loc.text}, 0")
+        _ => {
+            if !g.try_direct_cmp(loc, imm(0)) {
+                g.emit("cmp {op_text(loc)}, 0")
+            }
+        }
     }
 }
 
@@ -1007,11 +1272,13 @@ fn compare(g: *Generator, fr: *Frame, a: *Vreg, b: *Vreg) {
     let y = fr.loc(b)
     if narrow_memory_operand(a) {
         let loaded = types.must(address_of(a).loaded)
-        g.emit("cmp {width_name(loaded.bits)} ptr {fr.frame_address(a)}, {y.text}")
+        g.emit("cmp {width_name(loaded.bits)} ptr {fr.frame_address(a)}, {op_text(y)}")
     } else if x.place == General && is_zero(y) {
-        g.emit("test {x.text}, {x.text}")
+        g.emit_test_reg(x.reg)
     } else if x.place == Memory && y.place != Memory {
-        g.emit("cmp {x.text}, {y.text}")
+        if !g.try_direct_cmp(x, y) {
+            g.emit("cmp {op_text(x)}, {op_text(y)}")
+        }
     } else {
         if x.place != General {
             var scratch = gp(R10)
@@ -1021,7 +1288,9 @@ fn compare(g: *Generator, fr: *Frame, a: *Vreg, b: *Vreg) {
             g.move(scratch, x)
             x = scratch
         }
-        g.emit("cmp {x.text}, {y.text}")
+        if !g.try_direct_cmp(x, y) {
+            g.emit("cmp {op_text(x)}, {op_text(y)}")
+        }
     }
 }
 
@@ -1034,26 +1303,42 @@ fn ret(g: *Generator, fr: *Frame, mb: *Mblock) {
         g.parallel(moves)
     } else {
         for k, r in mb.results {
-            g.move(stored("qword ptr [rbp+{fr.results + 8 * k}]"), fr.loc(r))
+            g.move(frame_mem(Rbp, fr.results + 8 * k), fr.loc(r))
         }
     }
     if fr.exits_without_frame(mb) {
-        g.emit("ret")
+        g.emit_ret()
         return
     }
     if mb.restores() {
-        for i, r in fr.saved {
-            g.emit("mov {register_name(r)}, qword ptr [rbp-{8 * (i + 1)}]")
+        match g.cb {
+            some(cb) => {
+                g.previous = Moved {}
+                for i, r in fr.saved {
+                    asm.emit_mov_rm(cb, r.index, Reg.Rbp.index, -8 * (i + 1))
+                }
+            }
+            none => {
+                for i, r in fr.saved {
+                    g.emit("mov {register_name(r)}, qword ptr [rbp-{8 * (i + 1)}]")
+                }
+            }
         }
     }
     g.epilogue(fr)
     g.leave_vectors()
-    g.emit("ret")
+    g.emit_ret()
 }
 
 fn enter_frame(g: *Generator, fr: *Frame) {
-    g.emit("push rbp")
-    g.emit("mov rbp, rsp")
+    g.emit_push(Rbp)
+    match g.cb {
+        some(cb) => {
+            g.previous = Moved {}
+            asm.emit_mov_rr(cb, Reg.Rbp.index, Reg.Rsp.index)
+        }
+        none => g.emit("mov rbp, rsp")
+    }
     g.reserve(fr.size)
 }
 
@@ -1063,10 +1348,10 @@ fn exits_without_frame(fr: *Frame, mb: *Mblock) -> bool {
 
 fn epilogue(g: *Generator, fr: *Frame) {
     if fr.size == 0 {
-        g.emit("pop rbp")
+        g.emit_pop(Rbp)
         return
     }
-    g.emit("leave")
+    g.emit_leave()
 }
 
 fn binops(op: ir.Op) -> str {
@@ -1095,9 +1380,9 @@ fn instr(g: *Generator, fr: *Frame, ins: *Instr) {
     }
     match ins.op {
         OpConst => g.constant(fr.loc(dest(ins)), v.aux)
-        OpEmbed => g.address(fr.loc(dest(ins)), "[rip+{g.embed_label(v.str, g.modules[v.str] ?? u64(v.aux))}]")
-        OpEmbedTable => g.address(fr.loc(dest(ins)), "[rip+{g.embed_table_label(v.str)}]")
-        OpString => g.address(fr.loc(dest(ins)), "[rip+{g.string_label(v.str)}]")
+        OpEmbed => g.emit_lea_rip(fr.loc(dest(ins)), g.embed_label(v.str, g.modules[v.str] ?? u64(v.aux)))
+        OpEmbedTable => g.emit_lea_rip(fr.loc(dest(ins)), g.embed_table_label(v.str))
+        OpString => g.emit_lea_rip(fr.loc(dest(ins)), g.string_label(v.str))
         OpCell => g.address(fr.loc(dest(ins)), cell_address(v.aux))
         OpUndef => {}
         OpAdd => g.arithmetic(fr, ins)
@@ -1138,9 +1423,9 @@ fn instr(g: *Generator, fr: *Frame, ins: *Instr) {
         OpStore => g.emit_store(fr, ins)
         OpCheck => {
             g.compare(fr, ins.args[0], ins.args[1])
-            g.leave("jae rt_panic_index")
+            g.emit_jcc("ae", "rt_panic_index", true)
         }
-        OpSlot => g.address(fr.loc(dest(ins)), "[rbp{plus(fr.slot(v.aux))}]")
+        OpSlot => g.emit_lea_rbp(fr.loc(dest(ins)), fr.slot(v.aux))
         OpFuncAddr => g.func_addr(fr.loc(dest(ins)), v)
         OpCall => g.call(fr, ins)
         OpRuntime => g.runtime_call(fr, ins)
@@ -1184,11 +1469,40 @@ fn constant(g: *Generator, dst: Operand, n: i64) {
         return
     }
     if dst.place == General || (n >= -(1 << 31) && n < 1 << 31) {
-        g.emit("mov {dst.text}, {n}")
+        if !g.try_direct_mov(dst, imm(n)) {
+            g.emit("mov {op_text(dst)}, {n}")
+        }
         return
     }
-    g.emit("mov r10, {n}")
-    g.emit("mov {dst.text}, r10")
+    if !g.try_direct_mov(gp(R10), imm(n)) {
+        g.emit("mov r10, {n}")
+    }
+    if !g.try_direct_mov(dst, gp(R10)) {
+        g.emit("mov {op_text(dst)}, r10")
+    }
+}
+
+fn emit_alu(g: *Generator, op: str, dst: Operand, src: Operand) {
+    match g.cb {
+        some(cb) => {
+            if dst.size == 8 && src.size == 8 && dst.place == General {
+                if src.place == General && asm.emit_alu_rr(cb, op, dst.reg.index, src.reg.index) {
+                    g.previous = Moved {}
+                    return
+                }
+                if src.place == Memory && src.base != NoReg && asm.emit_alu_rm(cb, op, dst.reg.index, src.base.index, src.disp) {
+                    g.previous = Moved {}
+                    return
+                }
+                if src.place == Immediate && asm.emit_alu_ri(cb, op, dst.reg.index, src.value) {
+                    g.previous = Moved {}
+                    return
+                }
+            }
+        }
+        none => {}
+    }
+    g.emit("{op} {op_text(dst)}, {op_text(src)}")
 }
 
 fn binary(g: *Generator, fr: *Frame, ins: *Instr, op: str) {
@@ -1210,28 +1524,60 @@ fn binary(g: *Generator, fr: *Frame, ins: *Instr, op: str) {
         return
     }
     if direct && !same(dst, b) {
-        g.move(sized(ins, dst), sized(ins, a))
-        g.emit("{op} {sized(ins, dst).text}, {sized(ins, b).text}")
+        let sd = sized(ins, dst)
+        g.move(sd, sized(ins, a))
+        g.emit_alu(op, sd, sized(ins, b))
     } else if direct && commutative {
-        g.emit("{op} {sized(ins, dst).text}, {sized(ins, a).text}")
+        g.emit_alu(op, sized(ins, dst), sized(ins, a))
     } else {
-        g.move(sized(ins, work), sized(ins, a))
-        g.emit("{op} {sized(ins, work).text}, {sized(ins, b).text}")
+        let sw = sized(ins, work)
+        g.move(sw, sized(ins, a))
+        g.emit_alu(op, sw, sized(ins, b))
         g.move(dst, work)
     }
 }
 
 fn three_operand(g: *Generator, ins: *Instr, dst: Operand, a: Operand, b: Operand) -> bool {
     let op = ins.op
-    let target = sized(ins, dst).text
+    let sd = sized(ins, dst)
     if op == OpMul && b.place == Immediate && a.place != Immediate {
-        g.emit("imul {target}, {sized(ins, a).text}, {b.text}")
+        g.emit("imul {op_text(sd)}, {op_text(sized(ins, a))}, {op_text(b)}")
     } else if op == OpAdd && a.place == General && b.place == Immediate && !same(dst, a) {
-        g.emit("lea {target}, [{a.text}{plus(b.value)}]")
+        if sd.size == 8 && b.value >= -(1 << 31) && b.value < 1 << 31 {
+            match g.cb {
+                some(cb) => {
+                    g.previous = Moved {}
+                    asm.emit_lea_rm(cb, dst.reg.index, a.reg.index, b.value)
+                    return true
+                }
+                none => {}
+            }
+        }
+        g.emit("lea {sd.text}, [{a.text}{plus(b.value)}]")
     } else if op == OpSub && a.place == General && b.place == Immediate && !same(dst, a) && b.value != -(1 << 31) {
-        g.emit("lea {target}, [{a.text}{plus(-b.value)}]")
+        if sd.size == 8 && -b.value >= -(1 << 31) && -b.value < 1 << 31 {
+            match g.cb {
+                some(cb) => {
+                    g.previous = Moved {}
+                    asm.emit_lea_rm(cb, dst.reg.index, a.reg.index, -b.value)
+                    return true
+                }
+                none => {}
+            }
+        }
+        g.emit("lea {sd.text}, [{a.text}{plus(-b.value)}]")
     } else if op == OpAdd && a.place == General && b.place == General && !same(dst, a) && !same(dst, b) {
-        g.emit("lea {target}, [{a.text}+{b.text}]")
+        if sd.size == 8 {
+            match g.cb {
+                some(cb) => {
+                    g.previous = Moved {}
+                    asm.emit_lea_rr(cb, dst.reg.index, a.reg.index, b.reg.index)
+                    return true
+                }
+                none => {}
+            }
+        }
+        g.emit("lea {sd.text}, [{a.text}+{b.text}]")
     } else {
         return false
     }
@@ -1249,7 +1595,7 @@ fn logical_not(g: *Generator, fr: *Frame, ins: *Instr) {
     let dst = fr.loc(dest(ins))
     let work = work_register(dst)
     g.move(work, fr.loc(ins.args[0]))
-    g.emit("xor {work.text}, 1")
+    g.emit_alu("xor", work, imm(1))
     g.move(dst, work)
 }
 
@@ -1280,7 +1626,7 @@ fn func_addr(g: *Generator, dst: Operand, v: *ir.Value) {
     }
     match g.table {
         some(t) => g.address(dst, t.slot_of(callee.name))
-        none => g.address(dst, "[rip+{symbol(callee.name, "")}]")
+        none => g.emit_lea_rip(dst, symbol(callee.name, ""))
     }
 }
 
@@ -1310,7 +1656,12 @@ fn call(g: *Generator, fr: *Frame, ins: *Instr) {
     }
     g.parallel(moves)
     g.leave_vectors()
-    g.emit("call {g.callee(ins.value)}")
+    if !ir.is_indirect(ins.value) && g.table == none {
+        let target = ins.value.target ?? panic("direct call without a target")
+        g.emit_call_sym(symbol(target.name, ""))
+    } else {
+        g.emit("call {g.callee(ins.value)}")
+    }
     g.safepoint(fr, ins)
 }
 
@@ -1319,8 +1670,16 @@ fn vector_move(fr: *Frame, dst: Operand, r: *Vreg) -> Pmove {
 }
 
 fn zero(g: *Generator, reg: Operand) {
-    let low = narrow(reg, 32)
-    g.emit("xor {low}, {low}")
+    match g.cb {
+        some(cb) => {
+            g.previous = Moved {}
+            asm.emit_xor_r32(cb, reg.reg.index)
+        }
+        none => {
+            let low = narrow(reg, 32)
+            g.emit("xor {low}, {low}")
+        }
+    }
 }
 
 fn perform_move(g: *Generator, m: Pmove) {
@@ -1432,7 +1791,7 @@ fn grow_call(g: *Generator, fr: *Frame, ins: *Instr) {
         none => {}
     }
     let rt = ins.value.runtime ?? panic("runtime call without an entry")
-    g.emit("call {ir.routine(rt).symbol}_{variant}")
+    g.emit_call_sym("{ir.routine(rt).symbol}_{variant}")
     g.safepoint(fr, ins)
 }
 
@@ -1456,7 +1815,7 @@ fn runtime_call(g: *Generator, fr: *Frame, ins: *Instr) {
     g.parallel(moves)
     g.leave_vectors()
     let rt = ins.value.runtime ?? panic("runtime call without an entry")
-    g.emit("call {ir.routine(rt).symbol}")
+    g.emit_call_sym(ir.routine(rt).symbol)
     g.safepoint(fr, ins)
 }
 
