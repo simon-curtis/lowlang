@@ -773,6 +773,45 @@ A scalar operand of the lane type is broadcast, so `chunk == '"'` compares every
 
 It also provides `read_str`, `splat`, `blend`, `min`, `max`, `lane`, `with_lane`, `find_byte` and `find_byte_str`.
 
+### Arrays
+
+An array is a fixed-length, inline sequence of values of one type. `T[N]` holds `N` elements directly inside its value (on the stack, in a struct, or in another container), with no heap allocation or indirection. `N` is a positive integer literal. Assigning or passing an array copies its elements.
+
+```low
+var scores: i64[3] = [10, 20, 30]
+scores[1] = 25
+let tail: i64[] = scores[1..]
+var total = 0
+for s in scores {
+    total += s
+}
+print(scores.len, total, tail)
+```
+
+#### Array types
+
+`[N]` after a type applies to everything before it, as `[]` and `?` do.
+
+| Type | Is |
+| --- | --- |
+| `i64[4]` | Four 64-bit integers. |
+| `*Node[3]` | Three pointers. |
+| `i64[2][3]` | Three arrays of two integers. |
+| `i64[3]?` | An optional array. |
+
+Elements of `u8`, `u16`, `u32`, `i32` and `f32` are packed at their natural width; other elements take their value size in words. The array's size is rounded up to whole words.
+
+#### Array operations
+
+| Form | Does |
+| --- | --- |
+| `[a, b]` | Builds an array when the expected type is `T[N]` and the count matches `N`. |
+| `a[i]` | Reads an element, or writes an element when `a` is mutable (`var`, `mut` parameter, or through a pointer), panicking when `i` is outside `0..N`. |
+| `a.len` | The length `N` as `i64`. |
+| `a[lo..hi]`, `a[..hi]` and `a[lo..]` | Copies that range into a `T[]` slice. |
+| `for x in a` and `for i, x in a` | Iterates elements in order. |
+| `a == b` and `a != b` | Compares elements when `T` is comparable. |
+
 ### Slices
 
 A slice is a growable sequence of values of one type. `T[]` is a pointer, a length and a capacity over garbage-collected memory. Assigning or passing a slice shares its elements.
@@ -1517,7 +1556,7 @@ A `T` is accepted wherever a `T?` is expected: an annotated `let`, an assignment
 | `value when cond else fallback` | `value` when `cond` is true and `fallback` otherwise. |
 | `match` with `some(v)` and `none` arms | The unwrapped value in the `some(v)` arm. It must cover both. |
 
-An optional is an enum with `none` as tag 0 and `some` as tag 1, so it takes one word more than its value.
+An optional is an enum with `none` as tag 0 and `some` as tag 1, so it takes one word more than its value. An optional pointer `*T?` is the exception: it is one word, zero for `none` and the pointer for `some`. An optional of an optional pointer, `(*T?)?`, has a tag word again, so `some(none)` differs from `none`.
 
 #### The ?? operator
 

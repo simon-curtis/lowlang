@@ -71,15 +71,26 @@ fn survey_program(inl: *Inliner, runner: Runner) {
 fn survey(inl: *Inliner, f: *Func) -> Survey {
     var targets: []i64 = []
     var callees: []*Func = []
-    for at in flat_targets(f) {
-        let v = f.body.values[at]
-        targets.push(v.flat_target())
-        let target = inl.program.all[v.flat_target()]
-        if v.op == OpCall && !slices.contains(callees, target) {
-            callees.push(target)
+    var cost = 0
+    let values = f.body.values
+    for i in 0..values.len {
+        let v = values[i]
+        let op = v.op
+        if counts_toward_cost(op) {
+            cost += 1
+        }
+        if (op == OpCall || op == OpFuncAddr) && v.flat_target() >= 0 {
+            let tid = v.flat_target()
+            targets.push(tid)
+            if op == OpCall {
+                let target = inl.program.all[tid]
+                if !slices.contains(callees, target) {
+                    callees.push(target)
+                }
+            }
         }
     }
-    Survey { cost: bounded_cost(f, f.body.values.len), targets, callees }
+    Survey { cost, targets, callees }
 }
 
 struct Pass {
@@ -88,6 +99,7 @@ struct Pass {
     found: []InlineCandidate = []
     admitted: []InlineCandidate = []
     summary: CalleeSummary = CalleeSummary {}
+    measured: bool = false
 }
 
 fn inline_level(inl: *Inliner, level: []*Func, runner: Runner) {
@@ -98,13 +110,19 @@ fn inline_level(inl: *Inliner, level: []*Func, runner: Runner) {
     var passes = all
     let each = runner.each
     for round in 0..max_inline_rounds + 1 {
-        let spans = lightest_last(batches(passes.len), fn(i: i64) -> i64 { passes[i].func.body.values.len })
-        each(spans.len, fn(k: i64) {
-            let span = spans[k]
-            for i in span.start..span.start + span.len {
-                inl.advance(passes[i], round)
+        if passes.len <= 2 {
+            for pass in passes {
+                inl.advance(pass, round)
             }
-        })
+        } else {
+            let spans = lightest_last(batches(passes.len), fn(i: i64) -> i64 { passes[i].func.body.values.len })
+            each(spans.len, fn(k: i64) {
+                let span = spans[k]
+                for i in span.start..span.start + span.len {
+                    inl.advance(passes[i], round)
+                }
+            })
+        }
         if round == max_inline_rounds {
             break
         }
@@ -120,9 +138,48 @@ fn inline_level(inl: *Inliner, level: []*Func, runner: Runner) {
         }
         passes = expanding
     }
+    var unmeasured: []*Pass = []
+    for pass in all {
+        if !pass.measured {
+            unmeasured.push(pass)
+        }
+    }
+    if unmeasured.len < 16 {
+        for pass in unmeasured {
+            pass.summary = measure(inl, pass.func)
+        }
+    } else {
+        let spans = batches(unmeasured.len)
+        each(spans.len, fn(k: i64) {
+            let span = spans[k]
+            for i in span.start..span.start + span.len {
+                unmeasured[i].summary = measure(inl, unmeasured[i].func)
+            }
+        })
+    }
     for pass in all {
         inl.summaries[pass.func.id] = pass.summary
     }
+}
+
+fn may_have_candidate(inl: *Inliner, f: *Func, round: i64) -> bool {
+    let callees = inl.surveys[f.id].callees
+    if callees.len == 0 {
+        return false
+    }
+    for c in callees {
+        if c == f {
+            if round < max_unrolled_rounds {
+                return true
+            }
+            continue
+        }
+        let s = inl.summaries[c.id]
+        if s.inlinable && (s.cost <= max_inline_cost || (inl.single_site(c.id) && s.cost <= max_single_site_cost)) {
+            return true
+        }
+    }
+    false
 }
 
 fn advance(inl: *Inliner, pass: *Pass, round: i64) {
@@ -130,13 +187,20 @@ fn advance(inl: *Inliner, pass: *Pass, round: i64) {
     if round > 0 {
         let body = region { inl.expanded(pass) }
         f.body = body
+        inl.surveys[f.id] = inl.survey(f)
     }
     if round < max_inline_rounds {
-        let found = region { candidates(inl, f, round < max_unrolled_rounds && branches_into_itself(f)) }
-        pass.found = found
+        if may_have_candidate(inl, f, round) {
+            let found = region { candidates(inl, f, round < max_unrolled_rounds && branches_into_itself(f)) }
+            pass.found = found
+        } else {
+            pass.found = []
+        }
     }
-    pass.summary = measure(inl, f)
-    inl.surveys[f.id] = inl.survey(f)
+    if round == max_inline_rounds || pass.found.len == 0 {
+        pass.summary = measure(inl, f)
+        pass.measured = true
+    }
 }
 
 fn count_references(inl: *Inliner) {
@@ -188,7 +252,7 @@ fn move_references(inl: *Inliner, target: i64) {
 fn expanded(inl: *Inliner, pass: *Pass) -> Body {
     let f = pass.func
     let local = inl.program.local_copy(f)
-    let results = results_of(local, pass.found)
+    let results = results_of(local, pass.admitted)
     let callees: [i64: *Func] = [:]
     for c in pass.admitted {
         let call = local.values[c.call]
@@ -280,7 +344,9 @@ fn pop_component(inl: *Inliner, g: *CallGraph, root: *Func) {
     var depth = 0
     for m in members {
         for c in inl.surveys[m.id].callees {
-            depth = math.max(depth, g.level[c.id] + 1)
+            if !g.recursive[c.id] && !c.callback && c.body.blocks[0].preds.len == 0 {
+                depth = math.max(depth, g.level[c.id] + 1)
+            }
         }
     }
     for m in members {
@@ -306,17 +372,31 @@ fn weigh(g: *Func) -> CalleeSummary {
         return CalleeSummary {}
     }
     let loops = flat_loops(g.body)
-    let returned = returned_only(g.body)
+    if loops > max_inline_loops {
+        return CalleeSummary {}
+    }
     var cost = 0
-    for at, v in g.body.values {
+    var has_load = false
+    for v in g.body.values {
         if is_vector_op(v.op) {
             return CalleeSummary {}
         }
-        if counts_toward_cost(v.op) && !(v.op == OpLoad && returned[at] == 1) {
+        if counts_toward_cost(v.op) {
             cost += 1
+            if v.op == OpLoad {
+                has_load = true
+            }
         }
     }
-    CalleeSummary { cost: math.max(math.min(cost, 1), cost - (g.param_words + result_words(g)) / word_credit), inlinable: loops <= max_inline_loops }
+    if has_load {
+        let returned = returned_only(g.body)
+        for at, v in g.body.values {
+            if v.op == OpLoad && returned[at] == 1 {
+                cost -= 1
+            }
+        }
+    }
+    CalleeSummary { cost: math.max(math.min(cost, 1), cost - (g.param_words + result_words(g)) / word_credit), inlinable: true }
 }
 
 fn returned_only(body: Body) -> []i64 {
@@ -416,14 +496,21 @@ fn candidate_before(a: InlineCandidate, b: InlineCandidate) -> bool {
 }
 
 fn loop_depths(inl: *Inliner, f: *Func) -> []i64 {
-    if flat_loops(f.body) == 0 {
-        return repeated(f.body.block_count, 0)
+    let body = f.body
+    let depths = repeated(body.block_count, 0)
+    if flat_loops(body) == 0 {
+        return depths
     }
-    let local = inl.program.local_copy(f)
-    let depths = repeated(f.body.block_count, 0)
-    for l in find_loops(func_dominators(local.func)) {
-        for b in l.order {
-            depths[b.id] += 1
+    var succs: [][]i64 = []
+    var preds: [][]i64 = []
+    let ints = body.ints
+    for b in body.blocks {
+        succs.push(ints[b.succs.start..b.succs.start + b.succs.len])
+        preds.push(ints[b.preds.start..b.preds.start + b.preds.len])
+    }
+    for l in flow_loops(flow(succs, preds), preds) {
+        for bi in l.body {
+            depths[body.blocks[bi].id] += 1
         }
     }
     depths
