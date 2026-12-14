@@ -857,7 +857,7 @@ All three are confined to a root directory.
 | `local` | The `Launcher` that works in this process. It opens terminals with `open_terminal_for` and starts each `Launch` with `start_launch`. It runs as the account when the account differs from the process's user. |
 | `records` | Writes each terminal session's start and end to a utmp and a wtmp file. |
 
-A session on a terminal leads a new session. The terminal is the controlling terminal of that new session. Without a terminal, its streams are pipes, and standard error is the channel's extended data. The channel gets `exit-status` or `exit-signal` when the child ends. If the channel closes first, the server hangs up the child's process group.
+A session on a terminal leads a new session. The terminal is the controlling terminal of that new session. Without a terminal, its streams are pipes, and standard error is the channel's extended data. The server answers the `shell`, `exec` or `subsystem` request before it sends any of the child's output. The channel gets `exit-status` or `exit-signal` when the child ends. If the channel closes first, the server hangs up the child's process group.
 
 ## std/ssh/daemon
 
