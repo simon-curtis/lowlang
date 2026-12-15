@@ -92,14 +92,32 @@ function operatorEnd(source, at) {
     return paired > at ? paired : stickyEnd(operators, source, at);
 }
 
+function rawEnd(source, at) {
+    const close = source.indexOf("`", at + 1);
+    if (close === -1) {
+        return -1;
+    }
+    const newline = source.indexOf("\n", at + 1);
+    const opensBlock = newline !== -1 && /^[ \t\r]*$/.test(source.slice(at + 1, newline));
+    return newline === -1 || close < newline || opensBlock ? close + 1 : -1;
+}
+
+function quoteEnd(source, at) {
+    const character = source[at];
+    if (character === '"') {
+        return stringEnd(source, at);
+    }
+    return character === "`" ? rawEnd(source, at) : characterEnd(source, at);
+}
+
 function scan(source, at) {
     const character = source[at];
     if (character === "/" && source[at + 1] === "/") {
         const newline = source.indexOf("\n", at);
         return { kind: "comment", end: newline === -1 ? source.length : newline };
     }
-    if (character === '"' || character === "'") {
-        const end = character === '"' ? stringEnd(source, at) : characterEnd(source, at);
+    if (character === '"' || character === "'" || character === "`") {
+        const end = quoteEnd(source, at);
         if (end > at) {
             return { kind: "quote", end };
         }
