@@ -785,7 +785,7 @@ var total = 0
 for s in scores {
     total += s
 }
-print(scores.len, total, tail)
+print("{scores.len} {total} {tail}")
 ```
 
 #### Array types
