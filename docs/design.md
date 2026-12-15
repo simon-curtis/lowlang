@@ -982,7 +982,7 @@ Two strings of different lengths whose input words differ by a chosen xor do not
 
 ### Strings
 
-A `str` is an immutable pointer and length over UTF-8 bytes. Strings are built with interpolation and `+`, and read by byte or by code point.
+A `str` is an immutable pointer and length over UTF-8 bytes. Strings are built with interpolation and `+`, and read by byte or by code point. A [raw string](#raw-strings) holds text with no escapes and may span lines.
 
 <!-- prelude
 let age = 36
@@ -996,7 +996,8 @@ let full = name + " Lovelace"
 for c in "héllo" { print(c) }
 let first: u8 = name[0]
 let copy = str(bytes(name))
-print("{line} {row} {full} {first} {copy}")
+let path = `C:\Users\{name}`
+print("{line} {row} {full} {first} {copy} {path}")
 ```
 
 | Expression | Gives |
@@ -1112,6 +1113,31 @@ String and character literals take the escapes `\n`, `\t`, `\r`, `\0`, `\\`, `\"
 **Braced form.** `\uhhhh` and `\Uhhhhhhhh` take exactly 4 and 8 digits. `\u{h...}` takes 1 to 6, so `'\u{2028}'` is the code point 8232 and `"\u{0}"` is one NUL byte. The `{` after `\u` belongs to the escape and never starts an interpolation, so `"{x}\u{2028}{y}"` interpolates twice. These are errors: an empty `\u{}`, a `\u{` with no closing `}` before the end of the literal or a non-hex character, and more than 6 digits.
 
 **In the library.** `text.unquote` reads the fixed-width spellings, and `std/regex` takes them in a pattern. `text.quote` writes `\xhh` for control characters and bytes that are not UTF-8.
+
+#### Raw strings
+
+A raw string is written between backticks and holds its text as written. It has no escapes and no interpolation, so `\`, `{`, `"` and `//` are ordinary text. It is a `str` like any other, and `+` joins it to an interpolated string. A raw string cannot hold a backtick.
+
+```low
+let pattern = `\d+\.\d+`
+let listing = `
+        1  namespace Thing;
+        3  public class Context {
+           // 4 lines omitted (5-8)
+    `
+print("{pattern}\n" + listing)
+```
+
+A raw string that starts and ends on one line is that text. When only spaces and tabs follow the opening backtick on its line, the literal is a raw block and runs to the next backtick, which may be many lines below.
+
+- The text of a block starts on the line after the opening backtick and ends on the line before the closing one. It has no line break at either end, and an empty last line ends it with `\n`.
+- The spaces and tabs before the closing backtick are the block's indentation. Every line drops them and keeps the rest, so `listing` above starts with four spaces.
+- A line of only spaces and tabs that is shorter than the indentation is an empty line.
+- Any other line that does not start with the indentation is the error `raw-block-layout`. So is text before the closing backtick on its line.
+- The lines are joined with `\n`, also in a file whose lines end with `\r\n`.
+- A block with no closing backtick before the end of the file is the error `unterminated-string`, reported at the opening backtick.
+
+An interpolation may hold a raw string on one line, and the `}`, `,` and `:` inside it are text: ``"{`a}b`,6}"`` is `a}b` right-aligned in six columns.
 
 #### Default text
 
@@ -2217,7 +2243,7 @@ The time is the span from the module's first test start to its last test end. `<
 | `code` | The code, a row of [Diagnostic codes](#diagnostic-codes). |
 | `severity` | `error` or `warning`. |
 | `file`, `line`, `column` | Where the diagnostic starts. Lines and columns count from 1, and a column counts bytes. |
-| `end_line`, `end_column` | The position just past the token at the start: a name, a string literal or one character. |
+| `end_line`, `end_column` | The position just past the token at the start: a name, a string literal or one character. For a raw block it is the end of the line with the opening backtick. |
 | `message` | The text the text line shows between the position and the code. |
 | `related` | Other places the diagnostic names, each with `label`, `file`, `line` and `column`. |
 | `fixes` | Each fix's `title`, `safe` (`true` when `low fix` applies it) and `edits`, each edit with `file`, `line`, `column`, `end_line`, `end_column` and the replacement `text`. |
@@ -3296,6 +3322,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `propagate-type` | error | `?` passes an error of one enum from a function whose error type is another. | `parse(s)?` in a function declared `! ReadError` |
 | `pub-extern` | error | An `extern` block is marked `pub`. | `pub extern "c" {}` |
 | `quadratic-append` | warning | A loop appends to a `str` that each append copies whole. | `for line in lines { page.text += line }` |
+| `raw-block-layout` | error | A line of a raw block is indented less than its closing backtick, or text comes before that backtick on its line. | a block whose closing backtick is indented deeper than a line of its text |
 | `rebound` | error | A binding repeats a name already bound in the same scope. | `let n = 1` then `let n = 2` |
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
 | `redeclared` | error | A name is declared twice in one scope: a type, function, constant, field, variant, parameter or drop. | `fn f() {}` then `fn f() {}` |
@@ -3332,7 +3359,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `unreachable` | warning | A statement follows one that always leaves the block. | `return 1` then `print(2)` |
 | `unreachable-arm` | error | A match arm follows an arm that matches everything. | `_ => 0` followed by `A => 1` in one `match` |
 | `unterminated-interpolation` | error | A `{` in a string is not closed. | `"a {1 + 2"` |
-| `unterminated-string` | error | A string literal is not closed on its line. | `"abc` |
+| `unterminated-string` | error | A string literal is not closed on its line, or a raw block is not closed before the end of the file. | `"abc` |
 | `unused-function` | warning | A private function, constant, struct or enum is not used anywhere in its module. | `fn helper() {}` that nothing calls |
 | `unused-import` | error | An imported module is never used in the file. | `import std/text` with no use of `text` |
 | `unused-label` | error | A loop label is never used. | `outer: for i in 0..3 { print(i) }` |
@@ -8864,6 +8891,18 @@ Invalid patterns fail with `Invalid(at, message)`, at the byte offset Python rep
 - The pattern must be a string literal, and flags are written inline.
 - An invalid pattern is a compile error at the literal, `invalid regex at byte N: message`. The offset and message are the ones `compile` would fail with.
 - The result is used through the same functions as a compiled `Regex`, and it matches identically.
+
+A [raw string](#raw-strings) keeps each backslash of a pattern single.
+
+```low
+import std/regex
+
+fn main() {
+    let version = regex.generated(`^\d+\.\d+\.\d+$`)
+    print(regex.is_match(version, "0.3.160"))
+    print(regex.is_match(version, "0.3"))
+}
+```
 
 #### Regex generated pattern checker
 

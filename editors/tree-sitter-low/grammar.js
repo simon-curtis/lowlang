@@ -341,6 +341,7 @@ module.exports = grammar({
       $.float,
       $.char,
       $.string,
+      $.raw_string,
       $.boolean,
       $.parenthesized_expression,
       $.unary_expression,
@@ -397,6 +398,8 @@ module.exports = grammar({
       )),
       token.immediate('"'),
     ),
+
+    raw_string: _ => token(seq('`', /[^`]*/, '`')),
 
     string_content: _ => token.immediate(prec(1, /[^"\\{}\n]+/)),
 

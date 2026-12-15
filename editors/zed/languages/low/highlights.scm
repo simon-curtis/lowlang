@@ -2,6 +2,8 @@
 
 (string) @string
 
+(raw_string) @string
+
 (char) @string
 
 (escape_sequence) @string.escape
