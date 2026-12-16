@@ -40,6 +40,18 @@ The `lowlang.server.path` setting overrides the `low` binary. The `Low: Restart 
 
 Run `zed: install dev extension` and choose `editors/zed`. Zed builds the Rust extension and compiles the grammar at the commit named by `rev` in `extension.toml`. So `rev` must name a commit that contains the current `editors/tree-sitter-low/src`. `low run compiler/tests/editors` fails when `src/` differs from `rev`.
 
+## T3 Code
+
+T3 Code highlights with a bundled Shiki and takes no extensions. `t3code/patch.mjs` writes the VS Code TextMate grammar into the installed `server.asar`, registers it as `low` for fenced code blocks and the code-block language picker, and maps `.low` files to it in the file and diff views. It appends the changed files to the archive and rewrites only the header, so unpacked native modules keep their place. It keeps the unpatched archive as `server.asar.bak` and clears the renderer's HTTP cache, because hashed assets are served `immutable`.
+
+Quit T3 Code, then run:
+
+```sh
+node editors/t3code/patch.mjs
+```
+
+An update replaces `server.asar`, so run it again after each one; on an already patched archive it changes nothing. `--resources=<dir>` names another install, `--output=<file>` writes the patched archive elsewhere and leaves the install alone, and `--cache=<dir>` names another renderer cache. To undo, put `server.asar.bak` back as `server.asar`. The patch finds its sites by text in the minified client, so it fails when a release reshapes the language registry, and it lists the files it changed so a lost extension map shows.
+
 ## Neovim
 
 Requires Neovim 0.11 or later. With lazy.nvim:
