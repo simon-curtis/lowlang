@@ -1,0 +1,658 @@
+import std/sync
+import std/unicode/utf16
+
+extern "ole32" {
+    fn CoInitializeEx(reserved: ptr, model: u32) -> i32
+    fn CoUninitialize()
+    fn CLSIDFromProgID(name: ptr, clsid: ptr) -> i32
+    fn CoCreateInstance(clsid: ptr, outer: ptr, context: u32, iid: ptr, mut out: ptr) -> i32
+}
+
+extern "kernel32" {
+    fn GetCurrentThreadId() -> u32
+}
+
+extern "oleaut32" {
+    fn SysAllocStringLen(text: ptr, length: u32) -> ptr
+    fn SysFreeString(text: ptr)
+    fn SysStringLen(text: ptr) -> u32
+    fn VariantClear(variant: ptr) -> i32
+    fn VariantCopy(to: ptr, from: ptr) -> i32
+    fn SafeArrayGetDim(array: ptr) -> u32
+    fn SafeArrayGetLBound(array: ptr, dimension: u32, mut bound: i32) -> i32
+    fn SafeArrayGetUBound(array: ptr, dimension: u32, mut bound: i32) -> i32
+    fn SafeArrayAccessData(array: ptr, mut data: ptr) -> i32
+    fn SafeArrayUnaccessData(array: ptr) -> i32
+    fn GetActiveObject(clsid: ptr, reserved: ptr, mut unknown: ptr) -> i32
+}
+
+const apartment_threaded: u32 = 2
+const local_or_inproc_server: u32 = 5
+const user_locale: u32 = 0x400
+const changed_mode: i32 = -2147417850
+const class_string: i32 = -2147221005
+const class_not_registered: i32 = -2147221164
+const not_running: i32 = -2147221021
+const unknown_name: i32 = -2147352570
+const exception: i32 = -2147352567
+const call_rejected: i32 = -2147418111
+const retry_later: i32 = -2147417846
+const param_not_found = 0x80020004
+const busy_tries = 100
+const busy_wait_ms = 100
+
+const unknown_query = 0
+const unknown_release = 2
+const dispatch_ids_of_names = 5
+const dispatch_invoke = 6
+
+const flag_method: u16 = 1
+const flag_get: u16 = 2
+const flag_put: u16 = 4
+const property_put_id = 0xFFFFFFFD
+const new_enum_id: i32 = -4
+const enum_next = 3
+const no_more_items: i32 = 1
+
+const vt_empty = 0
+const vt_null = 1
+const vt_i2 = 2
+const vt_i4 = 3
+const vt_r4 = 4
+const vt_r8 = 5
+const vt_cy = 6
+const vt_date = 7
+const vt_bstr = 8
+const vt_dispatch = 9
+const vt_error = 10
+const vt_bool = 11
+const vt_unknown = 13
+const vt_i1 = 16
+const vt_ui1 = 17
+const vt_ui2 = 18
+const vt_ui4 = 19
+const vt_i8 = 20
+const vt_ui8 = 21
+const vt_int = 22
+const vt_uint = 23
+const vt_variant = 12
+const vt_array = 0x2000
+const vt_by_reference = 0x4000
+const vt_element = 0xFFF
+const variant_words = 3
+const excep_words = 8
+
+fn dispatch_iid() -> i64[] {
+    [0x20400, 0x46000000000000C0]
+}
+
+fn enum_iid() -> i64[] {
+    [0x20404, 0x46000000000000C0]
+}
+
+fn method[T](object: ptr, index: i64) -> T {
+    let header: ptr[ptr] = object
+    let table: ptr = load(header)
+    let at: ptr[T] = ptr(i64(table) + index * 8)
+    load(at)
+}
+
+fn offset(base: ptr, bytes: i64) -> ptr {
+    ptr(i64(base) + bytes)
+}
+
+fn hresult(result: i32) -> i64 {
+    i64(result) & 0xFFFFFFFF
+}
+
+fn zeros(count: i64) -> i64[] {
+    var out: i64[] = []
+    for _ in 0..count {
+        out.push(0)
+    }
+    out
+}
+
+fn wide(text: str) -> u16[] {
+    var out = utf16.encode(text)
+    out.push(0)
+    out
+}
+
+fn alloc_text(text: str) -> ptr {
+    let units = wide(text)
+    let at: ptr = pin(units)
+    let made = SysAllocStringLen(at, u32(units.len - 1))
+    unpin(at)
+    made
+}
+
+fn take_text(text: ptr) -> str {
+    if text == null {
+        return ""
+    }
+    let units: ptr[u16] = text
+    let out = utf16.decode_lossy(view(units, i64(SysStringLen(text))))
+    SysFreeString(text)
+    out
+}
+
+fn leave(initialised: bool) {
+    if initialised {
+        CoUninitialize()
+    }
+    sync.unlock_thread()
+}
+
+fn release_at(object: ptr) {
+    let call = method[extern fn(ptr) -> u32](object, unknown_release)
+    let _ = call(object)
+}
+
+fn release_on(handle: ObjectHandle) {
+    if handle.at == null || handle.thread != GetCurrentThreadId() {
+        return
+    }
+    release_at(handle.at)
+}
+
+fn handle_of(object: ptr) -> ObjectHandle {
+    ObjectHandle { at: object, thread: GetCurrentThreadId() }
+}
+
+fn here(handle: ObjectHandle) -> ptr ! Error {
+    if handle.thread != GetCurrentThreadId() {
+        fail WrongThread
+    }
+    handle.at
+}
+
+/// Enters a single-threaded COM apartment and pins the calling green thread to its OS thread until the `Apartment` is released. Every `Object` made inside it is used and released on this green thread, before the `Apartment`. Calls nest.
+pub fn enter() -> Apartment ! Error {
+    sync.lock_thread()
+    let result = CoInitializeEx(null, apartment_threaded)
+    if result < 0 && result != changed_mode {
+        sync.unlock_thread()
+        fail Call("CoInitializeEx", hresult(result))
+    }
+    Apartment { initialised: result >= 0 }
+}
+
+fn class_id(name: str) -> i64[] ! Error {
+    let units = wide(name)
+    let name_at: ptr = pin(units)
+    let clsid = zeros(2)
+    let clsid_at: ptr = pin(clsid)
+    let found = CLSIDFromProgID(name_at, clsid_at)
+    unpin(clsid_at)
+    unpin(name_at)
+    if found < 0 {
+        fail NoClass(name)
+    }
+    clsid
+}
+
+/// Creates an object of the class registered as `name`, such as `Word.Application`. An application that runs as its own process is started. Fails with `NoClass` when no class has that name.
+pub fn create(name: str) -> Object ! Error {
+    let clsid = class_id(name)?
+    let clsid_at: ptr = pin(clsid)
+    let iid = dispatch_iid()
+    let iid_at: ptr = pin(iid)
+    var made: ptr = null
+    let result = CoCreateInstance(clsid_at, null, local_or_inproc_server, iid_at, mut made)
+    unpin(iid_at)
+    unpin(clsid_at)
+    if result == class_not_registered || result == class_string {
+        fail NoClass(name)
+    }
+    if result < 0 {
+        fail Call("CoCreateInstance", hresult(result))
+    }
+    Object { handle: handle_of(made) }
+}
+
+/// Returns the running object of the class registered as `name`, such as the Word the user has open for `Word.Application`. Fails with `NotRunning` when none is running and with `NoClass` when no class has that name.
+pub fn active(name: str) -> Object ! Error {
+    let clsid = class_id(name)?
+    let clsid_at: ptr = pin(clsid)
+    var unknown: ptr = null
+    let result = GetActiveObject(clsid_at, null, mut unknown)
+    unpin(clsid_at)
+    if result == not_running {
+        fail NotRunning(name)
+    }
+    if result < 0 {
+        fail Call("GetActiveObject", hresult(result))
+    }
+    let found = query(unknown, dispatch_iid())
+    release_at(unknown)
+    if found == null {
+        fail Kind("an object driven by name")
+    }
+    Object { handle: handle_of(found) }
+}
+
+/// Reads the property `name` of `object`.
+pub fn get(object: Object, name: str) -> Value ! Error {
+    invoke(here(object.handle)?, name, flag_method | flag_get, [])
+}
+
+/// Reads the property `name` of `object` that takes `args`, such as the `Item` of a collection.
+pub fn get_with(object: Object, name: str, args: Value[]) -> Value ! Error {
+    invoke(here(object.handle)?, name, flag_method | flag_get, args)
+}
+
+/// Writes `value` to the property `name` of `object`.
+pub fn set(object: Object, name: str, value: Value) ! Error {
+    let result = invoke(here(object.handle)?, name, flag_put, [value])?
+    discard(result)
+}
+
+/// Calls the method `name` of `object` with `args` and returns its result. A `Missing` argument takes the method's default.
+pub fn call(object: Object, name: str, args: Value[]) -> Value ! Error {
+    invoke(here(object.handle)?, name, flag_method | flag_get, args)
+}
+
+/// Calls the method `name` of `object` with `args` and releases its result.
+pub fn run(object: Object, name: str, args: Value[]) ! Error {
+    let result = invoke(here(object.handle)?, name, flag_method | flag_get, args)?
+    discard(result)
+}
+
+/// Returns the object that the property `name` of `object` holds. Fails with `Kind` when it holds no object.
+pub fn child(object: Object, name: str) -> Object ! Error {
+    child_with(object, name, [])
+}
+
+/// Returns the object that the member `name` of `object` gives for `args`. Fails with `Kind` when it gives no object.
+pub fn child_with(object: Object, name: str, args: Value[]) -> Object ! Error {
+    let result = invoke(here(object.handle)?, name, flag_method | flag_get, args)?
+    match result {
+        Object(handle) => adopt(handle)
+        _ => fail Kind("an object")
+    }
+}
+
+fn member(object: ptr, name: str) -> i32 ! Error {
+    let units = wide(name)
+    let name_at: ptr = pin(units)
+    let names: i64[] = [i64(name_at)]
+    let names_at: ptr = pin(names)
+    let iid = zeros(2)
+    let iid_at: ptr = pin(iid)
+    let ids = zeros(1)
+    let ids_at: ptr = pin(ids)
+    let call = method[extern fn(ptr, ptr, ptr, u32, u32, ptr) -> i32](object, dispatch_ids_of_names)
+    let result = call(object, iid_at, names_at, 1, user_locale, ids_at)
+    let id_at: ptr[i32] = ids_at
+    let id = load(id_at)
+    unpin(ids_at)
+    unpin(iid_at)
+    unpin(names_at)
+    unpin(name_at)
+    if result == unknown_name {
+        fail NoMember(name)
+    }
+    if result < 0 {
+        fail Call("GetIDsOfNames", hresult(result))
+    }
+    id
+}
+
+fn store_word(base: ptr, bytes: i64, word: i64) {
+    let at: ptr[i64] = offset(base, bytes)
+    store(at, word)
+}
+
+fn store_float(base: ptr, bytes: i64, value: f64) {
+    let at: ptr[f64] = offset(base, bytes)
+    store(at, value)
+}
+
+fn load_word(base: ptr, bytes: i64) -> i64 {
+    let at: ptr[i64] = offset(base, bytes)
+    load(at)
+}
+
+fn load_i32(base: ptr, bytes: i64) -> i64 {
+    let at: ptr[i32] = offset(base, bytes)
+    i64(load(at))
+}
+
+fn load_i16(base: ptr, bytes: i64) -> i64 {
+    let at: ptr[u16] = offset(base, bytes)
+    (i64(load(at)) ^ 0x8000) - 0x8000
+}
+
+fn load_f64(base: ptr, bytes: i64) -> f64 {
+    let at: ptr[f64] = offset(base, bytes)
+    load(at)
+}
+
+fn load_f32(base: ptr, bytes: i64) -> f64 {
+    let at: ptr[f32] = offset(base, bytes)
+    f64(load(at))
+}
+
+fn write_variant(at: ptr, value: Value) {
+    match value {
+        Empty => store_word(at, 0, vt_empty)
+        Null => store_word(at, 0, vt_null)
+        Missing => {
+            store_word(at, 0, vt_error)
+            store_word(at, 8, param_not_found)
+        }
+        Int(number) => {
+            if number >= -2147483648 && number <= 2147483647 {
+                store_word(at, 0, vt_i4)
+                store_word(at, 8, number & 0xFFFFFFFF)
+            } else {
+                store_word(at, 0, vt_i8)
+                store_word(at, 8, number)
+            }
+        }
+        Float(real) => {
+            store_word(at, 0, vt_r8)
+            store_float(at, 8, real)
+        }
+        Date(real) => {
+            store_word(at, 0, vt_date)
+            store_float(at, 8, real)
+        }
+        Bool(flag) => {
+            store_word(at, 0, vt_bool)
+            if flag {
+                store_word(at, 8, 0xFFFF)
+            }
+        }
+        Text(string) => {
+            store_word(at, 0, vt_bstr)
+            store_word(at, 8, i64(alloc_text(string)))
+        }
+        Object(handle) => {
+            store_word(at, 0, vt_dispatch)
+            store_word(at, 8, i64(handle.at))
+        }
+        List(items) => store_word(at, 0, vt_empty)
+        Other(kind) => store_word(at, 0, vt_empty)
+    }
+}
+
+fn free_argument(at: ptr) {
+    if load_word(at, 0) & 0xFFFF == vt_bstr {
+        SysFreeString(ptr(load_word(at, 8)))
+    }
+}
+
+fn query(unknown: ptr, iid: i64[]) -> ptr {
+    let iid_at: ptr = pin(iid)
+    let out = zeros(1)
+    let out_at: ptr = pin(out)
+    let call = method[extern fn(ptr, ptr, ptr) -> i32](unknown, unknown_query)
+    let result = call(unknown, iid_at, out_at)
+    let found = ptr(load_word(out_at, 0))
+    unpin(out_at)
+    unpin(iid_at)
+    if result < 0 {
+        return null
+    }
+    found
+}
+
+fn as_dispatch(unknown: ptr) -> Value {
+    let found = query(unknown, dispatch_iid())
+    release_at(unknown)
+    if found == null {
+        return Other(vt_unknown)
+    }
+    Object(handle_of(found))
+}
+
+fn copy_text(text: ptr) -> str {
+    if text == null {
+        return ""
+    }
+    let units: ptr[u16] = text
+    utf16.decode_lossy(view(units, i64(SysStringLen(text))))
+}
+
+fn element_size(kind: i64) -> i64 {
+    match kind {
+        (vt_variant) => 24
+        (vt_i2) => 2
+        (vt_bool) => 2
+        (vt_i4) => 4
+        (vt_int) => 4
+        (vt_r4) => 4
+        (vt_bstr) => 8
+        (vt_r8) => 8
+        (vt_date) => 8
+        (vt_i8) => 8
+        _ => 0
+    }
+}
+
+fn read_element(at: ptr, kind: i64) -> Value {
+    match kind {
+        (vt_variant) => {
+            let copy = zeros(variant_words)
+            let copy_at: ptr = pin(copy)
+            let _ = VariantCopy(copy_at, at)
+            let value = read_variant(copy_at)
+            unpin(copy_at)
+            value
+        }
+        (vt_i2) => Int(load_i16(at, 0))
+        (vt_bool) => Bool(load_i16(at, 0) != 0)
+        (vt_i4) => Int(load_i32(at, 0))
+        (vt_int) => Int(load_i32(at, 0))
+        (vt_r4) => Float(load_f32(at, 0))
+        (vt_bstr) => Text(copy_text(ptr(load_word(at, 0))))
+        (vt_r8) => Float(load_f64(at, 0))
+        (vt_date) => Date(load_f64(at, 0))
+        (vt_i8) => Int(load_word(at, 0))
+        _ => Other(kind)
+    }
+}
+
+fn read_array(array: ptr, kind: i64) -> Value {
+    let size = element_size(kind)
+    if array == null || size == 0 || SafeArrayGetDim(array) != 1 {
+        return Other(vt_array | kind)
+    }
+    var low: i32 = 0
+    var high: i32 = 0
+    let _ = SafeArrayGetLBound(array, 1, mut low)
+    let _ = SafeArrayGetUBound(array, 1, mut high)
+    var data: ptr = null
+    if SafeArrayAccessData(array, mut data) < 0 {
+        return Other(vt_array | kind)
+    }
+    var items: Value[] = []
+    for index in 0..i64(high) - i64(low) + 1 {
+        items.push(read_element(offset(data, index * size), kind))
+    }
+    let _ = SafeArrayUnaccessData(array)
+    List(items)
+}
+
+fn read_variant(at: ptr) -> Value {
+    let kind = load_word(at, 0) & 0xFFFF
+    if kind & vt_array != 0 && kind & vt_by_reference == 0 {
+        let value = read_array(ptr(load_word(at, 8)), kind & vt_element)
+        let _ = VariantClear(at)
+        return value
+    }
+    match kind {
+        (vt_empty) => Empty
+        (vt_null) => Null
+        (vt_i2) => Int(load_i16(at, 8))
+        (vt_i4) => Int(load_i32(at, 8))
+        (vt_int) => Int(load_i32(at, 8))
+        (vt_i8) => Int(load_word(at, 8))
+        (vt_ui8) => Int(load_word(at, 8))
+        (vt_i1) => Int((load_word(at, 8) & 0xFF ^ 0x80) - 0x80)
+        (vt_ui1) => Int(load_word(at, 8) & 0xFF)
+        (vt_ui2) => Int(load_word(at, 8) & 0xFFFF)
+        (vt_ui4) => Int(load_word(at, 8) & 0xFFFFFFFF)
+        (vt_uint) => Int(load_word(at, 8) & 0xFFFFFFFF)
+        (vt_r4) => Float(load_f32(at, 8))
+        (vt_r8) => Float(load_f64(at, 8))
+        (vt_cy) => Float(f64(load_word(at, 8)) / 10000.0)
+        (vt_date) => Date(load_f64(at, 8))
+        (vt_bool) => Bool(load_i16(at, 8) != 0)
+        (vt_bstr) => Text(take_text(ptr(load_word(at, 8))))
+        (vt_dispatch) => {
+            let object = ptr(load_word(at, 8))
+            if object == null {
+                return Empty
+            }
+            Object(handle_of(object))
+        }
+        (vt_unknown) => {
+            let object = ptr(load_word(at, 8))
+            if object == null {
+                return Empty
+            }
+            as_dispatch(object)
+        }
+        _ => {
+            let _ = VariantClear(at)
+            Other(kind)
+        }
+    }
+}
+
+fn raised(excep_at: ptr) -> Error {
+    let fill = ptr(load_word(excep_at, 48))
+    if fill != null {
+        let deferred: ptr[extern fn(ptr) -> i32] = offset(excep_at, 48)
+        let call = load(deferred)
+        call(excep_at)
+    }
+    let source = take_text(ptr(load_word(excep_at, 8)))
+    let description = take_text(ptr(load_word(excep_at, 16)))
+    SysFreeString(ptr(load_word(excep_at, 24)))
+    var code = load_i32(excep_at, 56) & 0xFFFFFFFF
+    if code == 0 {
+        code = load_word(excep_at, 0) & 0xFFFF
+    }
+    Raised(source, description, code)
+}
+
+fn invoke(object: ptr, name: str, flags: u16, args: Value[]) -> Value ! Error {
+    let id = member(object, name)?
+    let out = zeros(variant_words)
+    let out_at: ptr = pin(out)
+    invoke_into(object, id, name, flags, args, out_at) catch {
+        failure => {
+            unpin(out_at)
+            fail failure
+        }
+    }
+    let value = read_variant(out_at)
+    unpin(out_at)
+    value
+}
+
+fn invoke_into(object: ptr, id: i32, name: str, flags: u16, args: Value[], out_at: ptr) ! Error {
+    let count = args.len
+    let variants = zeros((count + 1) * variant_words)
+    let variants_at: ptr = pin(variants)
+    for index in 0..count {
+        write_variant(offset(variants_at, (count - 1 - index) * variant_words * 8), args[index])
+    }
+    let named: i64[] = [property_put_id]
+    let named_at: ptr = pin(named)
+    let params = zeros(3)
+    let params_at: ptr = pin(params)
+    store_word(params_at, 0, i64(variants_at))
+    if flags == flag_put {
+        store_word(params_at, 8, i64(named_at))
+        store_word(params_at, 16, count | (1 << 32))
+    } else {
+        store_word(params_at, 16, count)
+    }
+    let iid = zeros(2)
+    let iid_at: ptr = pin(iid)
+    let excep = zeros(excep_words)
+    let excep_at: ptr = pin(excep)
+    let call = method[extern fn(ptr, i32, ptr, u32, u16, ptr, ptr, ptr, ptr) -> i32](object, dispatch_invoke)
+    var result = call(object, id, iid_at, user_locale, flags, params_at, out_at, excep_at, null)
+    var tries = 0
+    for (result == call_rejected || result == retry_later) && tries < busy_tries {
+        sleep(busy_wait_ms)
+        tries += 1
+        result = call(object, id, iid_at, user_locale, flags, params_at, out_at, excep_at, null)
+    }
+    for index in 0..count {
+        free_argument(offset(variants_at, index * variant_words * 8))
+    }
+    var failure: Error? = none
+    if result == exception {
+        failure = some(raised(excep_at))
+    } else if result < 0 {
+        failure = some(Call("Invoke {name}", hresult(result)))
+    }
+    unpin(excep_at)
+    unpin(iid_at)
+    unpin(params_at)
+    unpin(named_at)
+    unpin(variants_at)
+    let error = failure ?? return
+    fail error
+}
+
+fn enumerator(out_at: ptr) -> ptr {
+    let kind = load_word(out_at, 0) & 0xFFFF
+    if kind != vt_unknown && kind != vt_dispatch {
+        let _ = VariantClear(out_at)
+        return null
+    }
+    let unknown = ptr(load_word(out_at, 8))
+    if unknown == null {
+        return null
+    }
+    let found = query(unknown, enum_iid())
+    release_at(unknown)
+    found
+}
+
+/// Starts reading the items of the collection `object` in order, as `For Each` does. Reading a collection this way takes one step per item, where its `Item` member may count from the start each time.
+pub fn items(object: Object) -> Items ! Error {
+    let source = here(object.handle)?
+    let out = zeros(variant_words)
+    let out_at: ptr = pin(out)
+    invoke_into(source, new_enum_id, "_NewEnum", flag_method | flag_get, [], out_at) catch {
+        failure => {
+            unpin(out_at)
+            fail failure
+        }
+    }
+    let found = enumerator(out_at)
+    unpin(out_at)
+    if found == null {
+        fail Kind("a collection")
+    }
+    Items { handle: handle_of(found) }
+}
+
+/// Returns the next item of `items`, or `none` after the last.
+pub fn next(items: Items) -> Value? ! Error {
+    let source = here(items.handle)?
+    let out = zeros(variant_words)
+    let out_at: ptr = pin(out)
+    let call = method[extern fn(ptr, u32, ptr, ptr) -> i32](source, enum_next)
+    let result = call(source, 1, out_at, null)
+    if result < 0 {
+        unpin(out_at)
+        fail Call("IEnumVARIANT.Next", hresult(result))
+    }
+    if result == no_more_items {
+        unpin(out_at)
+        return none
+    }
+    let value = read_variant(out_at)
+    unpin(out_at)
+    some(value)
+}

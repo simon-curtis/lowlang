@@ -1588,6 +1588,14 @@ See `### Desktop portals`.
 
 See `### Accessibility`.
 
+## std/com
+
+See `### COM`.
+
+## std/office/word
+
+See `### COM`.
+
 ## std/compress/bzip2
 
 The decoder reads multiple streams and blocks and checks both CRCs. Randomised blocks fail with `Unsupported`.

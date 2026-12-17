@@ -2162,7 +2162,7 @@ The runtime reads some of those variables without `std/os`, so they are part of 
 
 A failure, a crash, a timeout and a skip are never stored. An entry is written to a temporary file in its directory and moved over its name, so several `low test` processes can share the cache. `lowtest` passes `--nocache`, so the `testdata/test` sidecars compare the output of a run that executes every test.
 
-**What is not an input.** Reads made inside a C library or a Windows API outside `std/sys` are not logged, except the database file `std/sql/sqlite` opens: the Windows certificate store `std/crypto/x509` reads, the DNS settings of `std/net` on Windows, the user locale of `std/ui/dwrite` and what the Wayland and xkb libraries read. A network peer, a pipe, the clock and random numbers are not inputs either, so a test that depends on them replays while its logged inputs are unchanged.
+**What is not an input.** Reads made inside a C library or a Windows API outside `std/sys` are not logged, except the database file `std/sql/sqlite` opens: the Windows certificate store `std/crypto/x509` reads, the DNS settings of `std/net` on Windows, the user locale of `std/ui/dwrite`, what a COM object of `std/com` reads and what the Wayland and xkb libraries read. A network peer, a pipe, the clock and random numbers are not inputs either, so a test that depends on them replays while its logged inputs are unchanged.
 
 **Fingerprints.** A fingerprint is computed from the file system and the environment when it is stored and again before each replay. A test is replayed only when every stored fingerprint equals the current one.
 
@@ -3661,6 +3661,8 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/dbus` | The D-Bus wire format and a client and service over Unix sockets. |
 | `std/portal` | A client of the XDG desktop portals over `std/dbus`: file chooser dialogs, `OpenURI`, the settings portal's colour scheme, accent colour and animation preference, and notifications. |
 | `std/atspi` | The AT-SPI2 accessibility bridge over `std/dbus`: an application's accessible tree exported on the accessibility bus, with the events a screen reader follows. |
+| `std/com` | Drives a COM object on Windows by name through `IDispatch`: `enter` an apartment, `create` or find the `active` object of a class, then `get`, `set`, `call` and walk its `items`, with `Value` for arguments and results. Other targets fail with `Unavailable`. |
+| `std/office/word` | Microsoft Word over `std/com`: `start` a hidden Word or `attach` to the running one, `open` or `create` a document, read its `content`, `outline`, `headings`, `paragraphs`, tables and counts, add headings and paragraphs, and save it as a Word file or a PDF. |
 | `std/orm` | Typed queries over field references, row mapping, inserts, updates and deletes, tables created from types, and raw queries mapped onto structs, over an `sql.ConnectionHandle`. |
 | `std/compress/deflate` | DEFLATE, zlib and gzip. |
 | `std/compress/xz` | xz with LZMA2, and `.lzma`. |
@@ -8778,6 +8780,104 @@ A window opened with `ui.open` and `enable_accessibility` was read from outside 
 
 Orca has not been run against it.
 
+### COM
+
+`std/com` drives a COM object by name, as a script does. It needs no type library and no generated binding. Only the Windows target has COM. On the other targets every function fails with `Unavailable`, so a program that uses the module builds for all of them.
+
+```low
+import std/com
+import std/office/word
+
+fn main() ! com.Error {
+    using app = word.attach()?
+    using doc = word.active_document(app)?
+    for heading in word.outline(doc)? {
+        print("{heading.level} {heading.number} {heading.text}")
+    }
+}
+```
+
+#### Apartments and threads
+
+A COM object belongs to the OS thread that made it. `enter()` calls `sync.lock_thread`, so the green thread stays on its OS thread, and then enters a single-threaded apartment with `CoInitializeEx`. Releasing the `Apartment` leaves the apartment and unlocks the thread. Calls nest.
+
+- Every `Object` is made, used and released inside the `Apartment`, on the green thread that entered it. `using` releases last first, so an `Apartment` bound before its objects is released after them.
+- An `ObjectHandle` records its OS thread. A call through it on another thread fails with `WrongThread`, and a release on another thread does nothing.
+- A thread that some other code already put in the multi-threaded apartment keeps that apartment.
+
+#### Objects and values
+
+| Type | Role |
+| --- | --- |
+| `Object` | The owner of one object. Its `drop` calls `Release`. |
+| `ObjectHandle` | The copyable view in `Object.handle`. `adopt(handle)` makes an owner. |
+| `Items` | The owner of a collection's enumerator. |
+| `Value` | An argument or a result. |
+
+| Function | Does |
+| --- | --- |
+| `create(name)` | Creates an object of the class registered under a name such as `Word.Application`, in this process or in the application's own. |
+| `active(name)` | Returns the running object of the class, or fails with `NotRunning`. |
+| `get(object, name)`, `get_with(object, name, args)` | Read a property. |
+| `set(object, name, value)` | Writes a property. |
+| `call(object, name, args)`, `run(object, name, args)` | Call a method. `run` releases the result. |
+| `child(object, name)`, `child_with(object, name, args)` | Read a property or call a method that gives an object, and return its owner. |
+| `items(object)`, `next(items)` | Walk a collection through `_NewEnum` and `IEnumVARIANT`, as `For Each` does. |
+
+A member is found with `GetIDsOfNames` and called with `Invoke`. Reading and calling pass both `DISPATCH_METHOD` and `DISPATCH_PROPERTYGET`, as Visual Basic does, so `get_with` and `call` differ only in name.
+
+| `Value` | `VARIANT` |
+| --- | --- |
+| `Empty`, `Null` | `VT_EMPTY`, `VT_NULL`. |
+| `Missing` | `VT_ERROR` with `DISP_E_PARAMNOTFOUND`, which leaves an optional argument out. |
+| `Int` | `VT_I4` when it fits and `VT_I8` otherwise. Every integer kind is read. |
+| `Float` | `VT_R8`. `VT_R4` and `VT_CY` are read as one. |
+| `Bool`, `Date` | `VT_BOOL`, `VT_DATE`. |
+| `Text` | `VT_BSTR`, converted between UTF-8 and UTF-16. |
+| `Object` | `VT_DISPATCH`. A `VT_UNKNOWN` result is asked for its `IDispatch`. |
+| `List` | A one-dimensional `SAFEARRAY`, read only. |
+| `Other` | Any other kind, read only, with its `VARTYPE`. |
+
+A returned `Object` or a `List` that holds objects carries one reference for each. `adopt` or `as_object` takes a reference over, and `discard` releases the ones a program does not want. `as_int`, `as_float`, `as_bool`, `as_text` and `as_list` read the other kinds and fail with `Kind`.
+
+#### COM errors
+
+| Error | Cause |
+| --- | --- |
+| `NoClass` | No class is registered under the name. |
+| `NotRunning` | `active` found no running object. |
+| `NoMember` | The object has no member of that name. |
+| `Raised` | The object raised an exception. It carries the application's own source and description. |
+| `Call` | Any other failing `HRESULT`, with the name of the call. |
+
+An application that is busy rejects a call. `std/com` repeats a rejected call every 100 ms, up to 100 times.
+
+#### Word
+
+`std/office/word` wraps the Word object model so that a caller holds an `App` and a `Document` and never a COM object. Its functions return strings and plain structs. An `App` enters its own apartment.
+
+| Function | Does |
+| --- | --- |
+| `start()` | Starts a hidden Word with its prompts off. Releasing the `App` quits it without saving. |
+| `attach()` | Finds the Word the user has running. Releasing the `App` leaves Word as it is. |
+| `open(app, path)` | Opens a document read-only. A document that Word already has open is returned untouched. |
+| `create(app)` | Makes a new empty document. |
+| `active_document(app)`, `document(app, name)`, `open_documents(app)` | Reach the documents that are already open. |
+| `name`, `path`, `property`, `pages`, `words`, `characters` | Facts about a document. |
+| `content(doc)` | The whole body text, in one call to Word. |
+| `outline(doc)` | Every heading with its level, number and text, in two calls to Word. |
+| `headings(doc)`, `paragraphs(doc)` | Paragraphs with their text, style and outline level, in several calls per paragraph. |
+| `table_count(doc)`, `table(doc, index)` | The top-level tables and the text of their cells, row by row. |
+| `add_heading`, `add_paragraph` | Add to the end of a document. |
+| `save_as(doc, path)`, `save_pdf(doc, path)` | Write a Word file or a PDF. |
+
+A `Document` that `open` or `create` made is closed without saving when it is released. A `Document` that was already open stays open.
+
+- **Speed.** Word runs as its own process, so each property read crosses into it, and Word does the work. `Paragraphs.Item(n)` counts from the first paragraph, so the module walks collections with `items`. `headings` reads the outline level of every paragraph and the text and style of the headings only. `outline` asks for Word's cross-reference list and is the fast way to a table of contents. `pages` makes Word paginate the document.
+- **Tracked changes.** `open` shows a document it opened as it stands with every tracked change accepted, so its text holds no deleted text. A document that was already open is read as its window shows it. `outline` ignores that view: it leaves out a heading that is deleted whole and keeps deleted text inside a heading.
+- **The saved state.** `words`, `characters` and `property` make Word mark a document as changed. They put the mark back, so reading a document the user has open never makes Word ask to save it.
+- **Limits.** A heading number that holds a space, such as `Section 1`, is split after its first word. A cell that holds a table gives the text of the inner cells with no separator. A style name is the name Word shows in its own language.
+
 ### Regular expressions
 
 `std/regex` compiles a pattern once into a program for a Pike VM. A Pike VM is a Thompson NFA simulation that carries capture slots per thread. Matching therefore takes time linear in the input times the program size and never backtracks.
@@ -10285,9 +10385,9 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - `.maxrss` is a limit on peak memory in KB.
   - `.maxtime` is a limit on the wall-clock time of one run, as a duration such as `1s`. Only programs whose point is speed have one. A program with a `.maxtime` or `.maxrss` runs on its own, not alongside the others.
   - `.needed` lists the shared libraries the binary must link, one per line in sorted order. Without it the binary must be static with no interpreter. A program with one has no Windows build.
-  - `.tags` declares what the runner cannot learn from the program. `simd` marks a program that compiles to vector code and runs a second time with `LOW_SIMD=sse2`, and a third time with `LOW_SIMD=avx512` on a host whose `/proc/cpuinfo` lists `avx512f`, `avx512vl`, `avx512bw` and `avx512dq` (the `run` suite prints whether it does). `linux-only` marks a program that uses operating system services the Windows standard library lacks, such as signals, pseudo-terminals, inotify, Unix sockets, file modes or `/proc`. It marks a program that relies on a Linux kernel guarantee, such as appends from concurrent threads landing whole. Such a program has no Windows build. `debug` builds the program with `-c debug`. `race` builds it with `-c race`, and the `browser` suite leaves it out. `race-check` marks a program whose green threads share memory, which the `race` suite builds with `-c race` beside its `run` build. `lazy-memory` marks a program whose native peak stays below the size of its data because pages never touched are never committed. `native-only` marks a program whose result holds only where a region unmaps its memory, and the `browser` suite leaves it out. `asm-sample` and `link-sample` mark the programs the `asm` and `link` oracle tests assemble and link unless they run the whole corpus, and `wasm-parity` marks the programs `compiler/tests/wasm` runs on the host and under `node`. Every other program builds with `-c release`. `race_write` needs a host with two CPUs, since it passes only when the race is reported. The runner builds each program with `--map` and fails when `simd` and the build it runs disagree: a program has vector code when the map lists a function's `.avx512`, `.avx2` and `.sse2` versions beside its stub.
+  - `.tags` declares what the runner cannot learn from the program. `simd` marks a program that compiles to vector code and runs a second time with `LOW_SIMD=sse2`, and a third time with `LOW_SIMD=avx512` on a host whose `/proc/cpuinfo` lists `avx512f`, `avx512vl`, `avx512bw` and `avx512dq` (the `run` suite prints whether it does). `linux-only` marks a program that uses operating system services the Windows standard library lacks, such as signals, pseudo-terminals, inotify, Unix sockets, file modes or `/proc`. It marks a program that relies on a Linux kernel guarantee, such as appends from concurrent threads landing whole. Such a program has no Windows build. `windows-only` marks a program that uses what only Windows has, such as COM, and the `run`, `examples` and `browser` suites leave it out. `build-only` marks an example that needs software a test host may lack, such as Microsoft Word: the `examples` and `windows` suites build it and do not run it, and the `browser` suite leaves it out. `debug` builds the program with `-c debug`. `race` builds it with `-c race`, and the `browser` suite leaves it out. `race-check` marks a program whose green threads share memory, which the `race` suite builds with `-c race` beside its `run` build. `lazy-memory` marks a program whose native peak stays below the size of its data because pages never touched are never committed. `native-only` marks a program whose result holds only where a region unmaps its memory, and the `browser` suite leaves it out. `asm-sample` and `link-sample` mark the programs the `asm` and `link` oracle tests assemble and link unless they run the whole corpus, and `wasm-parity` marks the programs `compiler/tests/wasm` runs on the host and under `node`. Every other program builds with `-c release`. `race_write` needs a host with two CPUs, since it passes only when the race is reported. The runner builds each program with `--map` and fails when `simd` and the build it runs disagree: a program has vector code when the map lists a function's `.avx512`, `.avx2` and `.sse2` versions beside its stub.
 - `testdata/windows` holds programs that only run on Windows, with `.out`, `.err` and `.maxtime`.
-- `std/<module>/examples` holds the module's examples, with `.out`. An example with no Windows build has a `.tags` of `linux-only`. The runner does not check `simd` for them.
+- `std/<module>/examples` holds the module's examples, with `.out`. An example with no Windows build has a `.tags` of `linux-only`, and one that runs only on Windows has `windows-only`. The runner does not check `simd` for them.
 - `testdata/fail` holds programs that must fail to compile with the errors in `.err`, one per line, each ending with its diagnostic code in brackets. `two_independent_errors` reports two errors from one file, and `root_error_no_cascade` one error for a root mistake its later statements use, with no unused error for the local and the import that only the failed statement reads. File paths in the message are shown relative to the fixture. `.target` names the target to build for, such as `browser/wasm32`. `fixture.read_target` reads it. Without it the program builds for `linux/amd64`.
 - `testdata/lint` holds programs and library modules without a `main`. The `low lint` warnings of each must equal `.warn`, one per line with relative paths. A program without a `.warn` file has none.
 - `testdata/test` holds directories whose tests run with `low test`:
