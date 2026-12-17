@@ -3669,7 +3669,6 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/ssh/agent` | An ssh-agent client over a Unix socket, or on Windows a named pipe. |
 | `std/ssh/sftp` | SFTP version 3. |
 | `std/ssh/login` | Session channels of an SSH server: shells, commands and `sftp` started as the logged-in account, on a pseudoterminal or pipes, with utmp and wtmp records. |
-| `std/ssh/daemon` | An SSH server configured by an `sshd_config` file, authenticating against `/etc/shadow` and `authorized_keys`, with OpenSSH's privilege separation. |
 | `std/mdns` | Multicast DNS (RFC 6762) for the `.local` names of WebRTC host candidates. |
 | `std/stun` | STUN (RFC 8489), with a codec that does not depend on a socket. |
 | `std/ice` | The ICE agent of RFC 8445 without a socket or a clock. |
