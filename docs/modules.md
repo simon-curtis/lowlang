@@ -859,35 +859,6 @@ All three are confined to a root directory.
 
 A session on a terminal leads a new session. The terminal is the controlling terminal of that new session. Without a terminal, its streams are pipes, and standard error is the channel's extended data. The server answers the `shell`, `exec` or `subsystem` request before it sends any of the child's output. The channel gets `exit-status` or `exit-signal` when the child ends. If the channel closes first, the server hangs up the child's process group.
 
-## std/ssh/daemon
-
-`parse_config` reads an `sshd_config` file into `Settings`. It fails on any keyword or value it does not implement. `prepare` loads the host keys into a `Daemon`. `server_config` builds the `ssh.ServerConfig` of the `Daemon`. `serve` listens on every `Port` and `ListenAddress`.
-
-| Function | Description |
-| --- | --- |
-| `check_password` | Checks a password against the user's `/etc/shadow` entry and the root and user policies. |
-| `authorized` | Checks a public key against each `AuthorizedKeysFile`. Under `StrictModes` it uses `safe_path`. It refuses an entry whose options it does not enforce. |
-| `permitted` | Applies `AllowUsers`, `DenyUsers`, `AllowGroups` and `DenyGroups`. |
-| `separation_for` | Returns the `Separation` of the `sshd` or `nobody` user and `/var/empty` or `/run/sshd`. |
-| `serve_separated` | Serves one connection as the unprivileged child of a separated daemon. |
-| `serve_sftp` | Serves SFTP on standard input and output from the working directory, for `Subsystem sftp internal-sftp`. |
-
-With a `Separation`, `serve` starts the daemon's executable again for each connection, as the unprivileged user inside the empty root. That child speaks SSH. Over a Unix socket that carries descriptors, it asks a monitor in the daemon to do these things:
-
-- sign with a host key
-- check a password or key
-- open a terminal
-- start or signal a session
-
-The monitor follows these rules:
-
-- It signs the session identifier first and only hashes after it.
-- It answers for one user.
-- It counts failures.
-- It checks key signatures itself.
-- It builds each program from its own settings for the authenticated account.
-- It starts nothing before authentication.
-
 ## std/mdns
 
 The codec has these functions:
