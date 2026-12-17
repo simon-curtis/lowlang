@@ -8,7 +8,10 @@ Low is a small compiled language, about the size of Go's core. It has a tracing 
 | [`low test`](#low-test) | Runs the tests of the named modules. |
 | [`low mutate`](#low-mutate) | Measures how well the tests of modules catch changes to their code. |
 | [`low build`](#low-build) | Writes an executable or a WebAssembly module. |
-| [`low install`](#low-install) | Builds programs and places them in `LOW_BIN`. |
+| [`low install`](#low-install) | Builds programs, from a directory or a repository, and places them in `LOW_BIN`. |
+| [`low upgrade`](#low-upgrade) | Rebuilds installed programs from their newest sources. |
+| [`low uninstall`](#low-uninstall) | Removes installed programs. |
+| [`low list`](#low-list) | Prints the installed programs. |
 | [`low update`](#low-update) | Moves every dependency to the newest version its range accepts. |
 | [`low publish`](#low-publish) | Adds a tagged version of a package to the package index. |
 | [`low yank`](#low-yank) | Marks a published version as yanked. |
@@ -154,11 +157,68 @@ Writes a native binary, or a WebAssembly module for `browser/wasm32`, from a fil
 
 ### low install
 
-Builds each named program and places its executable in `LOW_BIN` or `~/.low/bin`. The executable is named as `low build` names it. It prints `installed <path>` on standard output for each.
+```
+$ low install
+$ low install cmd/tool
+$ low install github.com/acme/tool
+$ low install https://github.com/acme/tool.git@v1.2.0
+```
+
+Builds each named program and places its executable in `LOW_BIN`, or in `bin` in `LOW_HOME`. `LOW_HOME` is `~/.low` when it is not set. The executable is named as `low build` names it. It prints `installed <path>` on standard output for each.
 
 - `--target` names the host. `-c` picks the configuration as for `low build`, and defaults to `release`. `--subsystem` is a usage error.
 - With no program named, it builds `.` when that directory holds `.low` files. Otherwise it builds every program the project declares (see [Projects](#projects)), each named as `low build` names it.
 - An executable that cannot be replaced is first renamed to the first free `<name>.old<n>`, counting from 1. Each install removes the `<name>.old` and `<name>.old<n>` files it can, and leaves any that are still running. A running executable on Windows, for example, cannot be replaced.
+
+#### Installing a repository
+
+An operand names a repository when it starts with `https://`. An operand without it names one when it is a repository path whose first segment holds a `.`, such as `github.com/acme/tool`, does not end in `.low`, and names no file or directory. A final `.git` is dropped.
+
+- The branch or tag is fetched from `https://<source>` into the mirror of the repository in [the module cache](#the-module-cache), and the tree of its commit is written to `LOW_HOME/repos/<source>` in place of the tree that was there.
+- The commit is the tip of the branch the repository's `HEAD` points to. `<source>@<ref>` takes the tip of the branch `<ref>`, or without such a branch the commit of the tag `<ref>`.
+- The repository holds a `build.low` at its root. `low install` builds every program it declares, or the root when it declares none and holds `.low` files. Its `pre_build` and `post_build` hooks run.
+- A program that an earlier install of the repository placed and the new commit does not declare is removed, with a `removed <path>` line.
+
+#### installed.json
+
+`LOW_HOME/installed.json` records every installed program, and each install replaces the file. Without `LOW_HOME` and a home directory, an install into `LOW_BIN` from a directory records nothing, and one from a repository is an error. `apps` holds one member per program, named as the executable without `.exe` and sorted by name. A new install of a name replaces its member.
+
+| Field | Holds |
+| --- | --- |
+| `installed` | The absolute path of the executable. |
+| `config` | The configuration it was built with. |
+| `path` | The absolute path of the file or directory it was built from. Absent for a repository. |
+| `repo` | The repository path, `github.com/acme/tool`. |
+| `ref` | The branch or tag after the `@`. Absent when the install follows the default branch. |
+| `commit` | The commit that is installed. |
+| `program` | The directory of the program in the repository, `.` for its root. |
+
+### low upgrade
+
+```
+$ low upgrade [name]...
+```
+
+Rebuilds each named program that `installed.json` records, with the configuration it records, and replaces its executable where it is. With no name it upgrades every recorded program.
+
+- A program built from a directory is rebuilt from that directory.
+- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit and its executable exists, nothing is fetched or built, and it prints `<name> is up to date` for each. Otherwise the repository is installed again at that commit.
+- A name that is not recorded is an error before anything is upgraded.
+- A program that fails to upgrade is reported on standard error as `<name>: <error>`. The others are still upgraded, and the exit status is 1.
+
+### low uninstall
+
+```
+$ low uninstall <name>...
+```
+
+Removes the executable of each named program, its `<name>.old<n>` files and its member of `installed.json`, and prints `removed <path>`. It removes `LOW_HOME/repos/<source>` with the last program of a repository. A name that is not recorded is an error.
+
+### low list
+
+Prints one line for each program in `installed.json`, sorted by name: `<name> <path>` for a program built from a directory, and `<name> <repo> <commit>` for a program of a repository, with `@<ref>` after the repository when one is recorded and the first 12 digits of the commit.
+
+**`--json`** prints each record as one JSON object per line, with the fields of `installed.json` after a `name`.
 
 ### low update
 
@@ -2708,7 +2768,7 @@ Fetched dependencies live in a module cache shared by every project of the user.
 
 | Path | Holds |
 | --- | --- |
-| `<cache>/git/<source>` | A bare repository holding the branches and tags of the source. |
+| `<cache>/git/<source>` | A bare repository holding the branches and tags of the source, or the one that `low install` fetched. |
 | `<cache>/deps/<source>@<commit>` | The tree of one commit. |
 
 A tree is written as `git archive` writes it, with `export-ignore` honoured and line endings untouched, and placed by a rename, so a tree is either complete or absent and projects that fetch at once share it. A tree already in the cache is reused.
