@@ -1,0 +1,164 @@
+import target
+import std/file
+import std/filepath
+import std/git
+import std/testing
+import std/text
+
+const tool_source = "example.com/acme/tool"
+
+fn installs_env(c: Commands) -> [str: str] {
+    [
+        "GIT_CONFIG_GLOBAL": "/dev/null"
+        "GIT_CONFIG_NOSYSTEM": "1"
+        "GIT_CONFIG_COUNT": "1"
+        "GIT_CONFIG_KEY_0": "url.file://{c.dir}/repos/.insteadOf"
+        "GIT_CONFIG_VALUE_0": "https://"
+        "LOW_CACHE": "{c.dir}/cache"
+        "LOW_HOME": "{c.dir}/home"
+    ]
+}
+
+fn installs_low(t: *testing.T, c: Commands, args: []str) -> Invocation {
+    invoke(t, c, installs_env(c), c.dir, args)
+}
+
+fn tool_commit(t: *testing.T, c: Commands, programs: []str, word: str) -> str {
+    write_tool(c, programs, word) catch {
+        e => {
+            t.fatal("write {tool_source}: {git.message(e)}")
+            ""
+        }
+    }
+}
+
+fn write_tool(c: Commands, programs: []str, word: str) -> str ! git.Error {
+    let location = "{c.dir}/repos/{tool_source}"
+    let repo = git.init(location, true)?
+    var parents: []str = []
+    let head = git.resolve(repo, "refs/heads/main") or ""
+    if head != "" {
+        parents.push(head)
+    }
+    var manifest = "import std/build\n\n"
+    var entries: []git.TreeEntry = []
+    for program in programs {
+        manifest = "{manifest}build.program(\"{program}\")\n"
+        let source = git.write_object(repo, Blob, bytes("fn main() {{\n    print(\"{program} {word}\")\n}}\n"))?
+        let dir = git.write_tree(repo, [git.TreeEntry { name: "main.low", mode: File, id: source }])?
+        entries.push(git.TreeEntry { name: program, mode: Dir, id: dir })
+    }
+    if programs.len > 0 {
+        let declared = git.write_object(repo, Blob, bytes(manifest))?
+        entries.push(git.TreeEntry { name: "build.low", mode: File, id: declared })
+    }
+    let tree = git.write_tree(repo, entries)?
+    let who = git.Signature { name: "low", email: "low@example.com", time: 1700000000 + parents.len }
+    let commit = git.write_commit(repo, git.Commit { tree, parents, author: who, committer: who, message: "{word}\n" })?
+    git.set_ref(repo, "refs/heads/main", commit)?
+    commit
+}
+
+fn installed_at(c: Commands, name: str) -> str {
+    filepath.clean(file.child_path("{c.dir}/home/bin", target.executable(target.host(), name)))
+}
+
+fn test_install_fetches_a_repository_and_upgrade_follows_its_branch(t: *testing.T, shared: *SharedLow) {
+    let c = new_commands(t, shared)
+    defer file.remove_all(c.dir) or {}
+    let first = tool_commit(t, c, ["hello", "other"], "one")
+    if t.failed() {
+        return
+    }
+    let hello = installed_at(c, "hello")
+    let other = installed_at(c, "other")
+
+    let installed = installs_low(t, c, ["install", "https://{tool_source}.git"])
+    t.equal(installed.err, "")
+    t.equal(installed.out, "installed {hello}\ninstalled {other}\n")
+    t.equal(run_executable(t, hello), "hello one")
+    t.equal(installs_low(t, c, ["list"]).out, "hello {tool_source} {first[..12]}\nother {tool_source} {first[..12]}\n")
+    t.equal(installs_low(t, c, ["upgrade"]).out, "hello is up to date\nother is up to date\n")
+
+    let second = tool_commit(t, c, ["hello"], "two")
+    let upgraded = installs_low(t, c, ["upgrade", "other"])
+    t.equal(upgraded.err, "")
+    t.equal(upgraded.out, "installed {hello}\nremoved {other}\n")
+    t.equal(run_executable(t, hello), "hello two")
+    t.is_true(!file.exists(other))
+    let listed = installs_low(t, c, ["list", "--json"]).out
+    t.is_true(text.contains(listed, "\"name\":\"hello\""))
+    t.is_true(text.contains(listed, "\"commit\":\"{second}\""))
+    t.is_true(text.contains(listed, "\"program\":\"hello\""))
+
+    t.equal(installs_low(t, c, ["uninstall", "hello"]).out, "removed {hello}\n")
+    t.is_true(!file.exists(hello))
+    t.is_true(!file.exists("{c.dir}/home/repos/{tool_source}"))
+    t.equal(installs_low(t, c, ["list"]).out, "")
+    let absent = installs_low(t, c, ["uninstall", "hello"])
+    t.equal(absent.status, 1)
+    t.equal(absent.err, "hello is not installed; low list prints what is\n")
+}
+
+fn test_install_follows_the_branch_or_tag_after_the_at(t: *testing.T, shared: *SharedLow) {
+    let c = new_commands(t, shared)
+    defer file.remove_all(c.dir) or {}
+    let first = tool_commit(t, c, ["hello"], "one")
+    if t.failed() {
+        return
+    }
+    let repo = git.open("{c.dir}/repos/{tool_source}") catch {
+        e => {
+            t.fatal("open {tool_source}: {git.message(e)}")
+            return
+        }
+    }
+    git.set_ref(repo, "refs/tags/v1", first) catch {
+        e => t.fatal("tag {tool_source}: {git.message(e)}")
+    }
+    let _ = tool_commit(t, c, ["hello"], "two")
+
+    t.equal(installs_low(t, c, ["install", "{tool_source}@v1"]).status, 0)
+    t.equal(run_executable(t, installed_at(c, "hello")), "hello one")
+    t.equal(installs_low(t, c, ["list"]).out, "hello {tool_source}@v1 {first[..12]}\n")
+    t.equal(installs_low(t, c, ["upgrade"]).out, "hello is up to date\n")
+    let missing = installs_low(t, c, ["install", "{tool_source}@v2"])
+    t.equal(missing.status, 1)
+    t.equal(missing.err, "{tool_source} has no branch or tag v2\n")
+}
+
+fn test_install_needs_a_build_low_at_the_repository_root(t: *testing.T, shared: *SharedLow) {
+    let c = new_commands(t, shared)
+    defer file.remove_all(c.dir) or {}
+    let _ = tool_commit(t, c, [], "one")
+    if t.failed() {
+        return
+    }
+    let refused = installs_low(t, c, ["install", tool_source])
+    t.equal(refused.status, 1)
+    t.equal(refused.err, "{tool_source} has no build.low at its root\n")
+    t.equal(installs_low(t, c, ["list"]).out, "")
+}
+
+fn test_upgrade_rebuilds_a_program_installed_from_a_directory(t: *testing.T, shared: *SharedLow) {
+    let c = new_commands(t, shared)
+    defer file.remove_all(c.dir) or {}
+    if t.failed() {
+        return
+    }
+    let app = installed_at(c, "app")
+    t.equal(installs_low(t, c, ["install", "app"]).out, "installed {app}\n")
+    t.equal(installs_low(t, c, ["list"]).out, "app {c.app}\n")
+    t.equal(run_executable(t, app), "hello")
+    file.write_text("{c.app}/main.low", "fn main() {{\n    print(\"again\")\n}}\n") catch {
+        e => t.fatal("write {c.app}/main.low: {e}")
+    }
+    t.equal(installs_low(t, c, ["upgrade", "app"]).out, "installed {app}\n")
+    t.equal(run_executable(t, app), "again")
+
+    file.remove_all(c.app) or {}
+    let gone = installs_low(t, c, ["upgrade"])
+    t.equal(gone.status, 1)
+    t.equal(gone.err, "app: {c.app} is missing; low uninstall app removes the program\n")
+    t.equal(installs_low(t, c, ["uninstall", "app"]).out, "removed {app}\n")
+}

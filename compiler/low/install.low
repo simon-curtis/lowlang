@@ -1,22 +1,27 @@
+import compiler
+import fetch
 import native
 import target
 import std/file
 import std/filepath
-import std/os
 import std/text
 
-const install_about = "Builds each program and places its executable in the LOW_BIN directory, named as low build names it. With no operand it installs the current directory when that holds sources, else every program that build.low declares."
+const install_about = "Builds each program and places its executable in the LOW_BIN directory, named as low build names it. With no operand it installs the current directory when that holds sources, else every program that build.low declares; an operand such as github.com/acme/tool[@ref] names a repository, which it fetches to install the programs that its build.low declares."
 
 struct Installed {
-    directory: str
-    name: str
+    stem: str
+    program: str
     staged: str
     installed: str
 }
 
-fn install_command(ps: *Projects, programs: []str, opts: Options, run: native.Run) ! Error {
+struct RepoOperand {
+    source: str
+    reference: str
+}
+
+fn install_command(ps: *Projects, bin: str, programs: []str, opts: Options, run: native.Run) -> []Installed ! Error {
     let host = target.host()
-    let bin = bin_directory()?
     file.mkdir_all(bin) catch {
         e => fail Failed("create {bin}: {e}")
     }
@@ -24,15 +29,16 @@ fn install_command(ps: *Projects, programs: []str, opts: Options, run: native.Ru
     var places: []Installed = []
     let named: [str: str] = [:]
     for program in programs {
-        let name = ps.program_name(program, host)?
+        let stem = ps.program_stem(program)?
+        let name = target.executable(host, stem)
         match named[name] {
             some(other) => fail Failed("{other} and {program} both install as {name}")
             none => {}
         }
         named[name] = program
         let installed = file.child_path(bin, name)
-        let place = Installed { directory: bin, name, staged: "{installed}.new", installed }
-        place.remove_asides()
+        let place = Installed { stem, program, staged: "{installed}.new", installed }
+        remove_asides(bin, name)
         builds.push(Build { program, output: place.staged })
         places.push(place)
     }
@@ -41,23 +47,100 @@ fn install_command(ps: *Projects, programs: []str, opts: Options, run: native.Ru
         place.replace_executable()?
         write_all(1, bytes("installed {filepath.clean(place.installed)}\n"))
     }
+    places
 }
 
-fn bin_directory() -> str ! Error {
-    let explicit = native.variable(native.Variable.Bin)
-    if explicit != "" {
-        return explicit
+fn install_paths(ps: *Projects, apps: *Apps, bin: str, programs: []str, opts: Options, run: native.Run) -> []Installed ! Error {
+    let places = ps.install_command(bin, programs, opts, run)?
+    for place in places {
+        var app = ps.installed_app(place, opts)?
+        app.path = compiler.absolute_path(ps.docs, place.program) catch Front
+        apps.put_app(app)
     }
-    let home = os.home_dir() ?? fail Failed("set {native.variable_name(native.Variable.Bin)} to the directory low install writes to")
-    "{home}/.low/bin"
+    apps.save_apps()?
+    places
 }
 
-fn remove_asides(p: Installed) {
-    let prefix = "{p.name}.old"
-    let names = file.list(p.directory) or { return }
-    for name in names {
-        if text.starts_with(name, prefix) && is_aside_suffix(name[prefix.len..]) {
-            file.remove(file.child_path(p.directory, name)) or {}
+fn install_repo(ps: *Projects, apps: *Apps, spec: RepoOperand, found: fetch.Head, bin: str, opts: Options, run: native.Run) ! Error {
+    let tree = repo_directory(spec.source)?
+    fetch.checkout(ps.docs.disk.cache, spec.source, found, tree) catch Fetch
+    if !file.exists(file.child_path(tree, compiler.manifest_file)) {
+        fail Failed("{spec.source} has no {compiler.manifest_file} at its root")
+    }
+    let project = ps.project_of(tree)? ?? fail Failed("{spec.source} has no {compiler.manifest_file} at its root")
+    let root = project.held.root
+    let places = ps.install_command(bin, project.repo_programs(spec.source, opts.platform)?, opts, run)?
+    let kept: [str: bool] = [:]
+    for place in places {
+        kept[place.stem] = true
+        var app = ps.installed_app(place, opts)?
+        app.repo = spec.source
+        app.reference = spec.reference
+        app.commit = found.commit
+        app.program = "."
+        if place.program != root {
+            app.program = text.trim_prefix(place.program, "{root}/")
+        }
+        apps.put_app(app)
+    }
+    for app in apps.repo_apps(spec.source) {
+        if kept[app.name] == none {
+            apps.remove_app(app)?
+        }
+    }
+    apps.save_apps()?
+}
+
+fn installed_app(ps: *Projects, place: Installed, opts: Options) -> App ! Error {
+    let full = compiler.absolute_path(ps.docs, place.installed) catch Front
+    App { name: place.stem, installed: filepath.clean(full), config: opts.config.name }
+}
+
+fn repo_programs(p: *Project, source: str, platform: target.OS) -> []str ! Error {
+    var dirs: []str = []
+    for declared in p.declared_programs()? {
+        dirs.push(declared.dir)
+    }
+    if dirs.len > 0 {
+        return dirs
+    }
+    let holds = compiler.holds_sources(p.docs, p.held.root, platform) catch Front
+    if !holds {
+        fail Failed("{source} declares no program in its {compiler.manifest_file}")
+    }
+    [p.held.root]
+}
+
+fn repo_operand(operand: str) -> RepoOperand? {
+    let stripped = text.strip_prefix(operand, "https://")
+    var named = stripped ?? operand
+    var reference = ""
+    let at = text.last_index_byte(named, '@')
+    if at >= 0 {
+        reference = named[at + 1..]
+        named = named[..at]
+    }
+    let source = text.trim_suffix(text.trim_suffix(named, "/"), ".git")
+    if !fetch.is_source(source) {
+        return none
+    }
+    if stripped == none && !names_a_host(operand, source) {
+        return none
+    }
+    RepoOperand { source, reference }
+}
+
+fn names_a_host(operand: str, source: str) -> bool {
+    let slash = text.index_byte(source, '/')
+    slash > 0 && text.contains(source[..slash], ".") && !text.ends_with(source, ".low") && !file.exists(operand)
+}
+
+fn remove_asides(directory: str, name: str) {
+    let prefix = "{name}.old"
+    let names = file.list(directory) or { return }
+    for found in names {
+        if text.starts_with(found, prefix) && is_aside_suffix(found[prefix.len..]) {
+            file.remove(file.child_path(directory, found)) or {}
         }
     }
 }
@@ -95,6 +178,22 @@ fn install_main(p: Parsed) ! Error {
     }
     let run = native.start(false)
     let ps = new_projects(run)
-    let programs = default_sources(ps, p.operands, opts.platform, p.command, true)?
-    install_command(ps, programs, opts, run)?
+    var paths: []str = []
+    var repos: []RepoOperand = []
+    for operand in p.operands {
+        match repo_operand(operand) {
+            some(spec) => repos.push(spec)
+            none => paths.push(operand)
+        }
+    }
+    let apps = read_apps()?
+    let bin = bin_directory()?
+    if paths.len > 0 || repos.len == 0 {
+        let programs = default_sources(ps, paths, opts.platform, p.command, true)?
+        let _ = ps.install_paths(apps, bin, programs, opts, run)?
+    }
+    for spec in repos {
+        let found = fetch.head(spec.source, spec.reference) catch Fetch
+        ps.install_repo(apps, spec, found, bin, opts, run)?
+    }
 }
