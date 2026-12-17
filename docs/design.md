@@ -3663,6 +3663,7 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/atspi` | The AT-SPI2 accessibility bridge over `std/dbus`: an application's accessible tree exported on the accessibility bus, with the events a screen reader follows. |
 | `std/com` | Drives a COM object on Windows by name through `IDispatch`: `enter` an apartment, `create` or find the `active` object of a class, then `get`, `set`, `call` and walk its `items`, with `Value` for arguments and results. Other targets fail with `Unavailable`. |
 | `std/office/word` | Microsoft Word over `std/com`: `start` a hidden Word or `attach` to the running one, `open` or `create` a document, read its `content`, `outline`, `headings`, `paragraphs`, tables and counts, add headings and paragraphs, and save it as a Word file or a PDF. |
+| `std/office/docx` | Reads a Word `.docx` file from its bytes, with no Word and on any operating system: `open`, then `content`, `paragraphs` with their style, outline level and list number, `headings`, `tables` and `property`. Tracked changes are read as accepted. |
 | `std/orm` | Typed queries over field references, row mapping, inserts, updates and deletes, tables created from types, and raw queries mapped onto structs, over an `sql.ConnectionHandle`. |
 | `std/compress/deflate` | DEFLATE, zlib and gzip. |
 | `std/compress/xz` | xz with LZMA2, and `.lzma`. |
@@ -8877,6 +8878,67 @@ A `Document` that `open` or `create` made is closed without saving when it is re
 - **Tracked changes.** `open` shows a document it opened as it stands with every tracked change accepted, so its text holds no deleted text. A document that was already open is read as its window shows it. `outline` ignores that view: it leaves out a heading that is deleted whole and keeps deleted text inside a heading.
 - **The saved state.** `words`, `characters` and `property` make Word mark a document as changed. They put the mark back, so reading a document the user has open never makes Word ask to save it.
 - **Limits.** A heading number that holds a space, such as `Section 1`, is split after its first word. A cell that holds a table gives the text of the inner cells with no separator. A style name is the name Word shows in its own language.
+
+### Word documents
+
+`std/office/docx` reads a `.docx` file from its bytes. A `.docx` is a zip archive of XML parts, so the module needs no Word and runs on any operating system. It does not build for `browser/wasm32`, because `std/archive/zip` does not. `open(data)` returns a `Document` of plain data.
+
+| Function | Returns |
+| --- | --- |
+| `paragraphs(doc)` | Every paragraph of the body in order, with its text, style name, outline level and number. Paragraphs inside table cells are included. |
+| `headings(doc)` | The paragraphs with an outline level and some text. |
+| `content(doc)` | The body text, one line per paragraph. |
+| `tables(doc)` | The top-level tables, each as rows of cell text. |
+| `property(doc, key)` | A document property under the name Word gives it, such as `Title` or `Number of pages`. |
+
+#### Parts of the package
+
+The parts are found through the relationship parts, not by fixed names. The package relationships name the main document and the two property parts. The main document's relationships name its styles and its numbering. A document with no numbering part has no numbers. A relationship to something outside the package is ignored. `open_with` passes `zip.Limits` to the archive reader, because a document is untrusted input.
+
+Each part is read with the token reader of `std/xml`, in one pass and without a tree.
+
+#### Reading the body
+
+| In the file | In the result |
+| --- | --- |
+| `w:t` | Text. |
+| `w:tab`, `w:ptab` | `\t`. |
+| `w:br`, `w:cr` | `\n`, except a page or column break, which gives nothing. |
+| `w:noBreakHyphen` | `-`. |
+| `w:instrText` | Nothing. A field shows its result, not its code. |
+| `w:drawing`, `w:pict`, `w:object`, `mc:AlternateContent` | Nothing. Text in a text box or a drawing is left out. |
+| `w:hyperlink`, `w:ins`, `w:moveTo`, `w:sdtContent` and other wrappers | Their content. |
+
+**Tracked changes** are read as accepted:
+
+- A deleted run (`w:del`, `w:moveFrom`) gives no text.
+- A paragraph whose mark is deleted joins the paragraph after it, and the joined paragraph has the style of the later one.
+- A deleted table row is left out, and so is a table with every row deleted.
+- An earlier set of properties (`w:pPrChange` and the like) is ignored.
+
+**Style and level.** A paragraph with no style has the default paragraph style. The outline level is the `w:outlineLvl` of the paragraph, or else of its style, or else of the nearest style it is based on. The style name is the first of the names the file stores, before any alias. A built-in style is stored in lower case, as `heading 1`, and is returned with each word capitalised, as Word shows it. Word shows a few built-in styles under another name, and those are returned as stored.
+
+**Tables.** A cell's text is its paragraphs joined with `\n`, those of a table inside it included. A cell that continues a vertical merge is left out of its row, so a merged cell is listed once.
+
+**Not read:** headers, footers, footnotes and comments.
+
+#### Numbers
+
+Word stores no heading or list number in the body. It stores a list and a level on the paragraph or on its style, and computes the number when it lays the page out. `number` on a `Paragraph` is that computation, so `2.1 Scope` reads as the number `2.1` and the text `Scope`.
+
+| Step | Rule |
+| --- | --- |
+| Which list | The `w:numId` of the paragraph, or else of its style, or else of the nearest style it is based on. `0` means no list, and it switches off a list the style gives. A style whose `w:numPr` holds a `w:ilvl` and no `w:numId` takes the list of the style it is based on only when a level of that list names it in `w:pStyle`; otherwise it has no number. |
+| Which level | The `w:ilvl` of the paragraph. With the paragraph's own `w:numId` and no `w:ilvl`: the `w:ilvl` of its style, or else of the nearest style it is based on. With the list from a style: the level of the list that names the style in `w:pStyle`, or else the style's `w:ilvl`, tried on the paragraph's style first and then on each style it is based on. Otherwise the first level. |
+| Counting | A level starts at its `w:start` and goes up by one for each paragraph on it. A paragraph on a level sets every deeper level back to its start, unless `w:lvlRestart` says otherwise. |
+| Sharing | Two lists (`w:num`) with one definition (`w:abstractNum`) share one count. A `w:startOverride` on a list sets that level to its value on the list's first paragraph on that level, and from then on is the value the level starts at in that list. Where the same `w:lvlOverride` also holds a `w:lvl`, the value is that level's `w:start`. |
+| Text | The `w:lvlText` of the level, with `%1` to `%9` standing for the count of that level in its own `w:numFmt`. `w:isLgl` shows every level as a decimal. |
+
+The formats are `decimal`, `decimalZero`, `upperRoman`, `lowerRoman`, `upperLetter`, `lowerLetter` and `ordinal`. Letters after `Z` repeat, as `AA` and `BB`. Any other format is shown as a decimal. A bullet has no number.
+
+The rules follow what Word shows for files Word writes. Word shows no number for some input it never writes, such as a level whose `w:lvlText` names a deeper level, and `number` is not defined to match there. A definition that names a numbering style in `w:numStyleLink` takes its levels from the definition of that style's list, and keeps a count of its own.
+
+Every numbered paragraph counts: an empty heading, a list item and a paragraph in a table cell. A paragraph in a text box does not: Word numbers it apart from the body, and it is not read.
 
 ### Regular expressions
 

@@ -1596,6 +1596,10 @@ See `### COM`.
 
 See `### COM`.
 
+## std/office/docx
+
+See `### Word documents`.
+
 ## std/compress/bzip2
 
 The decoder reads multiple streams and blocks and checks both CRCs. Randomised blocks fail with `Unsupported`.
