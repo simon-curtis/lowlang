@@ -1100,7 +1100,7 @@ The returned string keeps the whole of the buffer alive, spare capacity included
 
 `a + b` concatenates, and `s += b` appends to a place. A chain such as `a + b + c + d`, with any interpolations inside it, is one operation that allocates the result once.
 
-Appending to a `var` in a loop, as `s += b` or `s = s + b`, costs time in proportion to the bytes appended: the variable keeps spare room after its bytes and grows by doubling. A `str` that is a struct field, a map value, a `mut` parameter or an assigned variable a closure captures is copied whole by each append, and `quadratic-append` warns about one in a loop. Build such a string in a local or a `std/builder` `Builder` and store it once.
+Appending to a `var` in a loop, as `s += b` or `s = s + b`, costs time in proportion to the bytes appended: the variable keeps spare room after its bytes and grows by doubling. A `str` that is a struct field, a map value, a `mut` parameter or an assigned variable a closure captures is copied whole by each append, and `quadratic-append` warns about one in a loop. Build such a string in a local or a `std/builder` `Builder` and store it once. An interpolation that starts with the variable, `s = "{s}{b}"`, always builds a new string, and `quadratic-append` warns about that in a loop too.
 
 `==` and `!=` compare contents. `<`, `<=`, `>` and `>=` compare bytes in order, which for UTF-8 is code point order.
 
@@ -2373,8 +2373,60 @@ The ordinary program's diagnostics for ordinary files do not change.
 | `prefer-let` | A `var` that is never assigned or passed as `mut`. |
 | `dropped-result` | A call whose result is neither `void` nor an error, written as a statement. `let _ = f()` drops it on purpose. |
 | `unreachable` | A statement or tail after one that always leaves the block: `return`, `fail`, `break`, `continue` or a call that never returns. |
-| `quadratic-append` | `s += x` or `s = s + x` in a loop on a `str` that the append copies whole: a field, a map value, a `mut` parameter or a variable a closure captures. |
+| `quadratic-append` | An assignment in a loop that copies all of a `str` or a slice to add to it. |
+| `quadratic-search` | `slices.contains` or `slices.index` in a loop on a slice that the loop pushes to. Only `low lint` applies it. |
+| `needless-slice` | A call to `bytes` or to a function of `std/text`, `std/maps` or `std/slices` whose slice is only walked, measured or read at one index. |
 | `unadopted-handle` | A `let` bound to a view from a `_handle` function that the function only borrows. |
+
+#### Lint: quadratic-append
+
+`quadratic-append` flags three assignments in the body of a loop. Each copies every byte or element gathered so far, so the loop takes time in proportion to the square of what it gathers.
+
+| Assignment | Flagged when the target is | Write |
+| --- | --- | --- |
+| `s += x` or `s = s + x` on a `str` | A field, a map value, a `mut` parameter or a variable a closure captures and assigns. | Append to a `var` local and store it once, or write to a `Builder`. |
+| `s = "{s}…"` on a `str` | Any place. An interpolation builds a new string even for a `var` local. | `s += "…"` |
+| `xs = slices.concat(xs, ys)` | Any place. | `for y in ys { xs.push(y) }` |
+
+The last two rows leave alone a target that starts again on each pass: a local bound inside the loop body, or a place the body also assigns a value that does not read it.
+
+`slices.concat` gives `xs` storage of its own on every pass, and `push` does not. Where another binding shares the elements of `xs`, a `push` that finds spare capacity writes over what that binding sees past its length, as [slice capacity](#slice-capacity) describes.
+
+#### Lint: quadratic-search
+
+`quadratic-search` flags `slices.contains(xs, x)` and `slices.index(xs, x)` in the body of a loop that also calls `xs.push`, when `xs` is bound outside the loop and `x` has a type a map accepts as a key. Each pass searches everything the earlier passes pushed. Only `low lint` applies it, because the search is the faster form while the slice is short: with `str` elements a map overtakes it at about 30. For a slice that grows past that, keep a map of what the slice holds beside it and test the map:
+
+<!-- prelude
+let names = ["a", "b", "a"]
+-->
+```low
+var kept: str[] = []
+let held: [str: bool] = [:]
+for name in names {
+    if held[name] == none {
+        held[name] = true
+        kept.push(name)
+    }
+}
+print(kept)
+```
+
+#### Lint: needless-slice
+
+`needless-slice` flags a call that builds a slice when the code around it uses the slice once and drops it.
+
+| Call | Use | Write |
+| --- | --- | --- |
+| `text.chars(s)` | The sequence of a `for` loop. | `for at, c in s`, where `c` is a `u32` and `s[at..at + text.char_len(c)]` is its piece. |
+| `maps.keys(m)`, `maps.values(m)` | The sequence of a `for` loop whose body stores into no map, deletes from none and passes `m` to no call. | `for k in m`, `for _, v in m` |
+| `maps.keys(m)`, `maps.values(m)` | `.len` | `m.len` |
+| `text.chars(s)` | `.len` | `text.char_count(s)` |
+| `text.split(s, sep)`, `text.split_str(s, sep)` | `.len` | `text.count(s, sep) + 1` |
+| `text.split(s, sep)`, `text.split_str(s, sep)` | `[0]` | `text.cut(s, sep).before` |
+| `slices.filter(xs, test)` | `.len` | `slices.count(xs, test)` |
+| `bytes(s)` | `.len` or an index. | `s.len`, `s[i]` |
+
+A `for` loop over `bytes(s)` is not flagged, because it reads the bytes of `s` in place.
 
 #### Lint: unadopted-handle
 
@@ -3382,6 +3434,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `mut-aliased` | error | One variable is passed as `mut` twice in one call. | `fn swap(mut a: i64, mut b: i64) {}` then `var n = 1` then `swap(mut n, mut n)` |
 | `mut-position` | error | `mut` appears where it is not an argument to a `mut` parameter. | `var n = 1` then `print(mut n)` |
 | `name-clash` | error | A function or constant has the name of a type or function. | `fn i64() {}` |
+| `needless-slice` | warning | A standard function builds a slice that is only walked, measured or read at one index. | `for c in text.chars(s) { print(c) }` |
 | `no-error-type` | error | `fail`, `?` or a `catch` mapper is used in a function without an error type. | `import std/text` then `fn main() { text.parse_int("1")? }` |
 | `not-assignable` | error | An assignment target or `mut` argument is not a place. | `fn f() -> i64 { 1 }` then `f() = 2` |
 | `not-callable` | error | A value that is not a function is called. | `let n = 1` then `n()` |
@@ -3406,7 +3459,8 @@ Every compile error and warning carries a code, printed after the message in bra
 | `private` | error | A private name of another module is used. | `import std/text` then `text.first_in_range("a", 0, 1)` |
 | `propagate-type` | error | `?` passes an error of one enum from a function whose error type is another. | `parse(s)?` in a function declared `! ReadError` |
 | `pub-extern` | error | An `extern` block is marked `pub`. | `pub extern "c" {}` |
-| `quadratic-append` | warning | A loop appends to a `str` that each append copies whole. | `for line in lines { page.text += line }` |
+| `quadratic-append` | warning | A loop adds to a `str` or a slice in a way that copies all of it on each pass. | `for line in lines { page.text += line }` |
+| `quadratic-search` | warning | A loop searches the whole of a slice that it also grows. | `for name in names { if !slices.contains(kept, name) { kept.push(name) } }` |
 | `raw-block-layout` | error | A line of a raw block is indented less than its closing backtick, or text comes before that backtick on its line. | a block whose closing backtick is indented deeper than a line of its text |
 | `rebound` | error | A binding repeats a name already bound in the same scope. | `let n = 1` then `let n = 2` |
 | `receiver-call` | warning | A function that changes its first argument is not called on that argument. | `fn grow(mut xs: i64[]) { xs.push(1) }` then `var xs = [1]` then `grow(mut xs)` |
