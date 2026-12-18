@@ -66,7 +66,12 @@ fn string_views(u: *types.Universe, decls: []*ast.Func) -> [*ast.Call: bool] {
                 Expr(e) => {
                     match e {
                         Binary(x) => lending.compared_views(x)
-                        Call(c) => lending.offer_arguments(c)
+                        Call(c) => {
+                            lending.offer_arguments(c)
+                            if lending.spends(e) {
+                                lending.need(d)
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -195,6 +200,12 @@ fn offer_arguments(lending: *Lending, c: *ast.Call) {
 
 fn sealed(t: *types.Type) -> bool {
     !t.optional && (t.kind == IntKind || t.kind == FloatKind || t.kind == BoolKind || t.kind == StrKind)
+}
+
+fn spends(lending: *Lending, e: ast.Expr) -> bool {
+    let copy = copied_bytes(lending.u, e) ?? return false
+    let local = whole_local(lending.u, copy.args[0]) ?? return false
+    !local.param
 }
 
 fn offer_results(lending: *Lending, d: *ast.Func, body: *ast.Block) {
@@ -365,9 +376,24 @@ fn stale(lending: *Lending, fact: *Lent) -> bool {
     false
 }
 
+struct Spent {
+    copy: *ast.Call
+    local: *ast.Local
+    within: [*ast.Ident: bool]
+}
+
+struct Cycle {
+    declared: [*ast.Local: bool] = [:]
+    copies: [*ast.Call: bool] = [:]
+}
+
 struct Reading {
     lending: *Lending
     fact: *Lent
+    spent: []Spent = []
+    listed: [*ast.Call: bool] = [:]
+    barred: [*ast.Call: bool] = [:]
+    cycles: []Cycle = []
     seen: []*ast.Ident = []
     read: [*ast.Ident: bool] = [:]
     outlived: [*ast.Ident: bool] = [:]
@@ -398,6 +424,11 @@ fn read_body(lending: *Lending, d: *ast.Func, fact: *Lent) {
         }
         true
     })
+    for spent in r.spent {
+        if r.last_use(spent) {
+            lending.handbacks.push(Handback { copy: spent.copy, from: d, local: spent.local })
+        }
+    }
     let makes = fact.settled && holds_bytes(lending.u, d.ret_type ?? lending.u.void)
     fact.fresh = makes && r.hands_back(body)
     for id in r.seen {
@@ -406,6 +437,34 @@ fn read_body(lending: *Lending, d: *ast.Func, fact: *Lent) {
             fact.kept[fact.slots[local] ?? continue] = true
         }
     }
+}
+
+fn last_use(r: *Reading, spent: Spent) -> bool {
+    let slot = r.fact.slots[spent.local] ?? return false
+    if r.barred[spent.copy] != none {
+        return false
+    }
+    var passed = false
+    for id in r.seen {
+        if spent.within[id] != none {
+            passed = true
+            continue
+        }
+        if passed && r.sits_in(id, slot) {
+            return false
+        }
+    }
+    for cycle in r.cycles {
+        if cycle.copies[spent.copy] != none && cycle.declared[spent.local] == none {
+            return false
+        }
+    }
+    true
+}
+
+fn sits_in(r: *Reading, id: *ast.Ident, slot: i64) -> bool {
+    let local = id.ident_local() ?? return false
+    r.fact.slots[local] == slot
 }
 
 fn hands_back(r: *Reading, body: *ast.Block) -> bool {
@@ -547,14 +606,17 @@ fn outlives(r: *Reading, root: ast.Node) {
 }
 
 fn read_stmt(r: *Reading, s: ast.Stmt) {
+    r.root(ast.Node.Stmt(s))
     match s {
         Let(n) => r.read_let(n)
         Assign(n) => r.read_assign(n)
+        For(_) => r.enter_loop(s)
         ForIn(n) => {
             if typ(n.iter).kind == ChanKind || n.parallel != none {
                 r.fact.quiet = false
             }
             r.reads(n.iter)
+            r.enter_loop(s)
         }
         Defer(_) => r.outlives(ast.Node.Stmt(s))
         Spawn(_) => {
@@ -568,6 +630,149 @@ fn read_stmt(r: *Reading, s: ast.Stmt) {
         Send(_) => { r.fact.quiet = false }
         _ => {}
     }
+}
+
+fn enter_loop(r: *Reading, s: ast.Stmt) {
+    let cycle = Cycle {}
+    let u = r.lending.u
+    ast.inspect(ast.Node.Stmt(s), fn(n: ast.Node) -> bool {
+        match n {
+            Stmt(inner) => {
+                match inner {
+                    Let(l) => {
+                        match l.local {
+                            some(local) => { cycle.declared[local] = true }
+                            none => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Expr(e) => {
+                match copied_bytes(u, e) {
+                    some(copy) => { cycle.copies[copy] = true }
+                    none => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    r.cycles.push(cycle)
+}
+
+fn copies_in(u: *types.Universe, n: ast.Node) -> []*ast.Call {
+    var copies: []*ast.Call = []
+    ast.inspect(n, fn(inner: ast.Node) -> bool {
+        match inner {
+            Expr(e) => {
+                match e {
+                    Call(_) => {
+                        match copied_bytes(u, e) {
+                            some(copy) => copies.push(copy)
+                            none => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    copies
+}
+
+fn root(r: *Reading, n: ast.Node) {
+    let u = r.lending.u
+    let found = copies_in(u, n)
+    if found.len == 0 {
+        return
+    }
+    let all = names_under(n)
+    for copy in found {
+        let local = whole_local(u, copy.args[0]) ?? continue
+        let within = names_in(copy.args[0])
+        if r.listed[copy] == none {
+            r.listed[copy] = true
+            r.spent.push(Spent { copy, local, within })
+        }
+        let slot = r.fact.slots[local] ?? continue
+        let safe = r.run_before(n, copy)
+        for id, _ in all {
+            if within[id] == none && safe[id] == none && r.sits_in(id, slot) {
+                r.barred[copy] = true
+            }
+        }
+    }
+}
+
+fn run_before(r: *Reading, n: ast.Node, copy: *ast.Call) -> [*ast.Ident: bool] {
+    let u = r.lending.u
+    let safe: [*ast.Ident: bool] = [:]
+    let keep = fn(e: ast.Expr) {
+        for id, _ in names_in(e) {
+            safe[id] = true
+        }
+    }
+    ast.inspect(n, fn(inner: ast.Node) -> bool {
+        let e = match inner {
+            Expr(e) => e
+            _ => return true
+        }
+        if !holds_copy(u, e, copy) {
+            return false
+        }
+        match e {
+            Block(_) => {
+                keep(e)
+                return false
+            }
+            If(x) => {
+                if !holds_copy(u, x.cond, copy) {
+                    keep(x.cond)
+                }
+            }
+            Match(x) => {
+                if !holds_copy(u, x.x, copy) {
+                    keep(x.x)
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    safe
+}
+
+fn holds_copy(u: *types.Universe, e: ast.Expr, copy: *ast.Call) -> bool {
+    for found in copies_in(u, ast.Node.Expr(e)) {
+        if found == copy {
+            return true
+        }
+    }
+    false
+}
+
+fn names_under(n: ast.Node) -> [*ast.Ident: bool] {
+    let names: [*ast.Ident: bool] = [:]
+    ast.inspect(n, fn(inner: ast.Node) -> bool {
+        match inner {
+            Expr(x) => {
+                match x {
+                    Ident(id) => { names[id] = true }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    names
+}
+
+fn names_in(e: ast.Expr) -> [*ast.Ident: bool] {
+    names_under(ast.Node.Expr(e))
 }
 
 fn fresh_bytes(e: ast.Expr) -> bool {
@@ -643,6 +848,12 @@ fn read_assign(r: *Reading, n: *ast.Assign) {
 
 fn read_expr(r: *Reading, e: ast.Expr) {
     match e {
+        Block(n) => {
+            match n.tail {
+                some(tail) => r.root(ast.Node.Expr(tail))
+                none => {}
+            }
+        }
         Ident(n) => {
             let local = n.ident_local() ?? return
             if r.fact.slots[local] != none {
