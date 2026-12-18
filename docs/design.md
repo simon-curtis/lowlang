@@ -164,7 +164,19 @@ $ low install github.com/acme/tool
 $ low install https://github.com/acme/tool.git@v1.2.0
 ```
 
-Builds each named program and places its executable in `LOW_BIN`, or in `bin` in `LOW_HOME`. `LOW_HOME` is `~/.low` when it is not set. The executable is named as `low build` names it. It prints `installed <path>` on standard output for each.
+Builds each named program and places its executable in `LOW_BIN`, or in `bin` in `LOW_HOME`. `LOW_HOME` is `~/.low` when it is not set. The executable is named as `low build` names it.
+
+**Output.** `low install`, `low upgrade` and `low uninstall` print one row on standard output for each program: its name, what happened to it, and a detail. The names are padded to one width.
+
+| State | Program | Detail |
+| --- | --- | --- |
+| `installed` | Built and placed by `low install`, or by `low upgrade` from a repository that did not hold it at another commit. | The directory or file it was built from, or `<source>[@<ref>]` and the first 12 digits of the commit. |
+| `upgraded` | Of a repository, and moved from one commit to another. | `<source>[@<ref>] <old> -> <new>`, with 12 digits of each commit. |
+| `rebuilt` | Built from a directory by `low upgrade`. | The directory or file it was built from. |
+| `up to date` | Left as it is by `low upgrade`. | As for `installed`. |
+| `removed` | Its executable and record are gone. | The path of the executable. |
+
+`low install` and `low upgrade` end with one line that counts the programs in each state, such as `1 upgraded, 6 up to date`, and `low install` adds ` in <directory>` to name where the executables are. `low upgrade` counts each program that failed as `failed`. The rows are coloured when standard output is a terminal, by the rules of `term.colour_enabled`.
 
 - `--target` names the host. `-c` picks the configuration as for `low build`, and defaults to `release`. `--subsystem` is a usage error.
 - With no program named, it builds `.` when that directory holds `.low` files. Otherwise it builds every program the project declares (see [Projects](#projects)), each named as `low build` names it.
@@ -177,7 +189,7 @@ An operand names a repository when it starts with `https://`. An operand without
 - The branch or tag is fetched from `https://<source>` into the mirror of the repository in [the module cache](#the-module-cache), and the tree of its commit is written to `LOW_HOME/repos/<source>` in place of the tree that was there.
 - The commit is the tip of the branch the repository's `HEAD` points to. `<source>@<ref>` takes the tip of the branch `<ref>`, or without such a branch the commit of the tag `<ref>`.
 - The repository holds a `build.low` at its root. `low install` builds every program it declares, or the root when it declares none and holds `.low` files. Its `pre_build` and `post_build` hooks run.
-- A program that an earlier install of the repository placed and the new commit does not declare is removed, with a `removed <path>` line.
+- A program that an earlier install of the repository placed and the new commit does not declare is removed, with a `removed` row.
 
 #### installed.json
 
@@ -202,7 +214,7 @@ $ low upgrade [name]...
 Rebuilds each named program that `installed.json` records, with the configuration it records, and replaces its executable where it is. With no name it upgrades every recorded program.
 
 - A program built from a directory is rebuilt from that directory.
-- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit and its executable exists, nothing is fetched or built, and it prints `<name> is up to date` for each. Otherwise the repository is installed again at that commit.
+- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit and its executable exists, nothing is fetched or built, and each is `up to date`. Otherwise the repository is installed again at that commit.
 - A name that is not recorded is an error before anything is upgraded.
 - A program that fails to upgrade is reported on standard error as `<name>: <error>`. The others are still upgraded, and the exit status is 1.
 
@@ -212,7 +224,7 @@ Rebuilds each named program that `installed.json` records, with the configuratio
 $ low uninstall <name>...
 ```
 
-Removes the executable of each named program, its `<name>.old<n>` files and its member of `installed.json`, and prints `removed <path>`. It removes `LOW_HOME/repos/<source>` with the last program of a repository. A name that is not recorded is an error.
+Removes the executable of each named program, its `<name>.old<n>` files and its member of `installed.json`, and prints a `removed` row. It removes `LOW_HOME/repos/<source>` with the last program of a repository. A name that is not recorded is an error.
 
 ### low list
 
