@@ -3140,7 +3140,9 @@ The module has these parts:
 - a `Theme` of colour tokens made from a `Scheme` accent, and twelve schemes
 - spacing and type sizes
 - islands, buttons, tabs, menus and a menu bar
-- popovers, dialogs, form cards and tooltips
+- panel headers, tool strips and the insets that line their content up with the rows below at every display scale
+- popovers, tooltips and dialogs on one frame: a caption bar with a close button, a body and a row of buttons
+- split panes with a draggable handle, and a spinner
 - a drawn title bar, pickers and completion lists
 - code blocks with a gutter
 - a scrolling data grid (`sheet_view`)
