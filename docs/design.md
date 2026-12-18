@@ -1085,6 +1085,16 @@ print("{line} {row} {full} {first} {copy} {path}")
 | `bytes(s)` | A copy of the string as a `u8[]`. |
 | `str(b)` | A copy of the bytes as a string. |
 
+`str(b)` always behaves as a copy: a later change to `b` never shows in the string, in a program without a data race. An optimised build that is not `-c race` makes the string share the bytes of `b` where it proves that no change can show:
+
+| `str(b)` is | Shares the bytes when |
+| --- | --- |
+| An operand of `==`, `!=`, `<`, `<=`, `>` or `>=` | It is the right operand, or the other operand is made only of literals, variables, fields, indexing, slicing and other such `str(b)`. |
+| An argument of a function | The function and every function it calls neither store nor return the parameter, start no green thread and never wait, and each other argument is a number, `bool` or `str` made as above. |
+| The value a function returns, or part of it | `b` is a local the function made with a slice literal, `bytes` or `__make`, or a slice of it, named nowhere else in the returned expression, and nothing else can reach its bytes: the function never stores it, captures it, hands it to a green thread or passes it to a function that keeps it. A function with a `defer` or a `region` copies. |
+
+The returned string keeps the whole of the buffer alive, spare capacity included.
+
 #### String concatenation and comparison
 
 `a + b` concatenates, and `s += b` appends to a place. A chain such as `a + b + c + d`, with any interpolations inside it, is one operation that allocates the result once.
@@ -9774,6 +9784,7 @@ The derivations are generated as source:
   - A value that calls a function, can trap or reads the slice itself keeps the push loop.
 - String building:
   - The prelude appends a whole string to a `u8[]` with `__extend`. `__extend` grows the buffer at most once and copies the bytes with the runtime's `rt_memmove`. So concatenation, interpolation, `bytes` and `str(b)` copy in bulk.
+  - `ir.string_views` decides before any function is built which `str(b)` calls share the bytes of `b`, and `str_call` lowers those to the pointer and length of `b`. It reads each function body once into a `Lent`: whether the function is quiet (no channel operation, `select`, `spawn`, `fork`, parallel loop, release or indirect call, and only builtins that never wait), and for each `str` or `u8[]` parameter and each local made with a slice literal, `bytes` or `__make` whether it is kept. A name is kept unless every mention of it is a read: `.len`, an index, a comparison or `+` operand, an interpolation part, the first argument of `push`, `pop`, `truncate`, `__extend` or `__extend_by`, the argument of `bytes`, `str` or `len`, a `for` over it, an immutable `let` of a parameter or a slice of it, or an argument to a parameter of the same type. Quiet and kept then weaken to a fixed point over the calls. `testdata/run/string_views.low` holds the cases that must copy and `testdata/run/string_view_allocations.low` counts the allocations of the cases that share.
   - An integer is formatted by counting its digits against powers of ten, growing the buffer once with `__extend_by` and writing the digits from the end.
   - A concatenation chain and an interpolation, including interpolations and chains nested inside either, are flattened into one list of pieces. Adjacent literal pieces merge.
   - Every piece is evaluated first, in order. The result buffer is allocated once with the grow routine. Its size is the sum of the literal bytes, the lengths of the `str` pieces and the widest rendering of each number (20 for an integer, 25 for a float, 5 for a `bool`). No rendering exceeds that width. The longest float is a negative value with exponent -6 and 17 significant digits, `-0.0000012345678901234567`.

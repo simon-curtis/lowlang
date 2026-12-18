@@ -1,0 +1,611 @@
+import ast
+import builtin
+import lexer
+import types
+
+struct Lending {
+    u: *types.Universe
+    views: [*ast.Call: bool] = [:]
+    facts: [*ast.Func: *Lent] = [:]
+    todo: []*ast.Func = []
+    offers: []Offer = []
+    handbacks: []Handback = []
+}
+
+struct Lent {
+    quiet: bool = true
+    settled: bool = true
+    kept: []bool = []
+    params: i64 = 0
+    slots: [*ast.Local: i64] = [:]
+    callees: []*ast.Func = []
+    handovers: []Handover = []
+}
+
+struct Handover {
+    from: i64
+    callee: *ast.Func
+    to: i64
+}
+
+struct Offer {
+    copy: *ast.Call
+    callee: *ast.Func
+    to: i64
+}
+
+struct Handback {
+    copy: *ast.Call
+    from: *ast.Func
+    local: *ast.Local
+}
+
+fn string_views(u: *types.Universe, decls: []*ast.Func) -> [*ast.Call: bool] {
+    let lending = new(Lending { u })
+    for d in decls {
+        let body = d.body ?? continue
+        lending.offer_results(d, body)
+        ast.inspect(ast.Node.Expr(ast.Expr.Block(body)), fn(n: ast.Node) -> bool {
+            match n {
+                Expr(e) => {
+                    match e {
+                        Binary(x) => lending.compared_views(x)
+                        Call(c) => lending.offer_arguments(c)
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            true
+        })
+    }
+    lending.settle_lending()
+    for offer in lending.offers {
+        let fact = lending.facts[offer.callee] ?? continue
+        if fact.quiet && !fact.kept[offer.to] {
+            lending.views[offer.copy] = true
+        }
+    }
+    for back in lending.handbacks {
+        let fact = lending.facts[back.from] ?? continue
+        let slot = fact.slots[back.local] ?? continue
+        if fact.settled && slot >= fact.params && !fact.kept[slot] {
+            lending.views[back.copy] = true
+        }
+    }
+    lending.views
+}
+
+fn compared_views(lending: *Lending, e: *ast.Binary) {
+    let u = lending.u
+    if !orders(e.op) || typ(e.x) != u.str {
+        return
+    }
+    match copied_bytes(u, e.y) {
+        some(right) => { lending.views[right] = true }
+        none => {}
+    }
+    let left = copied_bytes(u, e.x) ?? return
+    if inert(u, e.y) {
+        lending.views[left] = true
+    }
+}
+
+fn orders(op: lexer.Kind) -> bool {
+    match op {
+        Eq => true
+        NotEq => true
+        Lt => true
+        LtEq => true
+        Gt => true
+        GtEq => true
+        _ => false
+    }
+}
+
+fn byte_slice(u: *types.Universe, t: *types.Type) -> bool {
+    t.kind == SliceKind && !t.optional && types.elem_of(t) == u.u8
+}
+
+fn copied_bytes(u: *types.Universe, e: ast.Expr) -> *ast.Call? {
+    let c = match e {
+        Call(c) => c
+        Receiver(r) => return copied_bytes(u, r.x)
+        _ => return none
+    }
+    if c.builtin != builtin.ID.Str || c.args.len != 1 {
+        return none
+    }
+    c when byte_slice(u, typ(c.args[0]))
+}
+
+fn inert(u: *types.Universe, e: ast.Expr) -> bool {
+    match e {
+        IntLit(_) => true
+        FloatLit(_) => true
+        StrLit(_) => true
+        BoolLit(_) => true
+        Ident(n) => n.ident_func() == none && !n.moved
+        Selector(n) => n.selector_func() == none && inert(u, n.x)
+        Index(n) => inert(u, n.x) && inert(u, n.index)
+        Slicing(n) => inert(u, n.x) && inert_bound(u, n.lo) && inert_bound(u, n.hi)
+        Receiver(n) => inert(u, n.x)
+        Call(_) => {
+            let copy = copied_bytes(u, e) ?? return false
+            inert(u, copy.args[0])
+        }
+        _ => false
+    }
+}
+
+fn inert_bound(u: *types.Universe, e: ast.Expr?) -> bool {
+    match e {
+        some(bound) => inert(u, bound)
+        none => true
+    }
+}
+
+fn offer_arguments(lending: *Lending, c: *ast.Call) {
+    let callee = c.target ?? return
+    if c.builtin != builtin.ID.None || c.extra != none || callee.variadic || callee.param_types.len != c.args.len {
+        return
+    }
+    let u = lending.u
+    var copies: []*ast.Call = []
+    var places: []i64 = []
+    for i, arg in c.args {
+        let copy = copied_bytes(u, arg) ?? {
+            if !sealed(typ(arg)) || !inert(u, arg) {
+                return
+            }
+            continue
+        }
+        if callee.param_types[i] != u.str || callee.params[i].mutable || !inert(u, copy.args[0]) {
+            return
+        }
+        copies.push(copy)
+        places.push(i)
+    }
+    for i, copy in copies {
+        lending.need(callee)
+        lending.offers.push(Offer { copy, callee, to: places[i] })
+    }
+}
+
+fn sealed(t: *types.Type) -> bool {
+    !t.optional && (t.kind == IntKind || t.kind == FloatKind || t.kind == BoolKind || t.kind == StrKind)
+}
+
+fn offer_results(lending: *Lending, d: *ast.Func, body: *ast.Block) {
+    lending.offer_result(d, body.tail)
+    ast.inspect(ast.Node.Expr(ast.Expr.Block(body)), fn(n: ast.Node) -> bool {
+        match n {
+            Stmt(s) => {
+                match s {
+                    Return(ret) => lending.offer_result(d, ret.value)
+                    _ => {}
+                }
+            }
+            Expr(e) => {
+                match e {
+                    Closure(_) => { return false }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+}
+
+fn offer_result(lending: *Lending, d: *ast.Func, value: ast.Expr?) {
+    let result = value ?? return
+    var copies: []*ast.Call = []
+    ast.inspect(ast.Node.Expr(result), fn(n: ast.Node) -> bool {
+        match n {
+            Expr(e) => {
+                match e {
+                    Closure(_) => { return false }
+                    _ => {}
+                }
+                match copied_bytes(lending.u, e) {
+                    some(copy) => copies.push(copy)
+                    none => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    for copy in copies {
+        let local = whole_local(lending.u, copy.args[0]) ?? continue
+        if local.param || mentions(result, local) != mentions(copy.args[0], local) {
+            continue
+        }
+        lending.need(d)
+        lending.handbacks.push(Handback { copy, from: d, local })
+    }
+}
+
+fn whole_local(u: *types.Universe, e: ast.Expr) -> *ast.Local? {
+    match e {
+        Ident(n) => n.ident_local()
+        Slicing(n) => {
+            if !inert_bound(u, n.lo) || !inert_bound(u, n.hi) {
+                return none
+            }
+            whole_local(u, n.x)
+        }
+        _ => none
+    }
+}
+
+fn mentions(e: ast.Expr, local: *ast.Local) -> i64 {
+    let found = new(Counter {})
+    ast.inspect(ast.Node.Expr(e), fn(n: ast.Node) -> bool {
+        match n {
+            Expr(x) => {
+                match x {
+                    Ident(id) => {
+                        if id.ident_local() == local {
+                            found.n += 1
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    found.n
+}
+
+fn need(lending: *Lending, d: *ast.Func) {
+    if lending.facts[d] != none {
+        return
+    }
+    lending.facts[d] = new(Lent {})
+    lending.todo.push(d)
+}
+
+fn settle_lending(lending: *Lending) {
+    var i = 0
+    for i < lending.todo.len {
+        let d = lending.todo[i]
+        let fact = lending.facts[d] ?? panic("a lent function without a fact")
+        lending.read_body(d, fact)
+        i += 1
+    }
+    var changed = true
+    for changed {
+        changed = false
+        for d in lending.todo {
+            let fact = lending.facts[d] ?? panic("a lent function without a fact")
+            if lending.weaken(fact) {
+                changed = true
+            }
+        }
+    }
+}
+
+fn weaken(lending: *Lending, fact: *Lent) -> bool {
+    var changed = false
+    if fact.quiet {
+        for g in fact.callees {
+            let callee = lending.facts[g] ?? panic("a callee without a fact")
+            if !callee.quiet {
+                fact.quiet = false
+                changed = true
+                break
+            }
+        }
+    }
+    for pass in fact.handovers {
+        let callee = lending.facts[pass.callee] ?? panic("a callee without a fact")
+        if !fact.kept[pass.from] && callee.kept[pass.to] {
+            fact.kept[pass.from] = true
+            changed = true
+        }
+    }
+    changed
+}
+
+struct Reading {
+    lending: *Lending
+    fact: *Lent
+    seen: []*ast.Ident = []
+    read: [*ast.Ident: bool] = [:]
+    outlived: [*ast.Ident: bool] = [:]
+}
+
+fn read_body(lending: *Lending, d: *ast.Func, fact: *Lent) {
+    for _ in d.param_types {
+        fact.kept.push(true)
+    }
+    let body = d.body ?? return fact.unread()
+    if d.external != none || d.kernel || d.launched || d.callback || d.variadic || d.parallel.len > 0 || d.param_locals.len != d.param_types.len {
+        return fact.unread()
+    }
+    fact.params = d.param_types.len
+    let r = new(Reading { lending, fact })
+    for i, t in d.param_types {
+        let lendable = (t == lending.u.str && !d.params[i].mutable) || byte_slice(lending.u, t)
+        if lendable && !d.param_locals[i].captured {
+            fact.kept[i] = false
+            fact.slots[d.param_locals[i]] = i
+        }
+    }
+    ast.inspect(ast.Node.Expr(ast.Expr.Block(body)), fn(n: ast.Node) -> bool {
+        match n {
+            Stmt(s) => r.read_stmt(s)
+            Expr(e) => r.read_expr(e)
+            _ => {}
+        }
+        true
+    })
+    for id in r.seen {
+        if r.read[id] == none || r.outlived[id] != none {
+            let local = id.ident_local() ?? continue
+            fact.kept[fact.slots[local] ?? continue] = true
+        }
+    }
+}
+
+fn unread(fact: *Lent) {
+    fact.quiet = false
+    fact.settled = false
+}
+
+fn lent_name(r: *Reading, e: ast.Expr) -> *ast.Ident? {
+    match e {
+        Ident(n) => {
+            let local = n.ident_local() ?? return none
+            n when r.fact.slots[local] != none
+        }
+        Slicing(n) => r.lent_name(n.x)
+        Receiver(n) => r.lent_name(n.x)
+        Ref(n) => r.lent_name(n.x)
+        _ => none
+    }
+}
+
+fn reads(r: *Reading, e: ast.Expr) {
+    match r.lent_name(e) {
+        some(id) => { r.read[id] = true }
+        none => {}
+    }
+}
+
+fn outlives(r: *Reading, root: ast.Node) {
+    ast.inspect(root, fn(n: ast.Node) -> bool {
+        match n {
+            Expr(e) => {
+                match e {
+                    Ident(id) => { r.outlived[id] = true }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+}
+
+fn read_stmt(r: *Reading, s: ast.Stmt) {
+    match s {
+        Let(n) => r.read_let(n)
+        Assign(n) => r.read_assign(n)
+        ForIn(n) => {
+            if typ(n.iter).kind == ChanKind || n.parallel != none {
+                r.fact.quiet = false
+            }
+            r.reads(n.iter)
+        }
+        Defer(_) => { r.fact.settled = false }
+        Spawn(_) => {
+            r.fact.quiet = false
+            r.outlives(ast.Node.Stmt(s))
+        }
+        Fork(_) => {
+            r.fact.quiet = false
+            r.outlives(ast.Node.Stmt(s))
+        }
+        Send(_) => { r.fact.quiet = false }
+        _ => {}
+    }
+}
+
+fn fresh_bytes(u: *types.Universe, e: ast.Expr) -> bool {
+    match e {
+        SliceLit(_) => true
+        Call(c) => c.builtin == builtin.ID.Bytes || c.builtin == builtin.ID.Make
+        _ => false
+    }
+}
+
+fn read_let(r: *Reading, n: *ast.Let) {
+    if n.is_using || n.release != none {
+        r.fact.quiet = false
+    }
+    let local = n.local ?? return
+    if n.pattern != none || local.captured {
+        return
+    }
+    let u = r.lending.u
+    if fresh_bytes(u, n.value) && byte_slice(u, typ(n.value)) {
+        r.fact.slots[local] = r.fact.kept.len
+        r.fact.kept.push(false)
+        return
+    }
+    let id = r.lent_name(n.value) ?? return
+    let owner = id.ident_local() ?? return
+    let slot = r.fact.slots[owner] ?? return
+    if local.mutable || slot >= r.fact.params {
+        return
+    }
+    r.fact.slots[local] = slot
+    r.read[id] = true
+}
+
+fn read_assign(r: *Reading, n: *ast.Assign) {
+    if n.release != none {
+        r.fact.quiet = false
+    }
+    let target = match n.target {
+        Ident(id) => id
+        _ => return
+    }
+    let local = target.ident_local() ?? return
+    if r.fact.slots[local] == none || n.op != lexer.Kind.Assign {
+        return
+    }
+    if fresh_bytes(r.lending.u, n.value) {
+        r.read[target] = true
+        return
+    }
+    let id = r.lent_name(n.value) ?? return
+    if id.ident_local() == local {
+        r.read[target] = true
+        r.read[id] = true
+    }
+}
+
+fn read_expr(r: *Reading, e: ast.Expr) {
+    match e {
+        Ident(n) => {
+            let local = n.ident_local() ?? return
+            if r.fact.slots[local] != none {
+                r.seen.push(n)
+            }
+        }
+        Selector(n) => {
+            if n.selector_property() == builtin.ID.Len {
+                r.reads(n.x)
+            }
+        }
+        Index(n) => r.reads(n.x)
+        Binary(n) => {
+            if orders(n.op) || n.op == lexer.Kind.Plus {
+                r.reads(n.x)
+                r.reads(n.y)
+            }
+        }
+        Interp(n) => {
+            for part in n.parts {
+                match part.render {
+                    some(render) => r.calls(render)
+                    none => r.reads(part.x)
+                }
+            }
+        }
+        Unary(n) => {
+            if n.op == lexer.Kind.LArrow {
+                r.fact.quiet = false
+            }
+        }
+        Select(_) => { r.fact.quiet = false }
+        Region(_) => { r.fact.settled = false }
+        Call(c) => r.read_call(c)
+        _ => {}
+    }
+}
+
+fn calls(r: *Reading, callee: *ast.Func) {
+    r.lending.need(callee)
+    r.fact.callees.push(callee)
+}
+
+fn read_call(r: *Reading, c: *ast.Call) {
+    if c.builtin != builtin.ID.None {
+        return r.read_builtin(c)
+    }
+    let callee = c.target ?? return r.call_through(c)
+    r.calls(callee)
+    if callee.variadic || callee.param_types.len != c.args.len {
+        return
+    }
+    for i, arg in c.args {
+        let id = r.lent_name(arg) ?? continue
+        let local = id.ident_local() ?? continue
+        if callee.param_types[i] != typ(arg) || (typ(arg) == r.lending.u.str && callee.params[i].mutable) {
+            continue
+        }
+        r.fact.handovers.push(Handover { from: r.fact.slots[local] ?? continue, callee, to: i })
+        r.read[id] = true
+    }
+}
+
+fn call_through(r: *Reading, c: *ast.Call) {
+    if c.call_variant() == none {
+        r.fact.quiet = false
+    }
+}
+
+fn read_builtin(r: *Reading, c: *ast.Call) {
+    if !quiet_builtin(c.builtin) {
+        r.fact.quiet = false
+    }
+    match c.builtin {
+        Bytes => r.reads(c.args[0])
+        Str => r.reads(c.args[0])
+        Hash => r.reads(c.args[0])
+        Len => r.reads(c.args[0])
+        VLoad => r.reads(c.args[0])
+        Push => r.reads(c.args[0])
+        Pop => r.reads(c.args[0])
+        Truncate => r.reads(c.args[0])
+        Extend => {
+            r.reads(c.args[0])
+            r.reads(c.args[1])
+        }
+        ExtendBy => r.reads(c.args[0])
+        _ => {}
+    }
+}
+
+fn quiet_builtin(id: builtin.ID) -> bool {
+    match id {
+        New => true
+        Push => true
+        Pop => true
+        Truncate => true
+        Delete => true
+        Bytes => true
+        Str => true
+        Sqrt => true
+        Floor => true
+        Exp => true
+        StrRaw => true
+        SlicePtr => true
+        Bits => true
+        StrView => true
+        Extend => true
+        ExtendBy => true
+        Hash => true
+        Zero => true
+        MulHi => true
+        Make => true
+        Memmove => true
+        Ctz => true
+        Load => true
+        Convert => true
+        VectorCast => true
+        Len => true
+        Index => true
+        CopyInto => true
+        Panic => true
+        VLoad => true
+        VSplat => true
+        VMask => true
+        VShuffle => true
+        VSelect => true
+        VMin => true
+        VMax => true
+        VLane => true
+        VWith => true
+        VAny => true
+        VAll => true
+        _ => false
+    }
+}
