@@ -1083,6 +1083,7 @@ print("{line} {row} {full} {first} {copy} {path}")
 | `for i, c in s` | Each code point with its byte offset. Invalid UTF-8 yields U+FFFD for one byte. |
 | `'a'` | A code point of type `u32`, or `u8` where one is expected. |
 | `bytes(s)` | A copy of the string as a `u8[]`. |
+| `for b in bytes(s)` and `for i, b in bytes(s)` | Each byte as `u8`, read from `s` with no copy. |
 | `str(b)` | A copy of the bytes as a string. |
 
 `str(b)` always behaves as a copy: a later change to `b` never shows in the string, in a program without a data race. An optimised build that is not `-c race` makes the string share the bytes of `b` where it proves that no change can show:
@@ -3462,7 +3463,7 @@ Every module sees these names without an import. A function or a type in a modul
 
 ### `bytes`
 
-`bytes(s: str) -> u8[]` copies a string's bytes into a new slice.
+`bytes(s: str) -> u8[]` copies a string's bytes into a new slice. A `for` loop over `bytes(s)` makes no copy.
 
 ### `close`
 
