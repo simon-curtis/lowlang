@@ -1,0 +1,215 @@
+import native
+import std/atomic
+import std/math
+import std/os
+import std/sys
+import std/term
+import std/text
+import std/time
+
+const frame_millis = 80
+const timing_room = 8
+const bar_cells = 20
+const least_message = 16
+
+struct Status {
+    live: bool
+    busy: bool = false
+    words: chan[str]
+    drawn: chan[bool]
+    meter: Meter
+}
+
+struct Meter {
+    stage: atomic.Value[str]
+    total: atomic.Int
+    done: atomic.Int
+}
+
+struct Spinner {
+    frames: []str
+    styled: bool
+    columns: i64
+    meter: Meter
+}
+
+fn quiet_status() -> *Status {
+    let meter = Meter { stage: atomic.value(""), total: atomic.int(0), done: atomic.int(0) }
+    new(Status { live: false, words: chan[str](1), drawn: chan[bool](1), meter })
+}
+
+fn restart(meter: Meter, stage: str) {
+    atomic.store_value(meter.stage, stage)
+    atomic.store_int(meter.total, 0)
+    atomic.store_int(meter.done, 0)
+}
+
+fn grow(meter: Meter, jobs: i64) {
+    if atomic.load_int(meter.done) >= atomic.load_int(meter.total) {
+        atomic.store_int(meter.done, 0)
+        atomic.store_int(meter.total, jobs)
+        return
+    }
+    let _ = atomic.add_int(meter.total, jobs)
+}
+
+fn watching(status: *Status, run: native.Run) -> native.Run {
+    if !status.live {
+        return run
+    }
+    let meter = status.meter
+    native.watched(run, native.Watch {
+        stage: fn(name: str) { meter.restart(name) }
+        fan: fn(jobs: i64) { meter.grow(jobs) }
+        ended: fn() {
+            let _ = atomic.add_int(meter.done, 1)
+        }
+    })
+}
+
+fn new_status() -> *Status {
+    let status = quiet_status()
+    if (os.env("TERM") ?? "") == "dumb" || !sys.enable_ansi(2) {
+        return status
+    }
+    status.live = true
+    let size = term.size(2) or term.Size { columns: 80, rows: 24 }
+    let spinner = Spinner { frames: spinner_frames(), styled: term.colour_enabled(2), columns: size.columns, meter: status.meter }
+    spawn animate(status.words, status.drawn, spinner)
+    status
+}
+
+fn spinner_frames() -> []str {
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+}
+
+fn say(status: *Status, message: str) {
+    if !status.live {
+        return
+    }
+    status.busy = message != ""
+    status.meter.restart("")
+    status.words <- message
+    let _ = <-status.drawn
+}
+
+fn clear(status: *Status) {
+    if status.busy {
+        status.say("")
+    }
+}
+
+fn animate(words: chan[str], drawn: chan[bool], spinner: Spinner) {
+    var message = ""
+    var task = ""
+    var frame = 0
+    var reached = 0
+    var began = time.monotonic_millis()
+    for {
+        select {
+            said = <-words => {
+                message = said ?? return
+                if message != "" && message != task {
+                    task = message
+                    reached = 0
+                    began = time.monotonic_millis()
+                }
+                spinner.draw(message, frame, reached, time.monotonic_millis() - began)
+                drawn <- true
+            }
+            after(frame_millis) => {
+                if message != "" {
+                    frame += 1
+                    reached = math.max(reached, spinner.meter.cells())
+                    spinner.draw(message, frame, reached, time.monotonic_millis() - began)
+                }
+            }
+        }
+    }
+}
+
+fn draw(spinner: Spinner, message: str, frame: i64, reached: i64, elapsed_millis: i64) {
+    let rest = term.clear_to_end_of_line()
+    if message == "" {
+        write_all(2, bytes("\r{rest}"))
+        return
+    }
+    var timing = ""
+    if elapsed_millis >= 1000 {
+        timing = " {elapsed_millis / 1000}.{elapsed_millis % 1000 / 100}s"
+    }
+    var progress = spinner.meter.bar(reached)
+    var room = spinner.columns - 2 - timing_room - term.visible_width(progress)
+    if room < least_message {
+        progress = ""
+        room = spinner.columns - 2 - timing_room
+    }
+    var line = "{accent(spinner.frames[frame % spinner.frames.len])} {clipped(message, room)}{progress}{muted(timing)}"
+    if !spinner.styled {
+        line = term.strip(line)
+    }
+    write_all(2, bytes("\r{line}{rest}"))
+}
+
+struct Stage {
+    name: str
+    share: i64
+}
+
+fn build_stages() -> []Stage {
+    [
+        Stage { name: "load", share: 2 }
+        Stage { name: "check", share: 3 }
+        Stage { name: "lint", share: 1 }
+        Stage { name: "ir.build", share: 4 }
+        Stage { name: "specialise", share: 2 }
+        Stage { name: "inline", share: 4 }
+        Stage { name: "ir.finish", share: 1 }
+        Stage { name: "codegen", share: 8 }
+        Stage { name: "codegen.merge", share: 1 }
+        Stage { name: "assemble", share: 1 }
+        Stage { name: "layout", share: 1 }
+        Stage { name: "link", share: 1 }
+        Stage { name: "write", share: 1 }
+    ]
+}
+
+fn cells(meter: Meter) -> i64 {
+    let current = atomic.load_value(meter.stage)
+    let total = math.max(atomic.load_int(meter.total), 1)
+    let done = math.min(atomic.load_int(meter.done), total)
+    var before = 0
+    var within = 0
+    var whole = 0
+    for stage in build_stages() {
+        if stage.name == current {
+            before = whole
+            within = stage.share * done
+        }
+        whole += stage.share
+    }
+    (before * total + within) * bar_cells / (whole * total)
+}
+
+fn bar(meter: Meter, reached: i64) -> str {
+    if reached == 0 {
+        return ""
+    }
+    let filled = "  {accent(text.repeat("━", reached))}{muted(text.repeat("─", bar_cells - reached))}"
+    let stage = atomic.load_value(meter.stage)
+    if stage == "" {
+        return filled
+    }
+    "{filled} {muted(stage)}"
+}
+
+fn clipped(message: str, width: i64) -> str {
+    var seen = 0
+    for offset, _ in message {
+        if seen == width {
+            return message[..offset]
+        }
+        seen += 1
+    }
+    message
+}
