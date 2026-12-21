@@ -573,6 +573,8 @@ enum Change {
     Fetch(transport: i64, prefixes: str[])
     FetchMissing(name: str)
     Clone
+    Merge(branch: str)
+    Shallow(transport: i64, depth: i64)
 }
 
 fn random_prefixes(mut r: rand.Rng) -> str[] {
@@ -652,6 +654,40 @@ fn fetch_agrees(src: str, dst: *git.Repository, url: str, prefixes: str[]) -> bo
     head_ok && slices.equal(listed_lines(listing.refs), wanted) && fetched && git_ok(["--git-dir", dst.git_dir, "fsck", "--strict", "--no-dangling"])
 }
 
+fn transport_url(s: Served, src: str, round: i64, transport: i64) -> str {
+    match transport {
+        0 => "http://127.0.0.1:{s.http_port}/src.git"
+        1 => "git://127.0.0.1:{s.daemon_port}/src{round}"
+        3 => "http://127.0.0.1:{s.v0_port}/src.git"
+        4 => "http://127.0.0.1:{s.v2_port}/src.git"
+        _ => src
+    }
+}
+
+fn commits(dir: str) -> str[] {
+    var out = text.lines(git_out(["--git-dir", dir, "rev-list", "--all"]) ?? "error")
+    slices.sort(mut out)
+    out
+}
+
+fn cut_commits(dir: str) -> str[] {
+    text.lines(str(file.read_file("{dir}/shallow") or []))
+}
+
+fn shallow_agrees(s: Served, src: str, dst: *git.Repository, url: str, depth: i64, from_git: bool) -> bool {
+    let scratch = file.temp_dir_pattern(s.dir, "shallow-*") or return false
+    defer file.remove_all(scratch) or {}
+    let model = "{scratch}/model.git"
+    if !git_ok(["clone", "--quiet", "--mirror", "--no-single-branch", "--depth", "{depth}", "file://{src}", model]) {
+        return show_refs("{src}/.git").len == 0
+    }
+    let fresh = git.init("{scratch}/fresh.git", true) or return false
+    let _ = fetch(fresh, url, Options { depth }) or return false
+    let again = fetch(dst, url, Options { depth }) or return false
+    let sound = fn(dir: str) -> bool { git_ok(["--git-dir", dir, "fsck", "--strict", "--no-dangling"]) }
+    slices.equal(commits(fresh.git_dir), commits(model)) && (!from_git || slices.equal(cut_commits(fresh.git_dir), cut_commits(model))) && slices.equal(our_refs(fresh), show_refs(model)) && sound(fresh.git_dir) && sound(dst.git_dir) && slices.equal(listed_lines(again.refs), show_refs("{src}/.git"))
+}
+
 fn apply_change(s: Served, src: str, dst: *git.Repository, round: i64, c: Change) -> bool {
     match c {
         Commit(branch, content) => {
@@ -681,16 +717,12 @@ fn apply_change(s: Served, src: str, dst: *git.Repository, round: i64, c: Change
             }
             false
         }
-        Fetch(transport, prefixes) => {
-            let url = match transport {
-                0 => "http://127.0.0.1:{s.http_port}/src.git"
-                1 => "git://127.0.0.1:{s.daemon_port}/src{round}"
-                3 => "http://127.0.0.1:{s.v0_port}/src.git"
-                4 => "http://127.0.0.1:{s.v2_port}/src.git"
-                _ => src
-            }
-            fetch_agrees(src, dst, url, prefixes)
+        Fetch(transport, prefixes) => fetch_agrees(src, dst, s.transport_url(src, round, transport), prefixes)
+        Merge(branch) => {
+            let _ = git_ok(["-C", src, "merge", "-q", "-s", "ours", "--no-ff", "-m", "merge {branch}", branch])
+            true
         }
+        Shallow(transport, depth) => s.shallow_agrees(src, dst, s.transport_url(src, round, transport), depth, transport == 1 || transport == 3 || transport == 4)
         Clone => {
             let target = file.temp_dir("low-clone") or return false
             defer file.remove_all(target) or {}
@@ -867,6 +899,44 @@ fn test_a_version_0_fetch_into_a_repository_with_common_history_succeeds(t: *tes
         using v0 = net.listen("127.0.0.1", 0) or panic("listen")
         spawn serve_in_background(v0.handle, git_upload_pack_handler(src, false))
         let served = Served { dir, http_port: l.handle.addr.port, daemon_port: 0, v0_port: v0.handle.addr.port, v2_port: 0 }
+        slices.all(changes, fn(c) { apply_change(served, src, dst, round.n, c) })
+    })
+}
+
+fn test_a_fetch_with_a_depth_holds_the_commits_a_shallow_clone_holds_over_every_transport(t: *testing.T) {
+    if !has_git() {
+        testing.skip(t, "needs git on PATH")
+        return
+    }
+    let dir = file.temp_dir("low-remote-shallow-") or panic("temp dir")
+    defer file.remove_all(dir) or {}
+    let daemon = git_daemon(dir) ?? panic("git daemon did not start")
+    using child = process.adopt(daemon.handle)
+    let round = new(Count {})
+    let gen = fn(mut r: rand.Rng) -> Change {
+        match rand.below(mut r, 10) {
+            < 4 => Change.Commit(rand.pick(mut r, ["main", "main", "topic", "fix"]) ?? "main", random_word(mut r))
+            4 => Change.Merge(rand.pick(mut r, ["main", "topic", "fix"]) ?? "main")
+            5 => Change.Tag("v{rand.below(mut r, 5)}", rand.chance(mut r, 0.6), rand.pick(mut r, ["main", "topic"]) ?? "main")
+            6 => Change.Fetch(rand.pick(mut r, [0, 1, 2, 3, 4]) ?? 0, ["refs/heads/", "refs/tags/"])
+            _ => Change.Shallow(rand.pick(mut r, [0, 1, 2, 3, 4]) ?? 0, 1 + rand.below(mut r, 3))
+        }
+    }
+    let _ = t.check_commands(16, 512, 16, gen, fn(changes: Change[]) -> bool {
+        round.n += 1
+        let src = "{dir}/src{round.n}"
+        if !git_ok(["init", "-q", src]) {
+            return false
+        }
+        let src_repo = git.open(src) or return false
+        let dst = git.init("{dir}/dst{round.n}.git", true) or return false
+        using l = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(l.handle, http_handler(src_repo))
+        using v0 = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(v0.handle, git_upload_pack_handler(src, false))
+        using v2 = net.listen("127.0.0.1", 0) or panic("listen")
+        spawn serve_in_background(v2.handle, git_upload_pack_handler(src, true))
+        let served = Served { dir, http_port: l.handle.addr.port, daemon_port: daemon.port, v0_port: v0.handle.addr.port, v2_port: v2.handle.addr.port }
         slices.all(changes, fn(c) { apply_change(served, src, dst, round.n, c) })
     })
 }

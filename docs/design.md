@@ -3966,7 +3966,7 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/archive/cpio` | Reads and writes `newc`, CRC and odc archives, and detects the format per entry: `Reader`, `Writer`, `extract` and `create`. |
 | `std/archive/zip` | Reads zip archives through the central directory, with zip64, stored and deflate entries, CRC-32 checks and limits on entries, sizes and compression ratio. |
 | `std/git` | Reads and writes Git repositories without the `git` program, with `open`, `read`, `refs`, `resolve`, `write_object`, `add_pack`, `user_config` and `export`. |
-| `std/git/remote` | `list` and `fetch` read a remote repository, and `http_handler` serves a repository to Git clients over smart HTTP. |
+| `std/git/remote` | `list` and `fetch` read a remote repository, with its whole history or to a given depth, and `http_handler` serves a repository to Git clients over smart HTTP. |
 | `std/testing` | `T`, passed to a test `fn(*T)`, with `log`, `error`, `fatal`, `skip`, `require` and `sub`, plus `check_property`, `check_commands`, `check_bytes` and `shrink_slice`. `allocations` counts the objects and bytes a call allocates on the heap and in regions, and `allocates` fails a test when the heap count differs from the one it names. |
 | `std/base32` | RFC 4648 base32 with the standard and extended-hex alphabets: `encode`, `encode_unpadded`, `decode`, `encode_hex` and `decode_hex`. |
 | `std/base58` | The Bitcoin alphabet (`encode`, `decode`), the Flickr alphabet (`encode_flickr`, `decode_flickr`) and Base58Check (`encode_check`, `decode_check`), failing at the first bad character. |

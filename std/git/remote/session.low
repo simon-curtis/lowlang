@@ -1,5 +1,6 @@
 import std/git
 import std/io
+import std/slices
 import std/text
 
 struct Session {
@@ -216,17 +217,69 @@ fn v0_listing(s: Session, prefixes: str[]) -> Listed ! Error {
     Listed { refs, head: a.head }
 }
 
-fn fetch_pack(s: Session, wants: str[], haves: str[]) -> u8[] ! Error {
-    if s.version == 2 {
-        return fetch_v2(s, wants, haves)
-    }
-    fetch_v0(s, wants, haves)
+struct Deepen {
+    held: str[]
+    depth: i64
 }
 
-fn fetch_v2(s: Session, wants: str[], haves: str[]) -> u8[] ! Error {
+fn asks(d: Deepen) -> bool {
+    d.held.len > 0 || d.depth > 0
+}
+
+fn lines(d: Deepen) -> u8[] {
+    var out: u8[] = []
+    for id in d.held {
+        io.append(mut out, pkt_line("shallow {id}\n"))
+    }
+    if d.depth > 0 {
+        io.append(mut out, pkt_line("deepen {d.depth}\n"))
+    }
+    out
+}
+
+struct Fetched {
+    pack: u8[] = []
+    shallow: str[] = []
+    unshallow: str[] = []
+    acked: bool = false
+}
+
+fn note_shallow(f: *Fetched, line: str) -> bool {
+    match text.strip_prefix(line, "shallow ") {
+        some(id) => {
+            f.shallow.push(id)
+            return true
+        }
+        none => {}
+    }
+    match text.strip_prefix(line, "unshallow ") {
+        some(id) => {
+            f.unshallow.push(id)
+            return true
+        }
+        none => {}
+    }
+    false
+}
+
+fn fetch_pack(s: Session, wants: str[], haves: str[], d: Deepen) -> *Fetched ! Error {
+    let got = new(Fetched {})
+    if s.version == 2 {
+        got.fetch_v2(s, wants, haves, d)?
+    } else {
+        got.fetch_v0(s, wants, haves, d)?
+    }
+    if got.pack.len == 0 {
+        fail Protocol("a fetch response without a pack")
+    }
+    got
+}
+
+fn fetch_v2(got: *Fetched, s: Session, wants: str[], haves: str[], d: Deepen) ! Error {
     let caps = capabilities_v2(s)?
-    if caps["fetch"] == none {
-        fail Unsupported("server without the fetch command")
+    let features = caps["fetch"] ?? fail Unsupported("server without the fetch command")
+    if d.asks() && !slices.contains(text.fields(features), "shallow") {
+        fail Unsupported("server without shallow fetches")
     }
     var req: u8[] = []
     io.append(mut req, pkt_line("command=fetch\n"))
@@ -237,24 +290,28 @@ fn fetch_v2(s: Session, wants: str[], haves: str[]) -> u8[] ! Error {
     for id in wants {
         io.append(mut req, pkt_line("want {id}\n"))
     }
+    io.append(mut req, d.lines())
     for id in haves {
         io.append(mut req, pkt_line("have {id}\n"))
     }
     io.append(mut req, pkt_line("done\n"))
     io.append(mut req, flush_pkt())
     let answer = s.call(req)?
-    var pack: u8[] = []
     var section = ""
     let p = pkt_reader(answer)
     for p.more() {
         match p.next_packet()? {
             Data(b) => {
                 if section == "packfile" {
-                    sideband(b, mut pack)?
+                    sideband(b, mut got.pack)?
                     continue
                 }
                 check_err(b)?
-                section = line_of(b)
+                if section == "" {
+                    section = line_of(b)
+                } else if section == "shallow-info" && !got.note_shallow(line_of(b)) {
+                    fail Protocol("a shallow-info line {line_of(b)}")
+                }
             }
             Delim => {
                 section = ""
@@ -263,13 +320,9 @@ fn fetch_v2(s: Session, wants: str[], haves: str[]) -> u8[] ! Error {
             End => break
         }
     }
-    if pack.len == 0 {
-        fail Protocol("a fetch response without a pack")
-    }
-    pack
 }
 
-fn fetch_v0(s: Session, wants: str[], haves: str[]) -> u8[] ! Error {
+fn fetch_v0(got: *Fetched, s: Session, wants: str[], haves: str[], d: Deepen) ! Error {
     let a = v0_advertised(s)?
     var offered: [str: bool] = [:]
     for cap in a.caps {
@@ -289,6 +342,12 @@ fn fetch_v0(s: Session, wants: str[], haves: str[]) -> u8[] ! Error {
             caps.push(cap)
         }
     }
+    if d.asks() {
+        if offered["shallow"] == none {
+            fail Unsupported("server without shallow fetches")
+        }
+        caps.push("shallow")
+    }
     caps.push(agent_line())
     var req: u8[] = []
     for i in 0..wants.len {
@@ -298,44 +357,47 @@ fn fetch_v0(s: Session, wants: str[], haves: str[]) -> u8[] ! Error {
             io.append(mut req, pkt_line("want {wants[i]}\n"))
         }
     }
+    io.append(mut req, d.lines())
     io.append(mut req, flush_pkt())
     for id in haves {
         io.append(mut req, pkt_line("have {id}\n"))
     }
     io.append(mut req, pkt_line("done\n"))
-    let answer = s.call(req)?
+    got.read_v0(s.call(req)?, band)?
+    if !got.acked && d.depth > 0 {
+        got.read_v0(s.call([])?, band)?
+    }
+}
+
+fn read_v0(got: *Fetched, answer: u8[], band: bool) ! Error {
     let p = pkt_reader(answer)
-    var pack: u8[] = []
-    var acked = false
     for p.more() {
-        if acked && !band && raw_pack_at(answer, p.at) {
-            io.append(mut pack, answer[p.at..])
+        if got.acked && !band && raw_pack_at(answer, p.at) {
+            io.append(mut got.pack, answer[p.at..])
             break
         }
         match p.next_packet()? {
             Data(b) => {
                 let line = line_of(b)
                 if line == "NAK" || text.starts_with(line, "ACK ") {
-                    acked = true
-                } else if acked && band {
-                    sideband(b, mut pack)?
+                    got.acked = true
+                } else if got.acked && band {
+                    sideband(b, mut got.pack)?
+                } else if !got.acked && got.note_shallow(line) {
+                    continue
                 } else {
                     check_err(b)?
                     fail Protocol("a fetch answer {line}")
                 }
             }
             Flush => {
-                if acked {
+                if got.acked {
                     break
                 }
             }
             _ => {}
         }
     }
-    if pack.len == 0 {
-        fail Protocol("a fetch response without a pack")
-    }
-    pack
 }
 
 fn raw_pack_at(data: u8[], at: i64) -> bool {
