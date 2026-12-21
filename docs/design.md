@@ -10183,6 +10183,7 @@ Calling convention:
   - a struct or enum layout;
   - an existing function's signature;
   - the name, type or order of a closure's captured variables;
+  - the place of a closure among the closures of its function, found by its source text. A closure is named by that place, so a closure inserted ahead of others, removed from ahead of them or swapped with one would leave each running closure with another's body. Editing a closure where it stands, or adding one after the others, is patched;
   - `main`;
   - more functions than `fn_table` has entries.
 
