@@ -1,6 +1,6 @@
 # Fine-grained reactivity for `std/ui` and Islands
 
-Status: design. Nothing in this document is implemented. Section 12 is the proof of concept that decides whether any of it is built.
+Status: design. Nothing in this document is on `main`. The proof of concept is on branch `poc/ui-signals`, and section 12 holds its results.
 
 Evidence in this document carries one of three labels:
 
@@ -609,6 +609,12 @@ The protocol:
 
 A window under `ui.run(app, render)` is one dynamic region, and a reload reruns it. That is today's behaviour.
 
+The proof of concept ran this protocol by hand (section 12). The list of indices is not enough, and the protocol needs three more things from the patcher:
+
+- **A notice on every host.** Windows posts `LowHotReload` after a patch. Linux posts nothing, so a patched binding whose sources are still keeps its old text.
+- **An identity for a closure that does not depend on position.** A closure is named by its place in its function, as `panel..c1..c2`. Inserting a closure ahead of others renumbers them, and each live binding then runs another closure's body against its own environment. A recorded index names the wrong closure after such a patch.
+- **A restart when capture names or their order change.** The restart rule compares layout. Two captures of one type that swap order pass it, and the patched body reads each from the other's slot. Step 4 cannot cover this case, because a closure made outside every scope survives a mount. The `render` closure made in `main` is one. Issue #514 is this fault in `low dev` with no UI code.
+
 ### What the compiler does not do
 
 | Idea | Verdict |
@@ -784,7 +790,7 @@ The graph alone, same build **[measured here]**. The two right-hand columns are 
 
 ### Expected after the change
 
-All **[inferred]**. The proof of concept measures each.
+All **[inferred]**. Section 12 holds what the proof of concept measured.
 
 | Operation | Today | Retained pipeline, `render` kept | Bound properties |
 | --- | --- | --- | --- |
@@ -895,12 +901,12 @@ Compared with zgui and Solid: one spelling for a property in place of two, a dev
 
 ### Open questions
 
-- Does the collector skip a slice of pointer-free structs, and what does a 100,000-node graph cost in a pause?
+- What part of the retained heap makes the 122 ms pause at 100,000 rows, and how far do smaller `Laid` and layout nodes bring it down?
 - Does `lazy` belong in a language whose goal is "one way to declare"? The alternative is two builders for each property.
 - Should a read during mount make the scope a dynamic region, in place of a panic? It is always correct, but a scope that creates signals and then runs again loses them.
 - Is breaking `signal` to take `T: Eq` right, or should `signal` stay unconstrained and a second constructor compare?
 - Is level 2 damage worth a persistent target on a compositor that already redraws the whole window?
-- Does the capture-set restart rule in `low dev` relax as section 7 assumes?
+- What names a closure across a patch, so that an inserted closure does not renumber the others (section 7)?
 - `set_tracked_frames` has no job once a window draws only when a bit is set. Does anything depend on untracked frames drawing state kept outside signals?
 - How does a `resource` read its sources on one green thread and do its work on another without copying large values?
 
@@ -936,6 +942,77 @@ One branch, about two weeks, no public API change, nothing merged.
 - The retained `render` mode meets its target and the bound mode adds little. Then build stages 0 to 3 of the roadmap and leave the rest.
 - Mount cost or pauses miss. Then bindings are kept for hot paths only, by hand.
 - The remount protocol needs more of the patcher than a list of indices.
+
+### Results
+
+Branch `poc/ui-signals` at `91e29eba8`, built on `7ddb4c861`. Release build, headless, no GPU, i7-8700K, Linux. Times are the best of 15 runs. The three modes are today's pipeline, retained with `render` (`ui.set_retained`), and retained with bindings (`ui.set_mounted`). The program is `std/ui/_bench`.
+
+Against the targets:
+
+| Measure | Target | Measured | Holds |
+| --- | --- | --- | --- |
+| One label changes, retained with `render` | under 8 ms | 7.6 ms | yes |
+| One label changes, bound | under 1 ms | 0.34 ms | yes |
+| Equal value written | zero bindings, zero layout nodes | zero layout nodes with `render`, no frame and zero bindings when bound | yes |
+| Mount, bound | under 235 ms | 112 ms | yes |
+| Longest collector pause at 100,000 rows | under 8 ms | 122 ms bound, 232 ms today | no |
+| One write to a signal 10,000 bindings read | under 20 ms | 1.7 ms | yes |
+
+At 3,000 rows:
+
+| Scenario | Today | Retained with `render` | Bound |
+| --- | --- | --- | --- |
+| First frame | 106 ms | 110 ms | 112 ms |
+| One label changes | 104 ms | 7.6 ms | 0.34 ms |
+| Equal value written | 100 ms | 8.0 ms | no frame |
+| One row's own label changes | 108 ms | 14.0 ms | 6.1 ms |
+| Every row written at once | 92 ms | 81 ms | 62 ms |
+| Hover over a plain row | a frame | no frame | no frame |
+| Hover over a styled row | 104 ms | 15.7 ms | 9.3 ms |
+| Longest collector pause | 9.0 ms | 5.0 ms | 4.2 ms |
+
+At larger sizes:
+
+| Measure | Today | Retained with `render` | Bound |
+| --- | --- | --- | --- |
+| One label changes, 100,000 rows | 3,907 ms | 269 ms | 13.7 ms |
+| Longest collector pause, 10,000 rows | 27.1 ms | 17.4 ms | 18.8 ms |
+| Longest collector pause, 100,000 rows | 232 ms | not measured on this commit | 122 ms |
+| Live heap for each element, 10,000 rows | 3,824 bytes | 3,209 bytes | 3,348 bytes |
+
+The graph alone, at 10,000 effects on one signal: one write takes 1.7 ms and disposing them takes 0.25 ms. `reactive_test.low` passes unchanged. On the branch base the same write took 864 ms as the best of 15 runs.
+
+What the numbers say:
+
+- The retained pipeline gives a 14 times saving on a label change with no API change. Bindings give another 22 times.
+- Mounting costs 6% more than today's first frame. The mount cost that zgui reports does not appear at this size.
+- The pause target at 100,000 rows misses by 15 times. The pause follows the size of the live heap **[inferred]**, and today's pipeline pauses for longer at the same size. The pause fits a 60 Hz frame up to about 10,000 rows.
+- An element costs about 3.3 KB of live heap in every mode. `Laid` holds an `Element` of 848 bytes, and a layout node is 600 bytes. Neither is packed.
+- The collector does not scan a slice of pointer-free structs, so the graph adds little to a pause.
+- Hot reload meets the stop condition. Section 7 lists what the patcher must add.
+
+Hot reload under `low dev`, with `std/ui/_hot` and a mount triggered by hand through `ui.remount`:
+
+| Edit | Before the mount | After the mount |
+| --- | --- | --- |
+| A string in a binding whose signal changes | New text at the next change | Correct |
+| A string in a binding whose signal is still | Old text | Correct |
+| A static `text` in the component body | Old text | Correct |
+| A binding added after the others | Not shown | Correct |
+| A binding inserted ahead of the others | Wrong text in every binding | Wrong text in every binding that reads a passed-in signal |
+| A closure gains a capture of another type | Restart | Restart |
+
+A signal passed into the component kept its value across the mount. A signal made inside it took its first value again.
+
+What the branch does not do:
+
+- Reconcile is by position, with no keys.
+- Only `div` and `text` are retained.
+- The skip of `render` assumes one `render` function and no hover read inside it.
+- A bound root element never updates.
+- Nothing checks a read during mount.
+- Marking and disposal in the graph recurse, and no budget stops a cycle.
+- No GPU was present, so upload and submit are not measured.
 
 ## 13. Roadmap
 
