@@ -3141,7 +3141,7 @@ The module has these parts:
 - spacing and type sizes
 - islands, buttons, tabs, menus and a menu bar
 - panel headers, tool strips and the insets that line their content up with the rows below at every display scale
-- popovers, tooltips and dialogs on one frame: a caption bar with a close button, a body and a row of buttons
+- popovers, tooltips and dialogs on one frame, drawn as a window of its own: a title bar with a close button that moves it, a body in an island, a row of buttons and edges that resize it
 - split panes with a draggable handle, and a spinner
 - a drawn title bar, pickers and completion lists
 - code blocks with a gutter
