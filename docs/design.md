@@ -10182,7 +10182,7 @@ Calling convention:
   - the set of modules that call `__static_block`;
   - a struct or enum layout;
   - an existing function's signature;
-  - a closure's captured variables;
+  - the name, type or order of a closure's captured variables;
   - `main`;
   - more functions than `fn_table` has entries.
 
