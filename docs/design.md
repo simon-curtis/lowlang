@@ -2690,6 +2690,7 @@ build.file_info("CompanyName", "Example Ltd")
 build.file_info("ProductName", "Test App")
 build.pre_build("npm", ["install"])
 build.post_build("npm", ["run", "clean"])
+build.pre_build_on("windows/amd64", "dotnet", ["publish", "-r", "win-x64"])
 ```
 
 A `build.low` at the project root describes the project: its name and version, its dependencies, where its modules live, the programs it builds and the commands to run around a build.
@@ -2711,6 +2712,8 @@ The compiler reads `build.low` from its source and never runs it. It therefore h
 | `file_info(key, value)` | One string of the Windows version information. | Once per key |
 | `pre_build(program, args)` | A command to run before a build. | Any |
 | `post_build(program, args)` | A command to run after a build. | Any |
+| `pre_build_on(target, program, args)` | A command to run before a build for one target. | Any |
+| `post_build_on(target, program, args)` | A command to run after a build for one target. | Any |
 
 Warnings are printed for the project's own modules only.
 
@@ -2812,7 +2815,7 @@ Every program of the project that is linked for `windows/amd64` carries what `ic
 
 #### Build hooks
 
-`pre_build(program, args)` and `post_build(program, args)` run a program in the project root, with the streams of `low`. They run before and after `low build`, `low run` and `low install` compile the program, in the order declared. `low dev` runs them around its first build and not around a reload.
+`pre_build(program, args)` and `post_build(program, args)` run a program in the project root, with the streams of `low`. They run before and after `low build`, `low run` and `low install` compile the program, in the order declared. `pre_build_on(target, program, args)` and `post_build_on(target, program, args)` declare a hook that runs only when the build is for `target`, one of the names `--target` takes, so a build for `windows/amd64` on Linux runs the hooks of `windows/amd64`. They keep their place in the order among the other hooks of their stage. `low dev` runs them around its first build and not around a reload.
 
 A non-zero exit stops the command with `pre_build <program> exited with status <n>`. `low test` and the other commands run no hooks.
 
@@ -3930,7 +3933,7 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/os/utmp` | The utmp and wtmp login records `who` and `last` read. |
 | `std/process` | `Command` with arguments, an optional replacement environment, a working directory, `Inherit`, `Piped` or `Null` for each standard stream, an optional new process group, and `windowless`. |
 | `std/perf` | Measures a child process through the Linux kernel's performance events. |
-| `std/build` | The declarations of a project's `build.low` (see [Projects](#projects)): `title`, `version`, `dep(source, range)`, `local(dir)`, `modules(dir)`, `program(dir)`, `gui(dir)`, `executable(dir, name)`, `pre_build(program, args)` and `post_build(program, args)`. |
+| `std/build` | The declarations of a project's `build.low` (see [Projects](#projects)): `title`, `version`, `dep(source, range)`, `local(dir)`, `modules(dir)`, `program(dir)`, `gui(dir)`, `executable(dir, name)`, `pre_build(program, args)`, `post_build(program, args)`, `pre_build_on(target, program, args)` and `post_build_on(target, program, args)`. |
 | `std/buildinfo` | What the compiler knew when it built the program. |
 | `std/cdp` | The Chrome DevTools Protocol. |
 | `std/filepath` | The operating system's paths, as `std/path` handles slash-separated ones: `clean`, `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`, plus `volume` and `is_separator`. |
