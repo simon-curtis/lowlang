@@ -484,6 +484,7 @@ rt_grow_noscan:
 	.globl rt_pin
 rt_pin:
 	ENTER_RT
+	call rt_region_expose
 	call rt_heap_acquire
 	mov rax, [rip+rt_pin_count]
 	cmp rax, 65536

@@ -190,7 +190,10 @@
 	.set R_NOSCAN_END, 48
 	.set R_INDEX, 56
 	.set R_CHUNKS, 64
-	.set R_SIZE, 80
+	.set R_SHARED, 72
+	.set R_STACK_LOW, 80
+	.set R_STACK_HIGH, 88
+	.set R_SIZE, 96
 
 	.set G_FREE, 0
 	.set G_RUNNABLE, 1

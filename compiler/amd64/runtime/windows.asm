@@ -93,6 +93,7 @@ rt_print_str:
 	pop rbp
 	ret
 1:
+	movzx eax, byte ptr [rdi]
 	mov rdx, rsi
 	mov rsi, rdi
 	mov edi, 1
@@ -187,7 +188,6 @@ rt_region_commit:
 	mov rdx, rsi
 	jmp rt_commit
 
-rt_region_stash:
 rt_region_decommit:
 	OS_ENTER
 	mov rcx, rdi

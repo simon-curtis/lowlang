@@ -384,6 +384,7 @@ rt_context:
 
 	.globl rt_set_context
 rt_set_context:
+	call rt_region_expose
 	TLS_GET rax, TLS_G
 	mov [rax+G_CTX], rdi
 	ret

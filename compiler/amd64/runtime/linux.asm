@@ -73,7 +73,7 @@ rt_print_str:
 	cmp rax, -4
 	je 1b
 	test rax, rax
-	js 3f
+	js 4f
 	cmp rax, r12
 	jae 2f
 	lea rsi, [rbx+rax]
@@ -90,6 +90,11 @@ rt_print_str:
 	lea rsi, [rip+rt_nl]
 	mov edx, 1
 	call rt_write
+	jmp 3f
+4:
+	test r12, r12
+	jz 3f
+	movzx eax, byte ptr [rbx]
 3:
 	add rsp, 40
 	pop r12
@@ -150,22 +155,6 @@ rt_region_commit:
 	syscall
 	cmp rax, -4096
 	ja rt_panic_oom
-	ret
-
-rt_region_stash:
-	push rdi
-	push rsi
-	mov rcx, rdx
-	sub rcx, rdi
-	add rcx, 7
-	shr rcx, 3
-	xor eax, eax
-	rep stosq
-	pop rsi
-	pop rdi
-	xor edx, edx
-	mov eax, 10
-	syscall
 	ret
 
 rt_region_decommit:

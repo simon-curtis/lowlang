@@ -32,6 +32,7 @@ rt_stat_slow:
 	.zero 8
 rt_stat_refills:
 	.zero 8
+	.globl rt_region_start
 rt_region_start:
 	.zero 8
 rt_region_hits:
@@ -45,6 +46,8 @@ rt_region_count:
 rt_region_list_lock:
 	.zero 8
 rt_region_links:
+	.zero 8
+rt_region_owners:
 	.zero 8
 rt_rq:
 	.zero 8
@@ -178,6 +181,9 @@ rt_region_init:
 	mov rsi, 16*REGION_UNITS
 	call rt_mmap_stack
 	mov [rip+rt_region_links], rax
+	mov rsi, 8*REGION_UNITS
+	call rt_mmap_stack
+	mov [rip+rt_region_owners], rax
 	ret
 
 rt_region_hits_clear:
@@ -409,11 +415,7 @@ rt_region_chunk:
 	mov r12d, esi
 	call rt_region_unkeep
 	test rax, rax
-.if RT_REGION_GUARD
-	jnz 4f
-.else
 	jnz 5f
-.endif
 	call rt_heap_acquire
 	xor r13d, r13d
 1:
@@ -466,6 +468,154 @@ rt_region_chunk:
 	pop rbx
 	ret
 
+rt_region_own:
+	movzx ecx, byte ptr [rax+CH_CLASS]
+	mov r8d, 1
+	shl r8, cl
+	mov r9, rax
+	sub r9, [rip+rt_region_start]
+	shr r9, REGION_SHIFT
+	shl r9, 3
+	add r9, [rip+rt_region_owners]
+1:
+	mov [r9], rdx
+	add r9, 8
+	dec r8
+	jnz 1b
+	ret
+
+	.macro REGION_OWNER reg, address, outside
+	mov \reg, \address
+	sub \reg, [rip+rt_region_start]
+	mov rax, \reg
+	shr rax, REGION_BITS
+	jnz \outside
+	shr \reg, REGION_SHIFT
+	shl \reg, 3
+	add \reg, [rip+rt_region_owners]
+	mov \reg, [\reg]
+	.endm
+
+rt_region_share:
+	mov qword ptr [rcx+R_SHARED], 1
+	mov rcx, [rcx+R_PARENT]
+	test rcx, rcx
+	jnz rt_region_share
+	ret
+
+rt_region_check:
+	REGION_OWNER rcx, rdx, 9f
+	test rcx, rcx
+	jz 9f
+	cmp qword ptr [rcx+R_SHARED], 0
+	jne 9f
+	REGION_OWNER rsi, rdi, 3f
+2:
+	cmp rsi, rcx
+	je 9f
+	test rsi, rsi
+	jz rt_region_share
+	mov rsi, [rsi+R_PARENT]
+	jmp 2b
+3:
+	cmp rdi, [rcx+R_STACK_LOW]
+	jb rt_region_share
+	cmp rdi, [rcx+R_STACK_HIGH]
+	jae rt_region_share
+9:
+	ret
+
+rt_region_expose:
+	push rdi
+	mov rdx, rdi
+	xor edi, edi
+	call rt_region_check
+	pop rdi
+	ret
+
+	.globl rt_region_store
+rt_region_store:
+	push rdx
+	push rax
+	push rcx
+	mov rdx, [rip+rt_region_start]
+	sub rax, rdx
+	sub rcx, rdx
+	shr rax, REGION_SHIFT
+	shr rcx, REGION_SHIFT
+	mov rdx, [rip+rt_region_owners]
+	cmp rax, REGION_UNITS
+	jae 1f
+	mov rcx, [rdx+8*rcx]
+	cmp rcx, [rdx+8*rax]
+	jne 1f
+	add rsp, 16
+	pop rdx
+	ret
+1:
+	pop rdx
+	pop rax
+	push rsi
+	push rdi
+	mov rdi, rax
+	call rt_region_check
+	pop rdi
+	pop rsi
+	pop rdx
+	ret
+
+	.globl rt_region_keep
+rt_region_keep:
+	REGION_OWNER rcx, rsi, 1f
+	cmp rcx, rdi
+	je rt_region_share
+1:
+	ret
+
+	.globl rt_region_memmove
+rt_region_memmove:
+	TLS_GET r9, TLS_G
+	test r9, r9
+	jz rt_memmove
+	cmp qword ptr [rip+rt_region_count], 0
+	je rt_memmove
+	mov rax, rdi
+	or rax, rsi
+	or rax, rdx
+	test al, 7
+	jnz rt_memmove
+	mov r9, [r9+G_REGION]
+	test r9, r9
+	jz 2f
+	cmp qword ptr [r9+R_SHARED], 0
+	jne rt_memmove
+	cmp rdi, [r9+R_STACK_LOW]
+	jb 1f
+	cmp rdi, [r9+R_STACK_HIGH]
+	jb rt_memmove
+1:
+	REGION_OWNER rcx, rdi, 2f
+	cmp rcx, r9
+	je rt_memmove
+2:
+	push rdi
+	push rsi
+	push rdx
+	mov r8, rsi
+	lea r9, [rsi+rdx]
+3:
+	cmp r8, r9
+	jae 4f
+	mov rdx, [r8]
+	call rt_region_check
+	add r8, 8
+	jmp 3b
+4:
+	pop rdx
+	pop rsi
+	pop rdi
+	jmp rt_memmove
+
 	.macro REGION_REFILL chunk, bump, limit, kind
 	mov rax, [rbx+\chunk]
 	test rax, rax
@@ -479,6 +629,8 @@ rt_region_chunk:
 2:
 	mov esi, \kind
 	call rt_region_chunk
+	mov rdx, rbx
+	call rt_region_own
 	mov rcx, [rbx+R_CHUNKS]
 	mov [rax+CH_NEXT], rcx
 	mov [rbx+R_CHUNKS], rax
@@ -604,6 +756,8 @@ rt_region_take:
 	mov esi, 1
 7:
 	call rt_region_chunk
+	mov rdx, rbx
+	call rt_region_own
 	mov rcx, [rbx+R_CHUNKS]
 	mov [rax+CH_NEXT], rcx
 	mov [rbx+R_CHUNKS], rax
@@ -641,6 +795,8 @@ rt_region_enter:
 	xor esi, esi
 	call rt_region_chunk
 	lea rbx, [rax+CH_SIZE]
+	mov rdx, rbx
+	call rt_region_own
 	mov [rbx+R_CHUNKS], rax
 	mov [rbx+R_NOSCAN_CHUNK], rax
 	lea rcx, [rbx+R_SIZE]
@@ -651,6 +807,12 @@ rt_region_enter:
 	mov [rbx+R_SCAN_CHUNK], rcx
 	mov [rbx+R_SCAN_BUMP], rcx
 	mov [rbx+R_SCAN_END], rcx
+	mov [rbx+R_SHARED], rcx
+	TLS_GET rax, TLS_G
+	mov rcx, [rax+G_LO]
+	mov [rbx+R_STACK_LOW], rcx
+	mov rcx, [rax+G_FP]
+	mov [rbx+R_STACK_HIGH], rcx
 	call rt_region_list_acquire
 	mov rcx, [rip+rt_region_count]
 	mov rdx, [rip+rt_region_list]
@@ -748,7 +910,9 @@ rt_region_free:
 	push rbx
 	push r12
 	push r13
+	push r14
 	mov rbx, rdi
+	mov r14, [rbx+R_SHARED]
 	call rt_region_list_acquire
 	mov rax, [rbx+R_INDEX]
 	mov rcx, [rip+rt_region_count]
@@ -778,6 +942,7 @@ rt_region_free:
 	mov r12, r13
 	jmp 2b
 3:
+	pop r14
 	pop r13
 	pop r12
 	pop rbx
@@ -793,7 +958,12 @@ rt_region_release:
 	jbe 6f
 	mov [rbx+CH_DIRTY], rax
 6:
+	mov rax, rbx
+	xor edx, edx
+	call rt_region_own
 	movzx r12d, byte ptr [rbx+CH_CLASS]
+	test r14, r14
+	jnz 2f
 	mov edi, r12d
 	call rt_region_keep_head
 	test rcx, rcx
@@ -815,14 +985,6 @@ rt_region_release:
 	inc r9
 	mov [rax+8], r9
 	mov [r13], rbx
-.if RT_REGION_GUARD
-	mov rdi, rbx
-	mov ecx, r12d
-	mov esi, 65536
-	shl rsi, cl
-	mov rdx, [rbx+CH_USED]
-	call rt_region_stash
-.endif
 	jmp 3f
 2:
 	mov rdi, rbx
@@ -868,10 +1030,12 @@ rt_spawn_region:
 	TLS_GET r8, TLS_G
 	mov [r8+G_REGION], r9
 	mov rdi, rax
-	shl rcx, 3
-	rep movsb
-	mov rsi, rax
-	mov rdi, rdx
+	push rdx
+	push rax
+	lea rdx, [8*rcx]
+	call rt_region_memmove
+	pop rsi
+	pop rdi
 	jmp rt_spawn_start
 
 rt_gc_trace_print:
