@@ -188,7 +188,7 @@ Builds each named program and places its executable in `LOW_BIN`, or in `bin` in
 
 An operand names a repository when it starts with `https://`. An operand without it names one when it is a repository path whose first segment holds a `.`, such as `github.com/acme/tool`, does not end in `.low`, and names no file or directory. A final `.git` is dropped.
 
-- The branch or tag is fetched from `https://<source>` into the mirror of the repository in [the module cache](#the-module-cache), and the tree of its commit is written to `LOW_HOME/repos/<source>` in place of the tree that was there.
+- The commit of the branch or tag is fetched from `https://<source>` without its history, as `git clone --depth 1` fetches it, into the mirror of the repository in [the module cache](#the-module-cache). A mirror that lacks the commit is replaced, so the mirror holds that commit alone. The tree of the commit is written to `LOW_HOME/repos/<source>` in place of the tree that was there.
 - The commit is the tip of the branch the repository's `HEAD` points to. `<source>@<ref>` takes the tip of the branch `<ref>`, or without such a branch the commit of the tag `<ref>`.
 - The repository holds a `build.low` at its root. `low install` builds every program it declares, or the root when it declares none and holds `.low` files. Its `pre_build` and `post_build` hooks run.
 - A program that an earlier install of the repository placed and the new commit does not declare is removed, with a `removed` row.
@@ -2851,7 +2851,7 @@ Fetched dependencies live in a module cache shared by every project of the user.
 
 | Path | Holds |
 | --- | --- |
-| `<cache>/git/<source>` | A bare repository holding the branches and tags of the source, or the one that `low install` fetched. |
+| `<cache>/git/<source>` | A bare repository holding the commit of each fetched tag of the source without its history, or the one commit that `low install` fetched. |
 | `<cache>/deps/<source>@<commit>` | The tree of one commit. |
 
 A tree is written as `git archive` writes it, with `export-ignore` honoured and line endings untouched, and placed by a rename, so a tree is either complete or absent and projects that fetch at once share it. A tree already in the cache is reused.
