@@ -218,6 +218,7 @@ Rebuilds each named program that `installed.json` records, with the configuratio
 - A program built from a directory is rebuilt from that directory.
 - A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit and its executable exists, nothing is fetched or built, and each is `up to date`. Otherwise the repository is installed again at that commit.
 - A name that is not recorded is an error before anything is upgraded.
+- When the running `low` is one of the programs to upgrade, it is upgraded first. When that replaces its executable, the new executable runs `low upgrade` for the programs that are left, so the new compiler builds them, and its exit status is the exit status of the upgrade. `LOW_UPGRADE_LEDGER` carries the width of the names and the count of each state to it, so the rows keep one width and the last line counts every program. The others follow in the order they were named, or in the order of `installed.json`.
 - A program that fails to upgrade is reported on standard error as `<name>: <error>`. The others are still upgraded, and the exit status is 1.
 
 ### low uninstall
