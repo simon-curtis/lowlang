@@ -2154,7 +2154,7 @@ If a `dir`, `dir/...` or `path/name_test.low:LINE` names nothing below the curre
 | `--failfast` | Starts no more tests after one failed, crashed or timed out. A test never started counts as `not run`. |
 | `--json` | Writes one JSON object per line instead of the text report. |
 | `--timeout ms` | Kills a test's process after `ms` milliseconds (default `30000`, `0` for no limit) and reports `timed out after <ms>ms`. The child always gets `-timeout 0`, so only the parent reports a timeout. |
-| `-j n`, `--jobs n` | Runs at most `n` processes at once (default `os.cpu_count()`). |
+| `-j n`, `--jobs n` | Runs at most `n` processes at once (default `os.cpu_count() / 2`, at least `1`). |
 | `--update` | Passes `-update` to the child, which rewrites golden files. |
 | `--nocache` | Builds every program and runs every test instead of reusing cached programs and replaying cached passes, and stores nothing. |
 | `--max-errors n` | Stops checking a module's build after `n` errors, 50 by default. |
@@ -2208,7 +2208,7 @@ Every `low test` on the machine shares two pools of slots.
 
 | Pool | Slots | Held by |
 | --- | --- | --- |
-| `test` | One per CPU. | Each run of a test program, `-list` included, from just before the child starts until it has exited, so the wait does not count against `--timeout`. |
+| `test` | Half the CPUs, at least one. | Each run of a test program, `-list` included, from just before the child starts until it has exited, so the wait does not count against `--timeout`. |
 | `build` | One per four CPUs and at least one. | A module's build. |
 
 - A replayed test and a reused program take no slot.
@@ -2308,7 +2308,7 @@ The text report is deterministic: modules in path order and tests in source orde
 
 The time is the span from the module's first test start to its last test end. `<module>` is the path as written, or the path relative to the current directory for a `...` expansion.
 
-**The last line.** The last line is `PASS` or `FAIL`, two spaces, the counts and the total time, such as `FAIL  2 failed, 1 crashed, 1 timed out, 1 build failed, 40 passed, 3 skipped, 5 not run (1.20s)`. Counts that are zero are left out except `passed`. `passed` reads `<n> passed (<m> cached)` when `m` of the passed tests were replayed from the cache, in a module line as in the last line.
+**The last line.** The last line is `PASS` or `FAIL`, two spaces, the counts and the total time, such as `FAIL  2 failed, 1 crashed, 1 timed out, 1 build failed, 40 passed, 3 skipped, 5 not run (1.20s)`. Counts that are zero are left out except `passed`. `passed` reads `<n> passed (<m> cached)` when `m` of the passed tests were replayed from the cache, in a module line as in the last line. When parallel tests run for at least a second and consume at least 85% of the host's CPUs (and `--notime` is not set), a `note:` line follows with the measured CPU usage and a suggested lower `-j` value.
 
 #### The JSON test report
 
@@ -2321,7 +2321,7 @@ The time is the span from the module's first test start to its last test end. `<
 | `build` | `module`, `ok`, `cached` (`true` when the program was reused), and `error` when the build or the listing failed. Not written for a module with no test files. |
 | `test` | `module`, `test`, `file`, `line`, `result` (`pass`, `fail`, `skip`, `crash`, `timeout` or `not_run`), `cached` (`true` for a test replayed from the cache), `detail` for a crash or timeout, `output` (the child's standard output then standard error) and `elapsed_ns`. |
 | `module` | `module`, `result` (`ok`, `fail`, `build_failed` or `no_test_files`), the counts `failed`, `crashed`, `timed_out`, `build_failed`, `passed`, `skipped`, `not_run` and `cached`, and `elapsed_ns`. |
-| `summary` | `result` (`pass` or `fail`), the same counts and `elapsed_ns`. |
+| `summary` | `result` (`pass` or `fail`), the same counts, `elapsed_ns`, and `cpu_warning` (`used_cores`, `cores_per_job`, `cpus`, `jobs`, `suggested_jobs`, `message`) when parallel tests saturate the host CPUs. |
 | `list` | `module`, `test`, `file` and `line`, written instead of the others by `--list`. |
 
 #### JSON diagnostics
