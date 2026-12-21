@@ -7,7 +7,8 @@ pub struct Memo[T: Eq] {
 
 struct MemoCell[T: Eq] {
     value: T
-    node: *Node
+    graph: *Graph
+    node: NodeRef
 }
 
 /// An effect is a function that runs once when made. It runs again each time a signal or memo it read changes.
@@ -16,7 +17,8 @@ struct MemoCell[T: Eq] {
 ///
 /// An effect ends when its owner runs again or ends, when its window closes, or when `dispose` ends it.
 pub struct Effect {
-    node: *Node
+    graph: *Graph
+    node: NodeRef
 }
 
 enum Mark {
@@ -25,172 +27,436 @@ enum Mark {
     Dirty = 2
 }
 
-struct Node {
-    graph: *Graph
-    run: fn()
-    notify: fn()
-    sources: *Node[] = []
-    observers: *Node[] = []
-    owned: *Node[] = []
-    cleanups: fn()[] = []
-    owner: *Node? = none
-    depth: i64 = 0
-    serial: i64 = 0
-    mark: Mark = Mark.Clean
-    eager: bool = false
-    queued: bool = false
-    changed: bool = false
-    disposed: bool = false
+enum NodeKind {
+    Source = 0
+    Scope = 1
+    Memo = 2
+    Effect = 3
+    Frame = 4
+}
+
+struct NodeRef {
+    id: i64 = -1
+    stamp: i64 = 0
+}
+
+struct Source {
+    id: i64 = -1
+    stamp: i64 = 0
+}
+
+struct Edge {
+    source: i64
+    observer: i64
+    prev_source: i64 = -1
+    next_source: i64 = -1
+    prev_observer: i64 = -1
+    next_observer: i64 = -1
+}
+
+struct Queued {
+    id: i64
+    stamp: i64
+    depth: i64
+    serial: i64
 }
 
 struct Graph {
-    observer: *Node? = none
-    owner: *Node? = none
-    queue: *Node[] = []
+    observer: i64 = -1
+    owner: i64 = -1
+    run: fn()[] = []
+    cleanups: [i64: fn()[]] = [:]
+    kind: NodeKind[] = []
+    mark: Mark[] = []
+    stamp: i64[] = []
+    owner_of: i64[] = []
+    depth: i64[] = []
+    serial: i64[] = []
+    token: i64[] = []
+    seen: i64[] = []
+    queued: bool[] = []
+    changed: bool[] = []
+    first_source: i64[] = []
+    last_source: i64[] = []
+    first_observer: i64[] = []
+    first_owned: i64[] = []
+    next_owned: i64[] = []
+    prev_owned: i64[] = []
+    free_nodes: i64[] = []
+    edges: Edge[] = []
+    free_edges: i64[] = []
+    heap: Queued[] = []
     made: i64 = 0
+    tokens: i64 = 0
     batches: i64 = 0
+    flushing: bool = false
     effects_run: i64 = 0
     memos_computed: i64 = 0
-    flushing: bool = false
 }
 
 fn new_graph() -> *Graph {
     new(Graph {})
 }
 
-fn new_node(g: *Graph) -> *Node {
-    new(Node { graph: g, run: no_run, notify: no_run })
-}
-
-fn owned_node(g: *Graph, fallback: *Node) -> *Node {
-    let owner = g.owner ?? fallback
+fn alloc_node(g: *Graph, kind: NodeKind, owner: i64) -> i64 {
     g.made += 1
-    let n = new(Node { graph: g, run: no_run, notify: no_run, owner: some(owner), depth: owner.depth + 1, serial: g.made })
-    owner.owned.push(n)
-    n
+    let depth = if owner >= 0 { g.depth[owner] + 1 } else { 0 }
+    var id = g.free_nodes.pop() ?? -1
+    if id < 0 {
+        id = g.kind.len
+        g.run.push(no_run)
+        g.kind.push(kind)
+        g.mark.push(Mark.Clean)
+        g.stamp.push(1)
+        g.owner_of.push(owner)
+        g.depth.push(depth)
+        g.serial.push(g.made)
+        g.token.push(0)
+        g.seen.push(0)
+        g.queued.push(false)
+        g.changed.push(false)
+        g.first_source.push(-1)
+        g.last_source.push(-1)
+        g.first_observer.push(-1)
+        g.first_owned.push(-1)
+        g.next_owned.push(-1)
+        g.prev_owned.push(-1)
+    } else {
+        g.kind[id] = kind
+        g.mark[id] = Mark.Clean
+        g.owner_of[id] = owner
+        g.depth[id] = depth
+        g.serial[id] = g.made
+        g.token[id] = 0
+        g.seen[id] = 0
+        g.queued[id] = false
+        g.changed[id] = false
+    }
+    if owner >= 0 {
+        let first = g.first_owned[owner]
+        g.next_owned[id] = first
+        g.prev_owned[id] = -1
+        if first >= 0 {
+            g.prev_owned[first] = id
+        }
+        g.first_owned[owner] = id
+    }
+    id
 }
 
-fn track(n: *Node) {
-    let o = n.graph.observer ?? return
-    if o.disposed {
+fn free_node(g: *Graph, id: i64) {
+    g.stamp[id] += 1
+    g.run[id] = no_run
+    g.first_source[id] = -1
+    g.last_source[id] = -1
+    g.first_observer[id] = -1
+    g.first_owned[id] = -1
+    g.next_owned[id] = -1
+    g.prev_owned[id] = -1
+    g.owner_of[id] = -1
+    g.free_nodes.push(id)
+}
+
+fn ref_of(g: *Graph, id: i64) -> NodeRef {
+    NodeRef { id, stamp: g.stamp[id] }
+}
+
+fn alive(g: *Graph, r: NodeRef) -> bool {
+    r.id >= 0 && g.stamp[r.id] == r.stamp
+}
+
+fn new_node(g: *Graph) -> NodeRef {
+    ref_of(g, alloc_node(g, NodeKind.Scope, -1))
+}
+
+fn owned_node(g: *Graph, kind: NodeKind, fallback: NodeRef) -> i64 {
+    var owner = g.owner
+    if owner < 0 && alive(g, fallback) {
+        owner = fallback.id
+    }
+    alloc_node(g, kind, owner)
+}
+
+fn link(g: *Graph, source: i64, observer: i64) {
+    var e = g.free_edges.pop() ?? -1
+    let edge = Edge { source, observer, prev_source: g.last_source[observer], next_observer: g.first_observer[source] }
+    if e < 0 {
+        e = g.edges.len
+        g.edges.push(edge)
+    } else {
+        g.edges[e] = edge
+    }
+    let last = g.last_source[observer]
+    if last >= 0 {
+        g.edges[last].next_source = e
+    } else {
+        g.first_source[observer] = e
+    }
+    g.last_source[observer] = e
+    let first = g.first_observer[source]
+    if first >= 0 {
+        g.edges[first].prev_observer = e
+    }
+    g.first_observer[source] = e
+}
+
+fn unlink(g: *Graph, e: i64) {
+    let edge = g.edges[e]
+    if edge.prev_source >= 0 {
+        g.edges[edge.prev_source].next_source = edge.next_source
+    } else {
+        g.first_source[edge.observer] = edge.next_source
+    }
+    if edge.next_source >= 0 {
+        g.edges[edge.next_source].prev_source = edge.prev_source
+    } else {
+        g.last_source[edge.observer] = edge.prev_source
+    }
+    if edge.prev_observer >= 0 {
+        g.edges[edge.prev_observer].next_observer = edge.next_observer
+    } else {
+        g.first_observer[edge.source] = edge.next_observer
+    }
+    if edge.next_observer >= 0 {
+        g.edges[edge.next_observer].prev_observer = edge.prev_observer
+    }
+    g.free_edges.push(e)
+    if g.first_observer[edge.source] < 0 && g.kind[edge.source] == NodeKind.Source {
+        free_node(g, edge.source)
+    }
+}
+
+fn track(g: *Graph, mut s: Source) {
+    let o = g.observer
+    if o < 0 {
         return
     }
-    for s in o.sources {
-        if s == n {
+    if s.id < 0 || g.stamp[s.id] != s.stamp {
+        s.id = alloc_node(g, NodeKind.Source, -1)
+        s.stamp = g.stamp[s.id]
+    }
+    track_node(g, s.id)
+}
+
+fn track_node(g: *Graph, n: i64) {
+    let o = g.observer
+    if o < 0 || g.seen[n] == g.token[o] {
+        return
+    }
+    g.seen[n] = g.token[o]
+    link(g, n, o)
+}
+
+fn changed_source(g: *Graph, s: Source) {
+    if s.id >= 0 && g.stamp[s.id] == s.stamp {
+        var e = g.first_observer[s.id]
+        for e >= 0 {
+            stale(g, g.edges[e].observer, Mark.Dirty)
+            e = g.edges[e].next_observer
+        }
+    }
+    flush(g)
+}
+
+fn is_eager(k: NodeKind) -> bool {
+    k == NodeKind.Effect || k == NodeKind.Frame
+}
+
+fn stale(g: *Graph, n: i64, mark: Mark) {
+    if g.mark[n].index >= mark.index {
+        return
+    }
+    let was_clean = g.mark[n] == Mark.Clean
+    g.mark[n] = mark
+    if !was_clean {
+        return
+    }
+    if is_eager(g.kind[n]) && !g.queued[n] {
+        g.queued[n] = true
+        enqueue(g, Queued { id: n, stamp: g.stamp[n], depth: g.depth[n], serial: g.serial[n] })
+    }
+    var e = g.first_observer[n]
+    for e >= 0 {
+        stale(g, g.edges[e].observer, Mark.Check)
+        e = g.edges[e].next_observer
+    }
+}
+
+fn sources_settled(g: *Graph, n: i64) {
+    let stamp = g.stamp[n]
+    var e = g.first_source[n]
+    for e >= 0 {
+        let next = g.edges[e].next_source
+        up_to_date(g, g.edges[e].source)
+        if g.stamp[n] != stamp || g.mark[n] == Mark.Dirty {
+            return
+        }
+        e = next
+    }
+}
+
+fn up_to_date(g: *Graph, n: i64) {
+    let stamp = g.stamp[n]
+    if g.mark[n] == Mark.Check {
+        sources_settled(g, n)
+        if g.stamp[n] != stamp {
             return
         }
     }
-    o.sources.push(n)
-    n.observers.push(o)
-}
-
-fn changed_source(n: *Node) {
-    for o in n.observers {
-        stale(o, Mark.Dirty)
-    }
-    flush(n.graph)
-}
-
-fn stale(n: *Node, mark: Mark) {
-    if n.mark.index >= mark.index || n.disposed {
+    if g.mark[n] == Mark.Dirty {
+        rerun(g, n)
         return
     }
-    let was_clean = n.mark == Mark.Clean
-    n.mark = mark
-    if was_clean {
-        if n.eager && !n.queued {
-            n.queued = true
-            n.graph.queue.push(n)
-        }
-        for o in n.observers {
-            stale(o, Mark.Check)
-        }
-    }
+    g.mark[n] = Mark.Clean
 }
 
-fn up_to_date(n: *Node) {
-    if n.disposed {
-        return
-    }
-    if n.mark == Mark.Check {
-        for s in n.sources {
-            up_to_date(s)
-            if n.mark == Mark.Dirty {
-                break
-            }
-        }
-    }
-    if n.mark == Mark.Dirty {
-        rerun(n)
-    }
-    n.mark = Mark.Clean
+fn enter(g: *Graph, n: i64) -> FrameScope {
+    let scope = FrameScope { observer: g.observer, owner: g.owner }
+    g.tokens += 1
+    g.token[n] = g.tokens
+    g.observer = n
+    g.owner = n
+    scope
 }
 
-fn rerun(n: *Node) {
-    reset_node(n)
-    let g = n.graph
-    let observer = g.observer
-    let owner = g.owner
-    g.observer = some(n)
-    g.owner = some(n)
-    n.changed = false
-    if n.eager {
+fn leave(g: *Graph, scope: FrameScope) {
+    g.observer = scope.observer
+    g.owner = scope.owner
+}
+
+fn rerun(g: *Graph, n: i64) {
+    let stamp = g.stamp[n]
+    reset_node(g, n)
+    let scope = enter(g, n)
+    g.changed[n] = false
+    if g.kind[n] == NodeKind.Effect {
         g.effects_run += 1
     } else {
         g.memos_computed += 1
     }
-    n.run()
-    g.observer = observer
-    g.owner = owner
-    n.mark = Mark.Clean
-    if n.changed {
-        for o in n.observers {
-            o.mark = Mark.Dirty
-        }
-    }
-}
-
-fn reset_node(n: *Node) {
-    let owned = n.owned
-    n.owned = []
-    for c in owned {
-        end_node(c)
-    }
-    let cleanups = n.cleanups
-    n.cleanups = []
-    for f in cleanups {
-        f()
-    }
-    for s in n.sources {
-        s.observers = without_node(s.observers, n)
-    }
-    n.sources = []
-}
-
-fn without_node(nodes: *Node[], n: *Node) -> *Node[] {
-    var kept: *Node[] = []
-    for other in nodes {
-        if other != n {
-            kept.push(other)
-        }
-    }
-    kept
-}
-
-fn end_node(n: *Node) {
-    if n.disposed {
+    let run = g.run[n]
+    run()
+    leave(g, scope)
+    if g.stamp[n] != stamp {
         return
     }
-    n.disposed = true
-    n.mark = Mark.Clean
-    reset_node(n)
-    n.observers = []
-    match n.owner {
-        some(owner) => {
-            owner.owned = without_node(owner.owned, n)
+    g.mark[n] = Mark.Clean
+    if g.changed[n] {
+        var e = g.first_observer[n]
+        for e >= 0 {
+            g.mark[g.edges[e].observer] = Mark.Dirty
+            e = g.edges[e].next_observer
+        }
+    }
+}
+
+fn reset_node(g: *Graph, n: i64) {
+    var c = g.first_owned[n]
+    g.first_owned[n] = -1
+    for c >= 0 {
+        let next = g.next_owned[c]
+        g.owner_of[c] = -1
+        end_node(g, c)
+        c = next
+    }
+    match g.cleanups[n] {
+        some(cleanups) => {
+            g.cleanups.delete(n)
+            for f in cleanups {
+                f()
+            }
         }
         none => {}
     }
+    for g.first_source[n] >= 0 {
+        unlink(g, g.first_source[n])
+    }
+}
+
+fn end_ref(g: *Graph, r: NodeRef) {
+    if alive(g, r) {
+        end_node(g, r.id)
+    }
+}
+
+fn end_node(g: *Graph, n: i64) {
+    let stamp = g.stamp[n]
+    g.mark[n] = Mark.Clean
+    reset_node(g, n)
+    if g.stamp[n] != stamp {
+        return
+    }
+    for g.first_observer[n] >= 0 {
+        unlink(g, g.first_observer[n])
+    }
+    let owner = g.owner_of[n]
+    if owner >= 0 {
+        let prev = g.prev_owned[n]
+        let next = g.next_owned[n]
+        if prev >= 0 {
+            g.next_owned[prev] = next
+        } else {
+            g.first_owned[owner] = next
+        }
+        if next >= 0 {
+            g.prev_owned[next] = prev
+        }
+    }
+    if g.observer == n {
+        g.observer = -1
+    }
+    if g.owner == n {
+        g.owner = -1
+    }
+    free_node(g, n)
+}
+
+fn runs_before(a: Queued, b: Queued) -> bool {
+    a.depth < b.depth || a.depth == b.depth && a.serial < b.serial
+}
+
+fn enqueue(g: *Graph, q: Queued) {
+    g.heap.push(q)
+    var i = g.heap.len - 1
+    for i > 0 {
+        let parent = (i - 1) / 2
+        if !runs_before(g.heap[i], g.heap[parent]) {
+            break
+        }
+        let held = g.heap[parent]
+        g.heap[parent] = g.heap[i]
+        g.heap[i] = held
+        i = parent
+    }
+}
+
+fn dequeue(g: *Graph) -> Queued? {
+    let last = g.heap.pop() ?? return none
+    if g.heap.len == 0 {
+        return last
+    }
+    let top = g.heap[0]
+    g.heap[0] = last
+    var i = 0
+    for {
+        var least = i
+        let left = 2 * i + 1
+        let right = left + 1
+        if left < g.heap.len && runs_before(g.heap[left], g.heap[least]) {
+            least = left
+        }
+        if right < g.heap.len && runs_before(g.heap[right], g.heap[least]) {
+            least = right
+        }
+        if least == i {
+            break
+        }
+        let held = g.heap[least]
+        g.heap[least] = g.heap[i]
+        g.heap[i] = held
+        i = least
+    }
+    top
 }
 
 fn flush(g: *Graph) {
@@ -198,83 +464,61 @@ fn flush(g: *Graph) {
         return
     }
     g.flushing = true
-    for g.queue.len > 0 {
-        let n = take_shallowest(g)
-        n.queued = false
-        if !n.disposed {
-            settle_eager(n)
+    for {
+        let q = dequeue(g) ?? break
+        if g.stamp[q.id] == q.stamp {
+            g.queued[q.id] = false
+            settle_eager(g, q.id)
         }
     }
     g.flushing = false
 }
 
-fn take_shallowest(g: *Graph) -> *Node {
-    var best = 0
-    for i, n in g.queue {
-        if runs_before(n, g.queue[best]) {
-            best = i
+fn settle_eager(g: *Graph, n: i64) {
+    let stamp = g.stamp[n]
+    if g.mark[n] == Mark.Check {
+        sources_settled(g, n)
+        if g.stamp[n] != stamp {
+            return
         }
     }
-    let n = g.queue[best]
-    var rest: *Node[] = []
-    for i, other in g.queue {
-        if i != best {
-            rest.push(other)
-        }
-    }
-    g.queue = rest
-    n
-}
-
-fn runs_before(a: *Node, b: *Node) -> bool {
-    a.depth < b.depth || a.depth == b.depth && a.serial < b.serial
-}
-
-fn settle_eager(n: *Node) {
-    if n.mark == Mark.Check {
-        for s in n.sources {
-            up_to_date(s)
-            if n.mark == Mark.Dirty {
-                break
-            }
-        }
-    }
-    if n.mark != Mark.Dirty {
-        n.mark = Mark.Clean
+    if g.mark[n] != Mark.Dirty {
+        g.mark[n] = Mark.Clean
         return
     }
-    n.notify()
+    if g.kind[n] == NodeKind.Frame {
+        let notify = g.run[n]
+        notify()
+        return
+    }
+    rerun(g, n)
 }
 
 /// Returns a memo of `f`. The memo computes now, and again whenever a signal or memo it read changes and the memo is read. It belongs to its owner as an `Effect` does. When its owner ends, it keeps its last value.
 pub fn memo[T: Eq](cx: Context, f: fn() -> T) -> Memo[T] {
-    let n = owned_node(cx.state.shared.graph, cx.state.root)
-    let cell = new(MemoCell { value: within(n, f), node: n })
-    n.run = fn() {
+    let g = cx.state.shared.graph
+    let n = owned_node(g, NodeKind.Memo, cx.state.root)
+    let cell = new(MemoCell { value: within(g, n, f), graph: g, node: ref_of(g, n) })
+    g.run[n] = fn() {
         let next = f()
         if next != cell.value {
             cell.value = next
-            n.changed = true
+            g.changed[n] = true
         }
     }
     Memo { cell }
 }
 
-fn within[T](n: *Node, f: fn() -> T) -> T {
-    let g = n.graph
-    let observer = g.observer
-    let owner = g.owner
-    g.observer = some(n)
-    g.owner = some(n)
+fn within[T](g: *Graph, n: i64, f: fn() -> T) -> T {
+    let scope = enter(g, n)
     let v = f()
-    g.observer = observer
-    g.owner = owner
+    leave(g, scope)
     v
 }
 
 fn run_untracked[T](g: *Graph, f: fn() -> T) -> T {
     let observer = g.observer
-    g.observer = none
+    g.observer = -1
     let v = f()
     g.observer = observer
     v
@@ -282,10 +526,13 @@ fn run_untracked[T](g: *Graph, f: fn() -> T) -> T {
 
 /// Returns the value of `m`. It computes the value first when something `m` read has changed. It also makes the running effect, memo or tracked frame depend on `m`.
 pub fn read[T: Eq](m: Memo[T]) -> T {
+    let g = m.cell.graph
     let n = m.cell.node
-    if !n.disposed {
-        up_to_date(n)
-        track(n)
+    if alive(g, n) {
+        up_to_date(g, n.id)
+    }
+    if alive(g, n) {
+        track_node(g, n.id)
     }
     m.cell.value
 }
@@ -295,24 +542,31 @@ pub fn read[T: Eq](m: Memo[T]) -> T {
 /// Effects that one change makes due run after the change. Outer effects run before the effects they made. Otherwise effects run in the order they were made.
 pub fn effect(cx: Context, f: fn()) -> Effect {
     let g = cx.state.shared.graph
-    let n = owned_node(g, cx.state.root)
-    n.eager = true
-    n.run = f
-    n.notify = fn() { rerun(n) }
-    batched(g, fn() { rerun(n) })
-    Effect { node: n }
+    let n = owned_node(g, NodeKind.Effect, cx.state.root)
+    let node = ref_of(g, n)
+    g.run[n] = f
+    batched(g, fn() { rerun(g, n) })
+    Effect { graph: g, node }
 }
 
 /// Ends `e`. It does not run again, the effects it made end, and its cleanups run. Ending an effect that has ended does nothing.
 pub fn dispose(e: Effect) {
-    end_node(e.node)
+    end_ref(e.graph, e.node)
 }
 
 /// Runs `f` before the running effect or memo runs again or ends. Outside an effect or memo, it runs `f` when the window of `cx` closes.
 pub fn on_cleanup(cx: Context, f: fn()) {
     let g = cx.state.shared.graph
-    let n = g.owner ?? cx.state.root
-    n.cleanups.push(f)
+    var n = g.owner
+    if n < 0 {
+        if !alive(g, cx.state.root) {
+            return
+        }
+        n = cx.state.root.id
+    }
+    var held = g.cleanups[n] ?? []
+    held.push(f)
+    g.cleanups[n] = held
 }
 
 /// Returns what `f` returns. The running effect, memo or tracked frame does not depend on what `f` reads.
@@ -352,36 +606,34 @@ pub fn set_tracked_frames(cx: Context, tracked: bool) {
 
 fn begin_frame(st: *State) -> FrameScope {
     let g = st.shared.graph
-    let n = st.frame_node
-    reset_node(n)
-    n.mark = Mark.Clean
-    let scope = FrameScope { observer: g.observer, owner: g.owner }
-    g.observer = some(n)
-    g.owner = some(n)
-    scope
+    let n = st.frame_node.id
+    reset_node(g, n)
+    g.mark[n] = Mark.Clean
+    enter(g, n)
 }
 
 struct FrameScope {
-    observer: *Node?
-    owner: *Node?
+    observer: i64
+    owner: i64
 }
 
 fn end_frame(st: *State, scope: FrameScope) {
-    let g = st.shared.graph
-    g.observer = scope.observer
-    g.owner = scope.owner
+    leave(st.shared.graph, scope)
 }
 
-fn frame_node_for(st: *State) -> *Node {
-    let n = new(Node { graph: st.shared.graph, run: no_run, notify: no_run, owner: some(st.root), depth: 1, eager: true })
-    n.notify = fn() {
-        n.mark = Mark.Clean
+fn frame_node_for(st: *State) -> NodeRef {
+    let g = st.shared.graph
+    let n = alloc_node(g, NodeKind.Frame, st.root.id)
+    g.serial[n] = 0
+    g.run[n] = fn() {
+        g.mark[n] = Mark.Clean
         st.dirty = true
     }
-    n
+    ref_of(g, n)
 }
 
 fn close_reactive(st: *State) {
-    end_node(st.frame_node)
-    end_node(st.root)
+    let g = st.shared.graph
+    end_ref(g, st.frame_node)
+    end_ref(g, st.root)
 }
