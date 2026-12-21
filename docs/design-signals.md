@@ -945,7 +945,7 @@ One branch, about two weeks, no public API change, nothing merged.
 
 ### Results
 
-Branch `poc/ui-signals` at `91e29eba8`, built on `7ddb4c861`. Release build, headless, no GPU, i7-8700K, Linux. Times are the best of 15 runs. The three modes are today's pipeline, retained with `render` (`ui.set_retained`), and retained with bindings (`ui.set_mounted`). The program is `std/ui/_bench`.
+Branch `poc/ui-signals` at `f5e5dfed5`, built on `7ddb4c861`. Release build, headless, no GPU, i7-8700K, Linux. Times are the best of 15 runs. The three modes are today's pipeline, retained with `render` (`ui.set_retained`), and retained with bindings (`ui.set_mounted`). The program is `std/ui/_bench`.
 
 Against the targets:
 
