@@ -27,6 +27,7 @@ struct Laid {
     node: i64
     element: Element
     children: Laid[]
+    kept: *Kept? = none
 }
 
 struct TextStyle {
@@ -56,6 +57,7 @@ struct PrepaintStep {
     key_path: str
     walk: Walk
     defers: bool
+    closing: *Kept? = none
 }
 
 enum PaintStep {
@@ -79,6 +81,7 @@ struct Ending {
     reveals: bool
     boxed: bool = false
     clipping: bool = false
+    kept: *Kept? = none
 }
 
 struct State {
@@ -155,6 +158,15 @@ struct State {
     framing: bool = false
     frame_ms: i64 = 0
     counters: Counters = Counters {}
+    retain: bool = false
+    retained: Retained? = none
+    replays: bool = false
+    rebuilt: bool = false
+    frame_count: i64 = 0
+    last_tape: scene.Taped[] = []
+    last_drawn: Drawn[] = []
+    tape_bases: Base[] = []
+    drawn_bases: Base[] = []
     counter_base: CounterBase = CounterBase {}
 }
 
@@ -529,15 +541,18 @@ pub fn frame(cx: Context, render: fn() -> Element, size: geometry.Size, scale: f
     let scope = begin_frame(st)
     let was_rendering = sh.rendering
     sh.rendering = true
+    st.frame_count += 1
     let rendering = time.monotonic()
     let root = decorated(cx, render())
     let building = time.monotonic()
-    var t = layout.tree(scale)
-    let laid = build(st, mut t, root, default_text_style(st))
+    let built = built_or_kept(st, root, scale)
+    var t = built.tree
+    let laid = built.laid
+    let computed_before = layout.computed(t)
     let laying_out = time.monotonic()
     layout.compute(mut t, laid.node, size)
     let prepainting = time.monotonic()
-    st.counters.layout_nodes += layout.computed(t)
+    st.counters.layout_nodes += layout.computed(t) - computed_before
     st.viewport = geometry.rect(0.0, 0.0, size.width, size.height)
     let whole = Walk { parent: -1, clip: st.viewport, shift: geometry.Point {}, text: default_text_style(st), scale }
     st.hitboxes = []
@@ -563,6 +578,9 @@ pub fn frame(cx: Context, render: fn() -> Element, size: geometry.Size, scale: f
     let device_height = i64(floor(size.height * scale + 0.5))
     var sc = frame_scene(st, device_width, device_height)
     sc.text = uitext.params(st.shared.text)
+    if st.retain {
+        scene.start_tape(mut sc)
+    }
     st.painted = 0
     st.anchors_painted = 0
     st.caret = none
@@ -578,6 +596,11 @@ pub fn frame(cx: Context, render: fn() -> Element, size: geometry.Size, scale: f
         f()
     }
     publish_selections(st)
+    if st.retain {
+        st.retained = Retained { tree: t, laid, tape: scene.tape_of(sc), drawn: st.drawn, scale, rem: st.rem, packings: uitext.packings(sh.text) }
+        st.last_tape = []
+        st.last_drawn = []
+    }
     let ended = time.monotonic()
     st.counters.frames += 1
     st.counters.primitives += scene.primitives(sc)
@@ -664,8 +687,8 @@ fn build(st: *State, mut t: layout.Tree, e: Element, ts: TextStyle) -> Laid {
     st.counters.elements += 1
     let own = inherit(ts, e.visual)
     match widget(e.kind).sizing(st, e, own) {
-        Leaf(style, measure) => return Laid { node: layout.leaf(mut t, style, measure), element: e, children: [] }
-        Bare => return Laid { node: layout.node(mut t, e.style, []), element: e, children: [] }
+        Leaf(style, measure) => return Laid { node: layout.leaf(mut t, style, measure), element: e, children: [], kept: kept_for(st) }
+        Bare => return Laid { node: layout.node(mut t, e.style, []), element: e, children: [], kept: kept_for(st) }
         Children => {}
     }
     var kids: Laid[] = []
@@ -675,7 +698,7 @@ fn build(st: *State, mut t: layout.Tree, e: Element, ts: TextStyle) -> Laid {
         nodes.push(k.node)
         kids.push(k)
     }
-    Laid { node: layout.node(mut t, e.style, nodes), element: e, children: kids }
+    Laid { node: layout.node(mut t, e.style, nodes), element: e, children: kids, kept: kept_for(st) }
 }
 
 fn prepaint_steps(st: *State, t: layout.Tree, first: PrepaintStep) {
@@ -687,6 +710,13 @@ fn prepaint_steps(st: *State, t: layout.Tree, first: PrepaintStep) {
 }
 
 fn prepaint_step(st: *State, t: layout.Tree, step: PrepaintStep, mut pending: PrepaintStep[]) {
+    match step.closing {
+        some(k) => {
+            span_close(mut st.drawn_bases, mut k.drawn, st.drawn.len)
+            return
+        }
+        none => {}
+    }
     let laid = step.siblings[step.index]
     let key_path = step.key_path
     let w = step.walk
@@ -701,6 +731,16 @@ fn prepaint_step(st: *State, t: layout.Tree, step: PrepaintStep, mut pending: Pr
     }
     let key = if e.id != "" { e.id } else { key_path }
     let rect = geometry.offset(layout.rect(t, laid.node), w.shift.x, w.shift.y)
+    match laid.kept {
+        some(k) => {
+            if prepaint_replayed(st, t, laid.node, k, PrepaintKey { rect, clip: w.clip, hidden: w.hidden, key: key_path }, w.parent) {
+                return
+            }
+            span_open(mut st.drawn_bases, mut k.drawn, st.drawn.len, st.frame_count)
+            pending.push(PrepaintStep { siblings: step.siblings, index: step.index, key_path, walk: w, defers: false, closing: laid.kept })
+        }
+        none => {}
+    }
     if e.id != "" || interactive(e) || annotated(e) {
         st.rects[key] = rect
     }
@@ -818,9 +858,13 @@ fn paint_steps(st: *State, t: layout.Tree, mut sc: scene.Scene, first: PaintStep
                         some(o) => {
                             hiding = hiding || o.reveals
                             if hiding {
-                                draw_element(st, t, mut discarded, laid, walk, o, text, mut pending)
-                            } else {
-                                draw_element(st, t, mut sc, laid, walk, o, text, mut pending)
+                                draw_element(st, t, mut discarded, laid, walk, o, text, mut pending, none)
+                            } else if !paint_replayed(st, t, mut sc, laid, walk, text) {
+                                match laid.kept {
+                                    some(k) => span_open(mut st.tape_bases, mut k.tape, scene.taped(sc), st.frame_count)
+                                    none => {}
+                                }
+                                draw_element(st, t, mut sc, laid, walk, o, text, mut pending, laid.kept)
                             }
                         }
                         none => {}
@@ -832,6 +876,10 @@ fn paint_steps(st: *State, t: layout.Tree, mut sc: scene.Scene, first: PaintStep
                     close_element(st, mut discarded, c)
                 } else {
                     close_element(st, mut sc, c)
+                }
+                match c.kept {
+                    some(k) => span_close(mut st.tape_bases, mut k.tape, scene.taped(sc))
+                    none => {}
                 }
                 if c.reveals {
                     st.concealing = false
@@ -868,14 +916,14 @@ fn open_element(st: *State, laid: Laid, w: Walk) -> Entered? {
     some(Entered { inner, visual, at, reveals })
 }
 
-fn draw_element(st: *State, t: layout.Tree, mut sc: scene.Scene, laid: Laid, w: Walk, o: Entered, ts: TextStyle, mut pending: PaintStep[]) {
+fn draw_element(st: *State, t: layout.Tree, mut sc: scene.Scene, laid: Laid, w: Walk, o: Entered, ts: TextStyle, mut pending: PaintStep[], kept: *Kept?) {
     let e = laid.element
     let visual = o.visual
     let at = o.at
     let own = inherit(ts, visual)
     let r = geometry.offset(layout.rect(t, laid.node), w.shift.x, w.shift.y)
     paint_background(mut sc, r, visual, own.opacity, st.scale)
-    let ending = Ending { rect: r, border: e.style.border, visual, opacity: own.opacity, at, reveals: o.reveals }
+    let ending = Ending { rect: r, border: e.style.border, visual, opacity: own.opacity, at, reveals: o.reveals, kept }
     let content = geometry.offset(layout.content(t, laid.node), w.shift.x, w.shift.y)
     let cell = Painted { at, rect: r, content, visual, text: own, scale: st.scale }
     let draw = widget(e.kind).draw ?? return draw_box(st, mut sc, laid, o, cell, ending, mut pending)
