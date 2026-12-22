@@ -11,8 +11,9 @@ struct Segment {
 
 struct Step {
     pos: i64
-    uses: []*Vreg = []
-    defs: []*Vreg = []
+    first: i64
+    defs: i64 = 0
+    end: i64 = 0
 }
 
 struct Vreg {
@@ -63,6 +64,7 @@ struct Instr {
     literal: str? = none
     unshared: bool = false
     keeps: bool = false
+    dead: bool = false
 }
 
 struct PhiCopy {
@@ -79,6 +81,7 @@ struct Mblock {
     copies: []*PhiCopy = []
     heads: []*PhiCopy = []
     light: bool = false
+    guarded: bool = false
     succs: []*Mblock = []
     control: *Vreg? = none
     table: *ir.JumpTable? = none
@@ -86,6 +89,7 @@ struct Mblock {
     compare: []*Vreg = []
     results: []*Vreg = []
     steps: []Step = []
+    touched: []*Vreg = []
     live_in: []*Vreg = []
     live_out: []*Vreg = []
     start: i64 = 0
@@ -107,14 +111,18 @@ struct LowerMode {
     barriers: bool = false
 }
 
+struct Lowered {
+    reg: *Vreg? = none
+}
+
 struct Lowering {
     func: *Mfunc
     race: bool = false
     barriers: bool = false
     suspends: bool = false
     closure: bool = false
-    vregs: [*ir.Value: *Vreg] = [:]
-    blocks: [*ir.Block: *Mblock] = [:]
+    vregs: []Lowered
+    blocks: []*Mblock
     floats: bool
     frames: bool
     slots: []i64 = []
@@ -128,14 +136,15 @@ fn dest(ins: *Instr) -> *Vreg {
 }
 
 fn lower(f: *ir.Func, prefix: str, mode: LowerMode) -> *Mfunc {
+    let spare = new(Mblock { label: "", kind: Unreachable, poll: false })
     let frames = mode.floats || mode.register_bytes > 0
-    let l = new(Lowering { func: new(Mfunc {}), floats: mode.floats, frames, slots: f.slots, race: mode.race, barriers: mode.barriers, suspends: mode.barriers && suspends_region(f), closure: f.captures.len > 0 })
+    let l = new(Lowering { func: new(Mfunc {}), floats: mode.floats, frames, slots: f.slots, race: mode.race, barriers: mode.barriers, suspends: mode.barriers && suspends_region(f), closure: f.captures.len > 0, vregs: ir.repeated(f.values + 1, Lowered {}), blocks: ir.repeated(f.block_ids, spare) })
     if mode.register_bytes > 0 {
         l.registers = home_slots(f, mode.register_bytes)
     }
     for b in f.blocks {
         let mb = new(Mblock { label: "{asm.local_prefix}{prefix}_{b.id}", kind: b.kind, poll: b.poll })
-        l.blocks[b] = mb
+        l.blocks[b.id] = mb
         l.func.blocks.push(mb)
     }
     for b in f.blocks {
@@ -267,7 +276,7 @@ fn hint_operands(ins: *Instr) {
 }
 
 fn vreg(l: *Lowering, v: *ir.Value) -> *Vreg {
-    match l.vregs[v] {
+    match l.vregs[v.id].reg {
         some(found) => return found
         none => {}
     }
@@ -283,7 +292,7 @@ fn vreg(l: *Lowering, v: *ir.Value) -> *Vreg {
     } else {
         r.float = l.floats && floatable(v)
     }
-    l.vregs[v] = r
+    l.vregs[v.id].reg = r
     r
 }
 
@@ -379,13 +388,18 @@ fn computes_float(ins: *Instr) -> bool {
 }
 
 fn drop_idle_floats(f: *Mfunc) {
-    let busy: [*Vreg: bool] = [:]
+    if !slices.any(f.vregs, fn(r: *Vreg) -> bool { r.float }) {
+        return
+    }
+    let busy = ir.repeated(f.vregs.len, false)
     for mb in f.blocks {
         for ins in mb.instrs {
             if ins.computes_float() {
-                busy[dest(ins)] = true
+                busy[dest(ins).id] = true
                 for a in ins.args {
-                    busy[a] = true
+                    if a.mem == none {
+                        busy[a.id] = true
+                    }
                 }
             }
         }
@@ -393,7 +407,9 @@ fn drop_idle_floats(f: *Mfunc) {
             some(fused) => {
                 if ir.float_typed(fused.type) {
                     for r in mb.compare {
-                        busy[r] = true
+                        if r.mem == none {
+                            busy[r.id] = true
+                        }
                     }
                 }
             }
@@ -405,18 +421,18 @@ fn drop_idle_floats(f: *Mfunc) {
         changed = false
         for mb in f.blocks {
             for c in slices.concat(mb.heads, mb.copies) {
-                let dst_busy = busy[c.dst] ?? false
-                let src_busy = busy[c.src] ?? false
+                let dst_busy = busy[c.dst.id]
+                let src_busy = busy[c.src.id]
                 if c.dst.float && c.src.float && dst_busy != src_busy {
-                    busy[c.dst] = true
-                    busy[c.src] = true
+                    busy[c.dst.id] = true
+                    busy[c.src.id] = true
                     changed = true
                 }
             }
         }
     }
     for r in f.vregs {
-        if r.float && !(busy[r] ?? false) {
+        if r.float && !busy[r.id] {
             r.float = false
         }
     }
@@ -511,7 +527,7 @@ fn suspends_region(f: *ir.Func) -> bool {
 }
 
 fn lower_block(l: *Lowering, b: *ir.Block) {
-    let mb = l.blocks[b] ?? panic("block without a machine block")
+    let mb = l.blocks[b.id]
     mb.fused = fusible(b)
     mb.table = b.table
     var call: *ir.Value? = none
@@ -545,7 +561,7 @@ fn lower_block(l: *Lowering, b: *ir.Block) {
         mb.instrs.push(ins)
     }
     for s in b.succs {
-        mb.succs.push(l.blocks[s] ?? panic("successor without a machine block"))
+        mb.succs.push(l.blocks[s.id])
     }
     match mb.fused {
         some(fused) => {
@@ -571,7 +587,7 @@ fn phi_copies(l: *Lowering, b: *ir.Block) {
             break
         }
         for j, pred in b.preds {
-            let mp = l.blocks[pred] ?? panic("predecessor without a machine block")
+            let mp = l.blocks[pred.id]
             let dst = l.vreg(v)
             let src = l.vreg(v.args[j])
             mp.copies.push(new(PhiCopy { dst, src }))
