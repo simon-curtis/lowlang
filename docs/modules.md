@@ -3146,7 +3146,8 @@ The module has these parts:
 - islands, buttons, tabs, menus and a menu bar
 - panel headers, tool strips and the insets that line their content up with the rows below at every display scale
 - popovers, tooltips and dialogs on one frame, drawn as a window of its own: a title bar with a close button that moves it, a body in an island, a row of buttons and edges that resize it
-- split panes with a draggable handle, a spinner and rows that show an operation running
+- split panes, side by side or one above the other, sized in pixels or by share, with a draggable handle
+- a spinner and rows that show an operation running
 - a confirmation that opens while a check of what it would lose runs
 - a drawn title bar, pickers and completion lists
 - code blocks with a gutter
