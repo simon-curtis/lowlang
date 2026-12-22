@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -7,7 +8,8 @@ from pathlib import Path
 
 INK = "#111111"
 PAPER = "#f5f5f3"
-TYPEFACE = "Noto Sans"
+TYPEFACE = "IBM Plex Sans"
+FONT = "ibm-plex-sans"
 NAME = "Low"
 TAGLINE = [
     "A small language with its whole",
@@ -59,7 +61,7 @@ def banner(width, height):
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}">'
         f'<rect width="{width}" height="{height}" fill="{PAPER}"/>'
         f'<path d="{proportioned(left, round(96 * unit), round(128 * unit))}" fill="{INK}"/>'
-        f'<text x="{left - 6 * unit:.2f}" y="{350 * unit:.2f}" fill="{INK}" font-family="{TYPEFACE}" font-weight="700" font-size="{104 * unit:.2f}">{NAME}</text>'
+        f'<text x="{left - 6 * unit:.2f}" y="{350 * unit:.2f}" fill="{INK}" font-family="{TYPEFACE}" font-weight="600" font-size="{104 * unit:.2f}">{NAME}</text>'
         f'<g fill="{INK}" font-family="{TYPEFACE}" font-weight="400" font-size="{34 * unit:.2f}">{lines}</g></svg>\n'
     )
 
@@ -76,11 +78,22 @@ def pack_ico(sources, output):
         raise RuntimeError(f"magick failed for {output.name}: {result.stderr.decode().strip()}")
 
 
-def require_typeface():
+def use_site_font(fonts, scratch):
+    packed = shutil.copy(fonts / f"{FONT}.woff2", scratch)
+    result = subprocess.run(["woff2_decompress", packed], capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"woff2_decompress failed for {FONT}.woff2: {result.stderr.decode().strip()}")
+    os.remove(packed)
+    config = Path(scratch) / "fonts.conf"
+    config.write_text(f"<fontconfig><dir>{scratch}</dir><cachedir>{scratch}/cache</cachedir></fontconfig>\n")
+    os.environ["FONTCONFIG_FILE"] = str(config)
+
+
+def require_typeface(fonts):
     result = subprocess.run(["fc-match", "-f", "%{family}", TYPEFACE], capture_output=True)
     families = result.stdout.decode().split(",")
     if result.returncode != 0 or TYPEFACE not in families:
-        raise RuntimeError(f"typeface {TYPEFACE} is not installed")
+        raise RuntimeError(f"typeface {TYPEFACE} is not in {fonts}")
 
 
 def manifest():
@@ -98,10 +111,12 @@ def manifest():
     }, indent=2) + "\n"
 
 
-def build(brand):
-    require_typeface()
+def build(brand, scratch):
     assets = brand.parent
     site = assets.parent / "site" / "public"
+    fonts = assets.parent / "site" / "src" / "fonts"
+    use_site_font(fonts, scratch)
+    require_typeface(fonts)
     rounded = standard_tile(112, 144)
     (assets / "icon.svg").write_text(rounded)
     (site / "icon.svg").write_text(rounded)
@@ -111,13 +126,12 @@ def build(brand):
         32: tile(96, 104, 96, 28),
         48: tile(104, 120, 84, 20),
     }
-    with tempfile.TemporaryDirectory() as scratch:
-        frames = []
-        for size, source in favicons.items():
-            frame = Path(scratch) / f"favicon-{size}.png"
-            rasterise(source, frame, size, size)
-            frames.append(frame)
-        pack_ico(frames, site / "favicon.ico")
+    frames = []
+    for size, source in favicons.items():
+        frame = Path(scratch) / f"favicon-{size}.png"
+        rasterise(source, frame, size, size)
+        frames.append(frame)
+    pack_ico(frames, site / "favicon.ico")
     rasterise(standard_tile(0, 144), site / "apple-touch-icon.png", 180, 180)
     rasterise(rounded, site / "icon-192.png", 192, 192)
     rasterise(rounded, site / "icon-512.png", 512, 512)
@@ -128,11 +142,12 @@ def build(brand):
 
 
 def main():
-    missing = [tool for tool in ("rsvg-convert", "magick", "fc-match") if shutil.which(tool) is None]
+    missing = [tool for tool in ("rsvg-convert", "magick", "fc-match", "woff2_decompress") if shutil.which(tool) is None]
     if missing:
         sys.exit(f"missing tools: {', '.join(missing)}")
     try:
-        build(Path(__file__).resolve().parent)
+        with tempfile.TemporaryDirectory() as scratch:
+            build(Path(__file__).resolve().parent, scratch)
     except (OSError, RuntimeError) as error:
         sys.exit(str(error))
 
