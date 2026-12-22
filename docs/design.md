@@ -2392,17 +2392,17 @@ These errors reject code that type-checks and cannot mean what it says. They app
 
 | Code | Rejects | Accepts |
 | --- | --- | --- |
-| `self-compare` | `x == x` for a value without calls. | A value that holds a float, where `x != x` tests for NaN. A generic function. |
+| `self-compare` | `x == x` for a value without calls, and the same for the other comparisons and `-`, `/`, `%`, `&`, `\|`, `^`, `&&` and `\|\|`. | A value that holds a float, where `x != x` tests for NaN. A generic function. |
 | `constant-condition` | `n != 1 \|\| n != 2`, `n < 3 && n > 7`, and a comparison with the end of the range of the type, such as `count < 0` on a `u64`. | A comparison of two constants. A generic function. |
 | `repeated-condition` | A condition that an earlier branch of the same `if` chain tests, when every condition between them only computes. | A condition that calls a function with an effect. |
 | `same-branches` | An `if` with `else`, or a `match`, whose branches are the same code. | Empty branches. An arm that binds a field. |
 | `self-assign` | `x = x`. | |
-| `dead-store` | An assignment that no path reads. A first value that no path reads, when it is computed from a local or is a literal other than zero, one or the empty string. | A final `[]`, `[:]`, `""` or `none`, which lets the memory go. |
+| `dead-store` | An assignment that no path reads. A first value that no path reads, when it reads a local or is a literal other than zero, one or the empty string. | A final `[]`, `[:]`, `""` or `none`, which lets the memory go. |
 | `lost-write` | A change to a field of a struct held in a local, or a `push` or `truncate` on a slice held in a local, that no path reads. | A change through a pointer, a map or an element of a slice. |
 | `unused-parameter` | A parameter that nothing reads. | A name that starts with `_`. A function used as a value or as a `catch` mapper. A file for one target, such as `clock_linux.low`. |
 | `int-ratio` | `f64(a / b)` on integers. | `f64(a) / f64(b)`. `let whole = a / b`, then `f64(whole)`. |
 | `built-query` | A `str` that is not constant, interpolated or concatenated into the query text of `std/sql`, `std/orm` or `std/otel`. | A number or a `bool`. A constant, and a local that only ever holds one. A part passed through `sql.trusted`. |
-| `empty-test` | A test that never uses its `t`. | A test that calls `panic`. |
+| `empty-test` | A test that never uses its `t`, or only calls `t.log`. | A test that calls `panic`. |
 
 A local that a closure captures or a `defer` reads is never a `dead-store` or a `lost-write`. `let _ = x` reads `x` on purpose.
 
@@ -3441,7 +3441,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `embed` | error | `embed` or `embed_dir` is given something other than an existing path literal. | `embed("missing.txt")` |
 | `empty-interpolation` | error | A string holds `{}` with nothing inside. | `"a {} b"` |
 | `empty-pattern` | error | A destructuring pattern has no fields. | `struct P { x: i64 }` then `let {} = P { x: 1 }` |
-| `empty-test` | error | A test never uses its `t`, so it cannot fail. | `fn test_sum(t: *testing.T) { print(sum([1, 2])) }` |
+| `empty-test` | error | A test never uses its `t`, or only logs with it, so it cannot fail. | `fn test_sum(t: *testing.T) { print(sum([1, 2])) }` |
 | `empty-type` | error | A struct has no fields or an enum has no variants. | `struct Empty {}` |
 | `error-type` | error | An error type is not an enum. | `fn f() ! i64 {}` |
 | `escape` | error | An escape sequence in a string or character literal is malformed. | `"\q"` |
@@ -3540,7 +3540,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `same-branches` | error | Every branch of an `if` or a `match` is the same. | `if ready { 1 } else { 1 }` |
 | `select-else` | error | A `select` has more than one `else`. | two `else` arms in one `select` |
 | `self-assign` | error | A place is assigned to itself. | `size = size` |
-| `self-compare` | error | Both sides of a comparison are the same value. | `if size == size {}` |
+| `self-compare` | error | Both sides of an operator are the same value, so the result is already known. | `if size == size {}` |
 | `spawn-call` | error | `spawn` is not followed by a function call. | `spawn 1` |
 | `spawn-mut` | error | `spawn` is given a `mut` argument, or a receiver that the call changes as one. | `spawn fill(mut xs)` |
 | `spawn-write` | error | A spawned closure changes a local it captures. | `var n = 0` then `spawn fn() { n = 5 }()` |
