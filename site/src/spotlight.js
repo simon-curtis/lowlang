@@ -21,9 +21,21 @@ function section(target) {
     return nodes;
 }
 
-function visible(node) {
-    const box = node.getBoundingClientRect();
-    return box.bottom > 0 && box.top < innerHeight;
+function settled(then) {
+    let position = scrollY;
+    let still = performance.now();
+    const watch = (now) => {
+        if (scrollY !== position) {
+            position = scrollY;
+            still = now;
+        }
+        if (now - still < 100) {
+            requestAnimationFrame(watch);
+        } else {
+            then();
+        }
+    };
+    requestAnimationFrame(watch);
 }
 
 function spotlight() {
@@ -35,22 +47,36 @@ function spotlight() {
     for (const fade of fades) {
         fade.cancel();
     }
-    fades = [...prose.children]
-        .filter((node) => !lit.has(node) && visible(node))
+    const current = [...prose.children]
+        .filter((node) => !lit.has(node))
         .map((node) =>
-            node.animate([dimmed, { ...dimmed, offset: 0.55, easing: "ease-in-out" }, {}], { duration: 1300 }),
+            node.animate([dimmed, { ...dimmed, offset: 0.4, easing: "ease-in-out" }, {}], { duration: 800 }),
         );
-}
-
-function show() {
-    requestAnimationFrame(spotlight);
+    fades = current;
+    for (const fade of current) {
+        fade.pause();
+    }
+    settled(() => {
+        if (fades === current) {
+            for (const fade of current) {
+                fade.play();
+            }
+        }
+    });
 }
 
 addEventListener("hashchange", spotlight);
-addEventListener("load", show);
+addEventListener("load", () => {
+    requestAnimationFrame(() => {
+        spotlight();
+        if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+            document.documentElement.style.scrollBehavior = "smooth";
+        }
+    });
+});
 document.addEventListener("click", (event) => {
     const link = event.target.closest("a[href]");
     if (link?.hash && link.href === location.href) {
-        show();
+        spotlight();
     }
 });
