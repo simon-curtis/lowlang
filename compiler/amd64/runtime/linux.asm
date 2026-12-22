@@ -234,7 +234,7 @@ rt_heap_trim:
 	shl rax, PAGE_SHIFT-3
 	mov r9, [rip+rt_gc_threshold]
 	mov r8, [rip+rt_live_words]
-	lea r9, [r8+2*r9]
+	add r9, r8
 	cmp rax, r9
 	ja 3f
 	ret
