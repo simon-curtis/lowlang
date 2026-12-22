@@ -1528,6 +1528,12 @@ rt_alloc_refill:
 	call rt_bin_take
 	test rax, rax
 	jnz 3f
+	mov rdi, 128
+	cmp r12, rdi
+	cmova rdi, r12
+	call rt_bin_take
+	test rax, rax
+	jnz 3f
 	mov rax, [rip+rt_heap_bump]
 	sub rax, [rip+rt_heap_start]
 	shr rax, 3
