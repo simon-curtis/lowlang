@@ -13,7 +13,7 @@ const PREC = {
   block_closure: 9,
 };
 
-const ASSIGNMENT = ['=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='];
+const ASSIGNMENT = ['=', '+=', '-=', '*=', '+%=', '-%=', '*%=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='];
 
 const commaSep = (rule) => optional(seq(rule, repeat(seq(',', rule)), optional(',')));
 
@@ -422,7 +422,7 @@ module.exports = grammar({
     parenthesized_expression: $ => seq('(', $._expression, ')'),
 
     unary_expression: $ => prec(PREC.unary, seq(
-      field('operator', choice('-', '!', '*', '~', '<-')),
+      field('operator', choice('-', '-%', '!', '*', '~', '<-')),
       field('operand', $._expression),
     )),
 
@@ -432,8 +432,8 @@ module.exports = grammar({
         [PREC.or, '||'],
         [PREC.and, '&&'],
         [PREC.compare, choice('==', '!=', '<', '<=', '>', '>=')],
-        [PREC.additive, choice('+', '-', '|', '^')],
-        [PREC.multiplicative, choice('*', '/', '%', '&', '<<', '>>')],
+        [PREC.additive, choice('+', '-', '+%', '-%', '|', '^')],
+        [PREC.multiplicative, choice('*', '*%', '/', '%', '&', '<<', '>>')],
       ];
       const left = table.map(([precedence, operator]) => prec.left(precedence, seq(
         field('left', $._expression),
@@ -448,8 +448,10 @@ module.exports = grammar({
       return choice(...left, coalesce);
     },
 
+    wrapping_conversion: _ => token(/(i64|i32|u64|u32|u16|u8)%/),
+
     call_expression: $ => prec(PREC.postfix, seq(
-      field('function', $._expression),
+      field('function', choice($._expression, $.wrapping_conversion)),
       optional(field('type_arguments', prec.dynamic(1, $.type_arguments))),
       field('arguments', $.arguments),
       optional(field('children', prec.dynamic(-1, $.children))),
@@ -571,8 +573,8 @@ module.exports = grammar({
       const table = [
         [PREC.compare, choice('==', '!=', '<', '<=', '>', '>=')],
         [PREC.coalesce, '??'],
-        [PREC.additive, choice('+', '-', '|', '^')],
-        [PREC.multiplicative, choice('*', '/', '%', '&', '<<', '>>')],
+        [PREC.additive, choice('+', '-', '+%', '-%', '|', '^')],
+        [PREC.multiplicative, choice('*', '*%', '/', '%', '&', '<<', '>>')],
       ];
       const opening = table.map(([precedence, operator]) => prec.left(precedence, seq(
         field('operator', operator),

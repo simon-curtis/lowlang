@@ -52,6 +52,8 @@
   function: (identifier) @function.builtin
   (#any-of? @function.builtin "print" "new" "panic" "push" "pop" "truncate" "delete" "bytes" "cstr" "view" "load" "store" "pin" "unpin" "embed" "embed_dir" "sqrt" "floor" "exp" "close" "sleep" "wait_readable" "wait_writable"))
 
+(wrapping_conversion) @function.call
+
 (call_expression
   function: (field_expression
     field: (field_identifier) @function.call))
@@ -155,6 +157,9 @@
   "+="
   "-="
   "*="
+  "+%="
+  "-%="
+  "*%="
   "/="
   "%="
   "&="
@@ -165,6 +170,9 @@
   "+"
   "-"
   "*"
+  "+%"
+  "-%"
+  "*%"
   "/"
   "%"
   "&"
