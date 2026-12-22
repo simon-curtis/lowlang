@@ -1,0 +1,169 @@
+import ast
+import diag
+import std/math
+import std/slices
+import std/sync
+
+struct Owner {
+    checker: *Checker
+    guard: sync.Mutex
+}
+
+struct Made {
+    func: *ast.Func
+    unchecked: bool = false
+    declared: bool = false
+}
+
+const functions_per_batch = 32
+
+/// Runs `run` on the checker that owns the declarations and the types, one worker at a time.
+fn ask[T](c: *Checker, run: fn(*Checker) -> T ! diag.Error) -> T ! diag.Error {
+    let owner = c.owner ?? return run(c)?
+    hold(c)
+    defer release(c)
+    let checker = owner.checker
+    checker.ctx = FuncContext { file: c.ctx.file, bound: c.ctx.bound }
+    run(checker)?
+}
+
+fn hold(c: *Checker) {
+    let owner = c.owner ?? return
+    sync.lock(owner.guard)
+}
+
+fn release(c: *Checker) {
+    let owner = c.owner ?? return
+    sync.unlock(owner.guard)
+}
+
+fn check_bodies(c: *Checker, funcs: []*ast.Func, each: fn(i64, fn(i64))) ! diag.Error {
+    c.place_made()
+    var round = slices.concat(funcs, c.pending)
+    for round.len > 0 {
+        c.pending = []
+        check_round(c, round.filter(fn(f) template_failed(c, f) == false), each)?
+        c.place_made()
+        round = c.pending
+    }
+}
+
+fn check_round(c: *Checker, funcs: []*ast.Func, each: fn(i64, fn(i64))) ! diag.Error {
+    let guard = sync.mutex()
+    var workers: []*Checker = []
+    for _ in 0..(funcs.len + functions_per_batch - 1) / functions_per_batch {
+        workers.push(worker(c, guard))
+    }
+    each(workers.len, fn(k: i64) {
+        let start = k * functions_per_batch
+        let end = math.min(start + functions_per_batch, funcs.len)
+        check_batch(workers[k], funcs[start..end])
+    })
+    slices.sort_by(mut c.made, fn(a: Made, b: Made) -> bool { before(a.func, b.func) })
+    for w in workers {
+        c.absorb_worker(w)
+    }
+    if c.diagnostics.errors >= c.diagnostics.max_errors {
+        c.diagnostics.stopped = true
+        fail reported()
+    }
+}
+
+fn worker(c: *Checker, guard: sync.Mutex) -> *Checker {
+    new(Checker {
+        owner: Owner { checker: c, guard }
+        universe: c.universe.reader(guard)
+        without_syscalls: c.without_syscalls
+        phases: Phases { current: c.phases.current }
+        modules: c.modules
+        ctx: c.ctx
+        builtins: c.builtins
+        generics: c.generics
+        instances: Instances { pristine: c.instances.pristine }
+        embedder: c.embedder
+        lister: c.lister
+        unresolved: c.unresolved
+        diagnostics: Diagnostics { max_errors: c.diagnostics.max_errors }
+    })
+}
+
+fn check_batch(w: *Checker, funcs: []*ast.Func) {
+    for f in funcs {
+        checked_function(w, f) catch {
+            e => return
+        }
+    }
+}
+
+fn absorb_worker(c: *Checker, w: *Checker) {
+    for m in w.made {
+        c.made.push(m)
+    }
+    for f, _ in w.demanded {
+        c.demanded[f] = true
+    }
+    for f in w.moving {
+        c.moving.push(f)
+    }
+    for f in w.marking {
+        c.marking.push(f)
+    }
+    for f in w.kernels {
+        c.kernels.push(f)
+    }
+    for b in w.bindings {
+        c.bindings.push(b)
+    }
+    for imp, _ in w.used_imports {
+        c.used_imports[imp] = true
+    }
+    for l, _ in w.poisoned {
+        c.poisoned[l] = true
+    }
+    for f, _ in w.diagnostics.failed {
+        c.diagnostics.failed[f] = true
+    }
+    for d in w.diagnostics.reported {
+        c.report(d)
+    }
+    c.universe.parallel_loops += w.universe.parallel_loops
+}
+
+/// Adds the functions made since the last call to their files, and queues the ones whose bodies are still to be checked.
+fn place_made(c: *Checker) {
+    for m in c.made {
+        let file = m.func.file ?? panic("function {m.func.name} has no file")
+        file.funcs.push(m.func)
+        if m.declared {
+            scope(c, file.module).funcs[m.func.name] = m.func
+        }
+        if m.unchecked {
+            c.pending.push(m.func)
+        }
+    }
+    c.made = []
+    var demanded: []*ast.Func = []
+    for f, _ in c.demanded {
+        if c.dormant[f] != none {
+            c.dormant.delete(f)
+            demanded.push(f)
+        }
+    }
+    c.demanded = [:]
+    slices.sort_by(mut demanded, before)
+    for f in demanded {
+        c.pending.push(f)
+    }
+}
+
+fn before(a: *ast.Func, b: *ast.Func) -> bool {
+    if a.name == b.name {
+        return module_of(a) < module_of(b)
+    }
+    a.name < b.name
+}
+
+fn module_of(f: *ast.Func) -> str {
+    let file = f.file ?? return ""
+    file.module
+}

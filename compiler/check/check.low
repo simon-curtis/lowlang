@@ -22,6 +22,7 @@ struct Scope {
 }
 
 struct Checker {
+    owner: Owner? = none
     universe: *types.Universe
     without_syscalls: str?
     phases: Phases = Phases {}
@@ -32,7 +33,9 @@ struct Checker {
     counts: [*ast.Func: i64] = [:]
     generics: [*types.Type: *Generic] = [:]
     instances: Instances = Instances {}
+    made: []Made = []
     pending: []*ast.Func = []
+    demanded: [*ast.Func: bool] = [:]
     dormant: [*ast.Func: bool] = [:]
     moving: []*ast.Func = []
     marking: []*ast.Func = []
@@ -86,7 +89,7 @@ pub fn check_with(files: []*ast.File, without_syscalls: str?, main_required: boo
     })
     u.announce_to(fn(t: *types.Type) ! diag.Error { created(c, t) })
     var fatal: diag.Error? = none
-    check_files(c, files, main_required) catch {
+    check_files(c, files, main_required, each) catch {
         e => { fatal = e }
     }
     settle(c, each)
@@ -102,7 +105,9 @@ fn scope(c: *Checker, module: str) -> *Scope {
         some(s) => s
         none => {
             let s = new(Scope {})
-            c.modules[module] = s
+            if c.owner == none {
+                c.modules[module] = s
+            }
             s
         }
     }
@@ -275,7 +280,7 @@ fn ret_type_of(f: *ast.Func) -> *types.Type {
     f.ret_type ?? panic("function {f.name} has no result type yet")
 }
 
-fn check_files(c: *Checker, files: []*ast.File, main_required: bool) ! diag.Error {
+fn check_files(c: *Checker, files: []*ast.File, main_required: bool, each: fn(i64, fn(i64))) ! diag.Error {
     declare_types(c, files)?
     declare_funcs(c, files)?
     declare_consts(c, files)?
@@ -298,23 +303,14 @@ fn check_files(c: *Checker, files: []*ast.File, main_required: bool) ! diag.Erro
         checked_function(c, f)?
     }
     c.main_unsettled = false
-    for f in funcs {
-        checked_function(c, f)?
-    }
-    for c.pending.len > 0 {
-        let f = c.pending[0]
-        c.pending = c.pending[1..]
-        if !template_failed(c, f) {
-            checked_function(c, f)?
-        }
-    }
+    check_bodies(c, funcs, each)?
     drop_dormant(c, files)
 }
 
 fn demand(c: *Checker, f: *ast.Func) {
-    if c.dormant[f] != none {
-        c.dormant.delete(f)
-        c.pending.push(f)
+    let file = f.file ?? return
+    if file.on_demand {
+        c.demanded[f] = true
     }
 }
 
@@ -587,6 +583,9 @@ fn body(c: *Checker, f: *ast.Func) ! diag.Error {
         l.ref = p.mutable
         f.param_locals.push(l)
     }
+    if f.body == none && f.template != none {
+        f.body = ast.clone_optional_block(pristine(c, f).body)
+    }
     let block_body = f.body ?? panic("function {f.name} has no body")
     let got = expr(c, ast.Expr.Block(block_body), ok_type(c))?
     if f.ret_type == none {
@@ -669,7 +668,7 @@ fn closure(c: *Checker, e: *ast.Closure, expected: *types.Type?) ! diag.Error {
     }
     e.func = f
     if !c.ctx.abstract {
-        c.ctx.file.funcs.push(f)
+        c.made.push(Made { func: f })
     }
     var next = boundary(c.ctx, false)
     next.closures.push(e)
@@ -724,7 +723,9 @@ fn func_value(c: *Checker, f: *ast.Func, expected: *types.Type?, pos: diag.Pos) 
         callback(c, target, pos)?
     }
     if target.external == none && !is_callback {
+        hold(c)
         target.as_value = true
+        release(c)
     }
     let t = signature_of(c, target, target.external != none || is_callback)?
     FuncValue { func: target, type: t }
@@ -740,7 +741,9 @@ fn callback(c: *Checker, f: *ast.Func, pos: diag.Pos) ! diag.Error {
     if ret != c.universe.void && !ret.c_scalar() {
         fail At(pos, "c-callback", "{f.name} cannot be a C callback: it must return a number, bool, ptr or extern fn")
     }
+    hold(c)
     f.callback = true
+    release(c)
 }
 
 fn inferred_result(c: *Checker, t: *types.Type) -> *types.Type {
@@ -2483,14 +2486,27 @@ fn print_call(c: *Checker, b: *Builtin, e: *ast.Call, want: *types.Type?) ! diag
     e.type = c.universe.void
 }
 
+fn embed_source(c: *Checker, location: str) -> Embedded ! EmbedError {
+    let resolve = c.embedder
+    hold(c)
+    defer release(c)
+    resolve(c.ctx.file, location)?
+}
+
+fn embed_names(c: *Checker, location: str) -> []str ! EmbedError {
+    let list = c.lister
+    hold(c)
+    defer release(c)
+    list(c.ctx.file, location)?
+}
+
 fn embed_call(c: *Checker, b: *Builtin, e: *ast.Call, want: *types.Type?) ! diag.Error {
     let lit = match e.args[0] {
         StrLit(s) => s
         _ => fail At(ast.position(e.args[0]), "embed", "embed needs a string literal path")
     }
     lit.type = c.universe.str
-    let resolve_embed = c.embedder
-    let found = resolve_embed(c.ctx.file, lit.value) catch {
+    let found = c.embed_source(lit.value) catch {
         Missing => fail At(lit.pos, "embed", "cannot embed {lit.value}: no such file")
         Failed(msg) => fail At(lit.pos, "embed", "cannot embed {lit.value}: {msg}")
     }
@@ -2503,16 +2519,14 @@ fn embed_dir_call(c: *Checker, b: *Builtin, e: *ast.Call, want: *types.Type?) ! 
         _ => fail At(ast.position(e.args[0]), "embed", "embed_dir needs a string literal path")
     }
     lit.type = c.universe.str
-    let list_dir = c.lister
-    let names = list_dir(c.ctx.file, lit.value) catch {
+    let names = c.embed_names(lit.value) catch {
         Missing => fail At(lit.pos, "embed", "cannot embed {lit.value}: no such directory")
         Failed(msg) => fail At(lit.pos, "embed", "cannot embed {lit.value}: {msg}")
     }
-    let resolve_embed = c.embedder
     let dir = new(ast.MapLit { pos: e.pos })
     for name in names {
         let location = paths.join([lit.value, name])
-        let found = resolve_embed(c.ctx.file, location) catch {
+        let found = c.embed_source(location) catch {
             Missing => fail At(lit.pos, "embed", "cannot embed {location}: no such file")
             Failed(msg) => fail At(lit.pos, "embed", "cannot embed {location}: {msg}")
         }
