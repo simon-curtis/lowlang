@@ -38,10 +38,7 @@ function spotlight() {
     fades = [...prose.children]
         .filter((node) => !lit.has(node) && visible(node))
         .map((node) =>
-            node.animate([{}, { ...dimmed, offset: 0.1 }, { ...dimmed, offset: 0.6 }, {}], {
-                duration: 1500,
-                easing: "ease-in-out",
-            }),
+            node.animate([dimmed, { ...dimmed, offset: 0.55, easing: "ease-in-out" }, {}], { duration: 1300 }),
         );
 }
 
@@ -49,7 +46,7 @@ function show() {
     requestAnimationFrame(spotlight);
 }
 
-addEventListener("hashchange", show);
+addEventListener("hashchange", spotlight);
 addEventListener("load", show);
 document.addEventListener("click", (event) => {
     const link = event.target.closest("a[href]");
