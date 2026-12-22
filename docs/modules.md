@@ -3147,6 +3147,7 @@ The module has these parts:
 - panel headers, tool strips and the insets that line their content up with the rows below at every display scale
 - popovers, tooltips and dialogs on one frame, drawn as a window of its own: a title bar with a close button that moves it, a body in an island, a row of buttons and edges that resize it
 - split panes, side by side or one above the other, sized in pixels or by share, with a draggable handle
+- a commit graph: the lanes of a history and the cells that draw them beside its rows
 - a spinner and rows that show an operation running
 - a confirmation that opens while a check of what it would lose runs
 - a drawn title bar, pickers and completion lists
