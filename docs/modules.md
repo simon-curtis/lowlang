@@ -3238,6 +3238,7 @@ The module has these parts:
 - the constants `pi`, `tau`, `e`, `infinity` and `nan`, with `is_nan` and `is_inf`
 - generic `abs`, `min`, `max`, `clamp` and `compare`
 - integer `ipow`, `gcd`, `floor_div` and `floor_mod`
+- `checked_add`, `checked_sub`, `checked_mul` and `checked_i64`, which return `none` where `+`, `-`, `*` and `i64(x)` panic
 
 ## std/math/stats
 

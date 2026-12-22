@@ -769,6 +769,8 @@ Operands of a binary operator have the same type. Conversions are explicit calls
 
 A result is out of range when `+`, `-`, `*` or unary `-` leaves the type, and when the lowest value is divided by -1. Every build checks, in every configuration and on every target.
 
+A number that comes from a file, a peer or a user can be anything. `math.checked_add`, `checked_sub`, `checked_mul` and `checked_i64` return `none` when the result does not fit.
+
 Hashes, checksums, ciphers and random generators need arithmetic modulo 2 to the width of the type. The operators that wrap say so:
 
 | Form | Does |

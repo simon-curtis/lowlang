@@ -175,6 +175,7 @@ fn main() ! io.Error {
 - A conversion is a call: `i64(letter)`, `f64(count)`, `u8(value)`.
 - `+`, `-` and `*` panic when the result leaves the type. `u8(value)` panics when the value doesn't fit. A shift count outside the width of the type panics.
 - For hashes, checksums and random numbers, keep the low bits on purpose: `hash *% prime +% 1`, `hash *%= prime`, `-%value`, `u8%(hash)`. Don't use these to silence a panic. Fix the range, or use a wider type.
+- For numbers from a file, a peer or a user, `math.checked_add`, `checked_sub`, `checked_mul` and `checked_i64` return `none` when the result does not fit: `math.checked_mul(seconds, 1000) ?? fail Malformed`.
 - `f64(a / b)` on integers is an error, since the division drops the fraction first. Write `f64(a) / f64(b)`.
 - `T[]` is a slice, `[K: V]` is a map, `T?` is an optional and `*T` is a pointer.
 - `new(value)` makes a pointer. A pointer is never null. For a pointer that can be absent, write `*T?`.
