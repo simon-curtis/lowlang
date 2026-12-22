@@ -10,7 +10,7 @@ async function text(path) {
 
 export async function loadFonts() {
   const faces = [
-    new FontFace("Inter", "url(/site/src/fonts/inter.woff2)", { weight: "100 900" }),
+    new FontFace("IBM Plex Sans", "url(/site/src/fonts/ibm-plex-sans.woff2)", { weight: "100 700" }),
     new FontFace("JetBrains Mono", "url(/site/src/fonts/jetbrains-mono.woff2)", { weight: "100 800" }),
   ];
   for (const face of faces) {

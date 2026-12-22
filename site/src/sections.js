@@ -6,7 +6,7 @@ for (const link of document.querySelectorAll(".sublist a, .toc a")) {
 const headings = [...document.querySelectorAll(".prose h2[id]")].filter((heading) => links.has(heading.id));
 
 function mark() {
-    const line = innerHeight / 4;
+    const line = innerHeight * 0.2;
     const passed = headings.filter((heading) => heading.getBoundingClientRect().top <= line);
     const current = passed.at(-1) ?? headings[0];
     for (const [id, group] of links) {
@@ -14,7 +14,7 @@ function mark() {
             link.toggleAttribute("aria-current", id === current?.id);
         }
     }
-    links.get(current?.id)?.[0].scrollIntoView({ block: "nearest" });
+    links.get(current?.id)?.find((link) => link.offsetParent !== null)?.scrollIntoView({ block: "nearest" });
 }
 
 let queued = false;
