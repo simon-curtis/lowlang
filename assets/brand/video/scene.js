@@ -689,7 +689,7 @@ class Film {
   title(t) {
     const context = this.context;
     const left = 610;
-    context.font = "700 132px Inter";
+    context.font = "600 132px 'IBM Plex Sans'";
     context.letterSpacing = "-3px";
     context.textBaseline = "alphabetic";
     context.fillStyle = this.palette.paper;
@@ -702,7 +702,7 @@ class Film {
       x += context.measureText(letter).width - 3;
     });
     context.letterSpacing = "0px";
-    context.font = "400 29px Inter";
+    context.font = "400 29px 'IBM Plex Sans'";
     wrap(context, this.tagline, 500).forEach((words, index) => {
       const shown = easeOut((t - 10.55 - index * 0.12) / 0.6);
       context.globalAlpha = shown * 0.8;

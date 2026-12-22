@@ -14,7 +14,7 @@ function mark() {
             link.toggleAttribute("aria-current", id === current?.id);
         }
     }
-    links.get(current?.id)?.[0].scrollIntoView({ block: "nearest" });
+    links.get(current?.id)?.find((link) => link.offsetParent !== null)?.scrollIntoView({ block: "nearest" });
 }
 
 let queued = false;
