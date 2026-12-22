@@ -173,6 +173,8 @@ fn main() ! io.Error {
 
 - The numbers are `i64`, `i32`, `u64`, `u32`, `u16`, `u8`, `f64` and `f32`. The two operands of an operator have the same type.
 - A conversion is a call: `i64(letter)`, `f64(count)`, `u8(value)`.
+- `+`, `-` and `*` panic when the result leaves the type. `u8(value)` panics when the value doesn't fit. A shift count outside the width of the type panics.
+- For hashes, checksums and random numbers, keep the low bits on purpose: `hash *% prime +% 1`, `hash *%= prime`, `-%value`, `u8%(hash)`. Don't use these to silence a panic. Fix the range, or use a wider type.
 - `f64(a / b)` on integers is an error, since the division drops the fraction first. Write `f64(a) / f64(b)`.
 - `T[]` is a slice, `[K: V]` is a map, `T?` is an optional and `*T` is a pointer.
 - `new(value)` makes a pointer. A pointer is never null. For a pointer that can be absent, write `*T?`.

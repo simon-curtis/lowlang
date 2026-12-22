@@ -499,13 +499,13 @@ fn status(code: i64) -> str {
 
 A constant is a number, a `bool` or a `str`. Without a type, it takes the type `let` would infer. An integer literal is `i64` and a float literal is `f64`.
 
-Its value is built from literals, other constants, unary and binary operators and numeric conversions such as `u8(x)`. The compiler evaluates it at compile time, with the wrapping, shifts, rounding and conversions of the same expression at run time.
+Its value is built from literals, other constants, unary and binary operators and numeric conversions such as `u8(x)`. The compiler evaluates it at compile time, with the shifts, rounding and conversions of the same expression at run time. An operation that would panic at run time is an error.
 
 These are errors:
 
 - division by zero
+- a result, a conversion or a shift count out of range
 - a constant that depends on itself
-- a float out of the range of `u64` converted to `u64`
 - a constant that is assigned or passed as `mut`
 - `const` inside a function body
 
@@ -740,7 +740,7 @@ let shifted = mask >> 8
 let ratio: f32 = 0.5
 let length = sqrt(3.0 * 3.0 + 4.0 * 4.0)
 let whole = i64(floor(length))
-let byte = u8(300)
+let byte = u8%(300)
 print("{mode} {shifted} {ratio} {whole} {byte}")
 ```
 
@@ -759,12 +759,42 @@ A float literal is `f64` unless an `f32` is expected.
 
 #### Arithmetic and conversions
 
-Operands of a binary operator have the same type. Conversions are explicit calls such as `u8(x)`, `f64(n)` and `i64(f)`. Integer conversions truncate or extend. A float to integer conversion truncates toward zero.
+Operands of a binary operator have the same type. Conversions are explicit calls such as `u8(x)`, `f64(n)` and `i64(f)`. A float to integer conversion truncates toward zero. Every other conversion to an integer keeps the value.
 
 | | Integers | Floats |
 | --- | --- | --- |
-| Arithmetic | Wraps at the type's width. | Follows IEEE 754. |
-| Division by zero | Panics. | Gives an infinity. |
+| Result out of range | Panics with `integer overflow`. | Follows IEEE 754. |
+| Division by zero | Panics with `integer divide by zero`. | Gives an infinity. |
+| Conversion to an integer type that cannot hold the value | Panics with `conversion out of range`. | Panics with `conversion out of range`, for `nan` too. |
+
+A result is out of range when `+`, `-`, `*` or unary `-` leaves the type, and when the lowest value is divided by -1. Every build checks, in every configuration and on every target.
+
+Hashes, checksums, ciphers and random generators need arithmetic modulo 2 to the width of the type. The operators that wrap say so:
+
+| Form | Does |
+| --- | --- |
+| `a +% b`, `a -% b`, `a *% b` | Add, subtract and multiply, and keep the low bits. |
+| `a +%= b`, `a -%= b`, `a *%= b` | Do the same in an assignment. |
+| `-%a` | Negates and keeps the low bits. |
+| `u8%(x)`, and the same for `u16`, `u32`, `u64`, `i32` and `i64` | Converts an integer and keeps the low bits. |
+
+```low
+fn fnv1a(data: u8[]) -> u32 {
+    var hash: u32 = 2166136261
+    for c in data {
+        hash ^= u32(c)
+        hash *%= 16777619
+    }
+    hash
+}
+
+print(fnv1a("low".bytes()))
+print(u8%(300))
+```
+
+The wrapping forms take integers only. A float or a vector is an error (`operand-type`, `conversion`).
+
+An operation that would panic every time it runs is a compile error, so `u8(300)`, `word << 32` on a `u32` and `total / 0` do not build (`overflow`, `division-by-zero`).
 
 `%` is integer only. Comparisons with NaN are false except `!=`.
 
@@ -774,11 +804,11 @@ Operands of a binary operator have the same type. Conversions are explicit calls
 
 `&`, `|`, `^`, `~`, `<<` and `>>` work on integers. `>>` is arithmetic on signed types and logical on unsigned ones.
 
-The shift count may be any integer type. A count of 64 or more, or a negative one, gives 0, or the sign fill for `>>` on a negative signed value.
+The shift count may be any integer type. It runs from 0 to one less than the width of the shifted type. Any other count panics with `shift count out of range`. `<<` drops the bits it moves out of the type.
 
 #### Operator precedence
 
-Binary operators bind as in Go, from tightest to loosest: `*`, `/`, `%`, `<<`, `>>`, `&`; then `+`, `-`, `|`, `^`; then `??`; then comparisons; then `&&`; then `||`.
+Binary operators bind as in Go, from tightest to loosest: `*`, `/`, `%`, `<<`, `>>`, `&`; then `+`, `-`, `|`, `^`; then `??`; then comparisons; then `&&`; then `||`. A wrapping operator binds as the operator it is named after.
 
 So `a - b >> 1` is `a - (b >> 1)` and `x | y - z` is `(x | y) - z`.
 
@@ -826,7 +856,9 @@ Vectors are values. They can be passed, returned, stored in fields and slices, a
 
 `+`, `-`, `*`, `&`, `|`, `^`, `~` and unary `-` work lane by lane. `/` works on float lanes.
 
-`<<` and `>>` work on integer lanes by a scalar count, arithmetic on signed lanes, and follow the scalar rule on every lane type. A count of the lane width or more, or a negative one, gives 0, or the sign fill for `>>` on a negative signed lane.
+`<<` and `>>` work on integer lanes by a scalar count, arithmetic on signed lanes. A count of the lane width or more, or a negative one, gives 0, or the sign fill for `>>` on a negative signed lane.
+
+Integer lanes wrap: `+`, `-`, `*` and unary `-` keep the low bits of each lane and never panic.
 
 Compound assignments work the same way.
 
@@ -3399,7 +3431,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `dependency` | error | A `build.low` dependency is missing, unfetched or clashes with another. | `build.local("vendor/shapes")` in `build.low` with no `vendor/shapes` directory |
 | `derive` | error | Derived serialization cannot be generated for a type or field. | `json.encode(f)` where `f` is a function value |
 | `destructure` | error | A destructuring pattern is applied to a value that is not a struct. | `let { x } = 1` |
-| `division-by-zero` | error | A constant expression divides by zero. | `const n = 1 / 0` |
+| `division-by-zero` | error | An integer is divided by a constant zero. | `const n = 1 / 0` |
 | `doc-comment` | error | A `///` comment is not followed by a declaration, field or variant. | `/// note` at the end of a file |
 | `drop-binding` | error | A value with `drop` is bound with `let`, or a value without `drop` with `using`. | `let f = file.open(p)?` where the file has `drop` |
 | `dropped-result` | warning | A call's result is dropped without `let _ =`. | `text.trim(s)` written as a statement |
@@ -3481,7 +3513,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `one-letter-name` | warning | A binding has a one-letter name. | `let n = 1` |
 | `operand-type` | error | An operator is applied to a type it does not support. | `print(true + true)` |
 | `optional-optional` | error | `??` ends a line, which continues the expression. | `let x: i64? = none ??` with the right side on the next line |
-| `overflow` | error | A literal or constant does not fit its type. | `let b: u8 = 256` |
+| `overflow` | error | A literal, a constant result or a constant shift count is out of the range of its type. | `let b: u8 = 256` |
 | `pattern-annotation` | error | A destructuring pattern has a type annotation. | `struct P { x: i64 }` then `let { x }: P = P { x: 1 }` |
 | `pipe-target` | error | The right side of `\|>` is not a function or a call. | `x \|> 1` |
 | `prefer-const` | warning | A function returns the same value on every call. | `fn limit() -> i64 { 10 }` |
@@ -9831,6 +9863,9 @@ The derivations are generated as source:
   - A borrow ends when the call returns, because no function lets the address of one of its by-reference parameters, `mut` parameters or its result pointer outlive the call. Each use of such an address, or of an address an untyped `add` computes from it, is a load or a store through it, an `rt_memmove` of a constant size, a comparison, an argument that the call borrows, or a C call's `mut` place argument. `ir.frame_slots` checks this for every function it lays out, and panics with the function and the value when a store, a phi, a block result, a branch, a runtime call, a typed `add` or any other use keeps such an address. The check trusts a C function not to keep a `mut` place's pointer past the call, as `std/gpu` relies on when it passes a field of a `mut` parameter to Vulkan to fill.
   - Slot sharing also depends on `fold_loads` in `compiler/amd64/fold.low`, the one place that moves a load later: it folds a load into its one use in the same block and drops every pending load at an instruction that stores, since a store to one slot can land on the words of another. `compiler/wasm` emits each load at its SSA position.
 - Integer division carries its zero and overflow checks inside the instruction. A constant divisor other than 0 and -1 needs neither check.
+- `ir.checked.low` gives each checked operation a value of its own beside the arithmetic. `overflow` has no result: it holds the operator and both operands of an add, subtract or multiply, and panics when the exact result leaves the type. `check` compares its operand, unsigned, with a limit and tells an index, a conversion or a shift count apart by its `aux`. The arithmetic value beside a check is marked exact, so an address, a range or a strength reduction may rely on it.
+  - The range analysis removes a check whose operands cannot reach the limit. The dominator walk removes one that repeats an earlier check.
+  - `compiler/amd64` does an `overflow` and its arithmetic with one instruction and a jump on the overflow or carry flag to a call that the functions share. A narrow type is compared with its normalised result.
 - A call to a C function becomes a `ccall` carrying its C signature: the symbol, the type of each argument, which arguments are `mut` places, and the result type. `compiler/amd64` classifies the signature for the target. On Linux the System V AMD64 rules classify each argument word:
   - Integers, `bool` and pointers take `rdi`, `rsi`, `rdx`, `rcx`, `r8` and `r9`.
   - Floats take `xmm0` to `xmm7`.
@@ -9920,7 +9955,7 @@ Optimiser:
 - The optimiser builds a dominator tree and walks it from the entry, so each value sees only facts established by its dominators. `ir.immediate_dominators` computes the tree with the semi-NCA algorithm over a depth-first numbering. It finds semidominators by Lengauer and Tarjan's path-compressed forest. It then finds each immediate dominator by climbing the partial tree from the block's depth-first parent. Its cost follows the edges, not the depth of the tree. So a block with thousands of predecessors along a chain stays cheap. The code generator numbers machine blocks the same way and calls it too. Predecessors that the entry cannot reach are ignored.
 - Constant folding and simplification:
   - Copies are propagated, and integer operations, comparisons and `not` on constants are folded at their own type. `i32` results are sign-extended, and `u8`, `u16` and `u32` results are zero-extended, exactly as the generated code would leave them.
-  - Division and remainder of constants by zero or by -1 are never folded, so the runtime panic and the overflow case stay in the instruction.
+  - Division and remainder of constants by zero or by -1 are never folded, so the runtime panics stay in the instruction. An `overflow` or `check` whose constants pass is removed, and one whose constants fail stays.
   - Adding, subtracting, or-ing, xor-ing or shifting by zero, multiplying by one, and multiplying or and-ing by zero reduce to an operand or a constant. Multiplication by a power of two becomes a shift.
 - Division and remainder by a constant other than 0 and -1 become arithmetic on the 64-bit word. This is exact for narrow operands because they are kept extended.
   - A divisor of 1 is the operand or zero.
@@ -9985,11 +10020,11 @@ Optimiser:
   - Each OS thread holds one table of 4096 entries for all such functions, allocated in the heap on first use and reached from the thread's `M_MEMO`. An entry is four words: the address of the function's static cell, the two arguments and the result. The function hashes its arguments to an entry on entry and returns the result held there when the first three words match, and it writes the entry before each return that follows a call to itself, so a hit always stands for at least one call saved. A thread reads and writes its own table between two points where it can be descheduled, so the table needs no lock. A collection clears every thread's `M_MEMO`, so a table lives until the next collection.
   - The function's static cell counts while it learns. Each hit adds to the upper bits and `rt_memo_learn` counts each miss in the lower 20. After 4096 misses the cell settles: with at least 1024 hits it becomes a value past which nothing counts, and otherwise it becomes -1. A function whose cell is negative calls its twin `name..plain`, which holds the same body without the table and calls itself, so a function that never sees an argument twice runs as it would without the table.
 - Parallel sums:
-  - The checker expands a range loop `for i in lo..hi { body }` over `i64` when all of this holds: it has no label, key, position or pattern; its bounds are literals, names, fields, `.len` and operators, and are not two literals less than 16 apart; exactly one local declared outside the loop, `sum`, is assigned in `body`, always as `sum += value`, and `body` reads it nowhere else; `sum` is a `var` of type `i64`; every other assignment in `body` writes a local declared in `body`; and `body` holds no `return`, `fail`, `?`, `catch`, `or`, `defer`, `spawn`, `fork`, send, receive, `select`, `region`, closure, `&`, or `break` or `continue` that leaves the loop. A loop in top-level code, a prelude function, a kernel, a drop, a deferred statement, a fork branch or a region, or in a program that already has an error, is left as it is.
+  - The checker expands a range loop `for i in lo..hi { body }` over `i64` when all of this holds: it has no label, key, position or pattern; its bounds are literals, names, fields, `.len` and operators, and are not two literals less than 16 apart; exactly one local declared outside the loop, `sum`, is assigned in `body`, always as `sum += value` and never as `sum +%= value`, and `body` reads it nowhere else; `sum` is a `var` of type `i64`; every other assignment in `body` writes a local declared in `body`; and `body` holds no `return`, `fail`, `?`, `catch`, `or`, `defer`, `spawn`, `fork`, send, receive, `select`, `region`, closure, `&`, or `break` or `continue` that leaves the loop. A loop in top-level code, a prelude function, a kernel, a drop, a deferred statement, a fork branch or a region, or in a program that already has an error, is left as it is.
   - The expansion is `{ let x = x ... sum += __par_sum(lo, hi, fn(lo2: i64, hi2: i64) -> i64 { var sum = 0; for i in lo2..hi2 { body }; sum }) }`, with one `let` for each local declared outside the loop that `body` reads, so the closure captures copies and the loop's locals are never boxed. The checker builds it from a copy of the loop taken before checking, checks it after the loop, and keeps it in `ForIn.parallel`, which no walker visits. While it checks an expansion the checker records no diagnostic, poisons no local and keeps no unused-local binding; an expansion that does not check is dropped with its closure, and the loop stays as it is. The closure's function is marked derived, so lint skips it. `Universe.parallel_loops` counts the expansions.
   - A release build for Linux or Windows lowers the expansion instead of the loop when `body` is calm. The IR decides calm before it builds any function, as a greatest fixed point over the functions that loop bodies call: a calm function declares and assigns its own locals that are neither captured nor addressed, reads fields, elements of slices and strings, constants and `.len`, uses operators, `if`, `match`, `for`, range loops and loops over slices and strings, `break`, `continue` and `return`, allocates with `new` and struct literals, converts numbers, calls `sqrt`, `floor` and `exp`, and calls calm functions directly. It takes no `mut` parameter, returns no error, and holds no expanded loop of its own. Any other builtin, call through a function value, extern, kernel, `launch`, interpolation, slicing, slice or map literal or map index makes a function not calm. The race and coverage configurations and `browser/wasm32` lower the loop as written.
   - Each lowered expansion owns a word of `rt_cells` and keeps the loop as written beside it. The code loads the word. When it is negative it runs the loop as written. Otherwise it reads the monotonic clock, runs the expansion and reads the clock again. A run of 100 microseconds or more stores 0. A shorter run adds 1, and the 64th shorter run in a row stores -1, so a loop that is quick every time pays for the expansion 64 times. A loop inside a loop lowered this way has its own word in the copy as written.
-  - `__par_sum` in the prelude runs chunks of 1, 2, 4 and more iterations on the calling thread and reads the monotonic clock after each. Once one chunk takes over 100 microseconds it starts 16 green threads that claim the rest in grains of a 128th of it, at least one iteration, with `__cas` on a shared counter, and adds their totals, which they send on a channel the calling thread waits on. Integer addition wraps, so the total matches the loop's for every split.
+  - `__par_sum` in the prelude runs chunks of 1, 2, 4 and more iterations on the calling thread and reads the monotonic clock after each. Once one chunk takes over 100 microseconds it starts 16 green threads that claim the rest in grains of a 128th of it, at least one iteration, with `__cas` on a shared counter, and adds their totals, which they send on a channel the calling thread waits on. Each part checks its additions, and so does the final one. When no sum over a run of consecutive iterations leaves `i64`, the total matches the loop's for every split.
 
   - Frame slots, `ccall`s and runtime calls are cloned with the body, and the callee's slots are appended to the caller's.
   - A function's references are its call sites and address uses in the program, plus one for `main` and each runtime root. They are counted before inlining, and an inlined site gives its reference to the references the callee's body holds. The original of a callee inlined at its only reference becomes unreachable and is dropped. After inlining, the program keeps the functions reachable from its roots and empties the body of every other one.
@@ -10022,10 +10057,10 @@ A kernel is compiled like any function, and that function is what a call runs. `
 - Every SSA value is a 64-bit word, as in the native build. A typed integer operation computes in 64 bits and then sign-extends or masks to its width. An `f32` is its bit pattern in the low half, and a compare gives 0 or 1.
 - Each slice parameter is a storage buffer of 32-bit words, bound in parameter order from binding 1 of set 0. Each stack slot is an array of 32-bit words local to the invocation, zero at entry. An address is a 64-bit word: the buffer or slot in the high half and a byte offset in the low half. A load or store of 8 bytes reads or writes two words. Where the SSA does not fix which buffer an address names, as with a slice an `if` picks, the load or store is an `OpSwitch` over every buffer and slot.
 - The push constants hold the invocation count, then each scalar parameter after the index, then each slice's length. A 64-bit integer or `f64` parameter takes 8 bytes and any other scalar 4. The first parameter is `GlobalInvocationId.x + GlobalInvocationId.y * ir.kernel_row`, computed in 64 bits, and an invocation at or past the count returns. A work group holds `ir.kernel_group` invocations, 64, along x. `ir.kernel_row` is 64 times 65535, the invocations of the 65535 groups every device accepts in one dimension, so a count above it takes a second dimension of groups and any `u32` count fits one dispatch. `launch` stores both numbers in the `__Launch`, and `std/gpu` dispatches by them.
-- The first word of the buffer at binding 0 is the flag. A failure stores its code there and returns: 1 for a bounds check, 2 for a division by zero, 3 for an address that names no buffer or slot.
+- The first word of the buffer at binding 0 is the flag. A failure stores its code there and returns: 1 for a bounds check, 2 for a division by zero, 3 for an address that names no buffer or slot, 4 for an overflow, 5 for a conversion and 6 for a shift count.
 - A value used outside its block, and each phi, is a variable of the function. The value is stored where it is defined and loaded in each block that reads it.
 - Control flow is structured from the dominator tree. A block two or more forward edges enter becomes the merge of a one-case `OpSwitch`, and a loop header becomes an `OpLoopMerge`. A branch that SPIR-V forbids, such as one that leaves two constructs at once, stores a code in a `route` variable and leaves through the merges between, each of which branches on the code.
-- Division, remainder, shifts, conversions from a float, `ctz` and `mulhi` give the native build's result for every input: a shift count of 64 or more, the lowest integer divided by -1, a float outside the integer's range. `exp` is the runtime's `rt_exp` in `f64`, with its constants, for an `f32` argument too.
+- Division, remainder, shifts, conversions from a float, `ctz` and `mulhi` give the native build's result for every input, and fail where it panics. `exp` is the runtime's `rt_exp` in `f64`, with its constants, for an `f32` argument too.
 - A float add, subtract, multiply or divide is `NoContraction`, so the device cannot fuse a multiply and an add that the CPU keeps apart. A conversion between `f32` and `f64` is too, because Mesa's Intel driver otherwise removes a narrowing followed by a widening.
 - A signed remainder is the dividend minus the `OpSDiv` quotient times the divisor. NVIDIA's driver gives `OpSRem` a wrong value for a negative dividend.
 - A vector operation works one lane at a time on the lane's 32-bit or 64-bit words.
@@ -10088,7 +10123,7 @@ It fails with `spirv.Error.Unsupported` on a jump table, irreducible control flo
 - A float constant that does not fit in 32 bits is a `.rodata` quadword, shared by value and used as a memory operand. Zero is `xorps`.
 - A float comparison used only by the branch that ends its block is fused into `ucomisd` or `ucomiss` and a conditional jump. `<` and `<=` swap their operands and use `ja` and `jae`, so an unordered result is false. `==` and `!=` also test the parity flag.
 - Shifts and rotates:
-  - Variable shift counts go through `cl`, with `rcx` saved in `r11` around the shift. Counts above 63 take a separate path.
+  - Variable shift counts go through `cl`, with `rcx` saved in `r11` around the shift. A count that no `check` covers, which only the prelude and the runtime write, takes a separate path above 63.
   - The pair `(x << k) | (x >> (w - k))` is one `rol` when it meets all of these conditions. Both shifts act on one `u32` or `u64` value `x` of width `w`. `k` is a constant between 1 and `w - 1`. The shifts are read only by the `or`. They appear in either order. No other combination is a rotate.
 - `exp` is a runtime routine: range reduction by `ln 2` split into high and low parts, a degree-13 polynomial, and scaling by two powers of two so subnormal results stay in range.
 - A comparison of a `str` against a literal of up to 16 bytes is inline. It is a length compare, then one compare of the bytes at the pointer against an immediate of 1, 2, 4 or 8 bytes, or two when the length is none of these. It ends in `sete`. The literal's address and length are never materialised, and the comparison is not a call. Any other `str` equality moves the arguments into the argument registers. It returns 0 without calling `rt_str_eq` when the lengths differ, and calls it otherwise.
@@ -10161,7 +10196,7 @@ Calling convention:
 
 - `compiler/wasm` turns each SSA function into a WebAssembly function whose parameters and results are its words as `i64`. Engines refuse a function type of more than 1000 parameters or results. So a function whose parameters or results come to more than 256 words passes that side through linear memory. The rule reads only the word counts of the function type, so every direct and indirect call site and the callee agree. Parameters above the limit are one `i64` pointer to the words, which the caller stores in an area of its frame and the callee loads into locals before anything else runs. Results above the limit are a leading `i64` pointer to a caller-owned slot in the same area, which the callee fills at `return` and the caller loads from after the call. The area is part of the caller's zeroed frame, so the collector's scan of the stack sees any pointer it holds. The callee's pointer parameters get their root words as usual. Every SSA value is an `i64` local. Values whose live ranges do not overlap share one, coloured along the dominator tree.
 - Blocks nest as `block`, `loop` and `if` following the dominator tree, as in Ramsey's "Beyond Relooper". They are built with an explicit task stack. A graph is reducible when every edge to a block that is not later in reverse post-order goes to a block that dominates its source. `ir.is_reducible` in `compiler/ir/dominators.low` is that test. The back end fails the build with `irreducible control flow in <function>` when it is false. The lowering has no node splitting. `compiler/tests/ir` requires every function to be reducible after optimisation (see Checks). Phi copies run at the end of the predecessor, which is always a jump because the IR splits every other edge into a block with phis. A switch is a `br_table`.
-- Results match the amd64 back end: narrow integers are sign-extended or masked, division by zero panics, a shift by more than 63 fills, and a float converted to an integer out of range or NaN gives the minimum `i64`.
+- Results match the amd64 back end: narrow integers are sign-extended or masked, and overflow, division by zero, a conversion out of range and a shift count out of range panic with the same text.
 - There is one linear memory. A Low address is the WebAssembly address plus 64 KiB, so a null pointer and small offsets from it lie outside the memory and trap. From the bottom: the 16 bytes of hash seeds, one 1024-byte static block for each module that calls `__static_block`, the hoisted-literal cells, the strings and embedded files, an 8 MiB stack for frame slots that grows down from its top through the global `sp`, then the heap. The heap starts at the next 64 KiB boundary and is managed by the runtime described below. A prologue that would move `sp` below the stack panics with `stack overflow`. A `region` block allocates on the collected heap. Memory in a region is therefore reclaimed when it becomes unreachable, not at the end of the block, and a use after the block does not fault.
 - A memory scan cannot see a local, so a frame also holds root words. A call that can collect is a direct or indirect call, `rt_alloc`, `rt_grow` or a scheduler routine, which allocates thread records and switches stacks. Before such a call, each local whose value is live across the call and not scalar is stored to its root word. The prologue stores the parameters that are not scalar. A function with no such call has no root words. Objects do not move, so nothing is reloaded after the call.
 - String equality, printing, panics, `memmove`, the high half of a 64-bit multiplication and the float-to-integer conversions are WebAssembly functions the generator writes into every module.
