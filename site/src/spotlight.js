@@ -65,18 +65,54 @@ function spotlight() {
     });
 }
 
-addEventListener("hashchange", spotlight);
-addEventListener("load", () => {
-    requestAnimationFrame(() => {
-        spotlight();
-        if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
-            document.documentElement.style.scrollBehavior = "smooth";
+function glide(target, start) {
+    const end = scrollY;
+    const reach = innerHeight * 1.5;
+    const distance = Math.max(-reach, Math.min(reach, start - end));
+    const began = performance.now();
+    const stop = new AbortController();
+    for (const input of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+        addEventListener(input, () => stop.abort(), { passive: true, signal: stop.signal });
+    }
+    const step = (now) => {
+        if (stop.signal.aborted) {
+            return;
         }
-    });
-});
-document.addEventListener("click", (event) => {
+        const left = 1 - Math.max(0, now - began) / 400;
+        if (left > 0) {
+            scrollTo(scrollX, end + distance * left ** 3);
+            requestAnimationFrame(step);
+        } else {
+            target.scrollIntoView();
+            stop.abort();
+        }
+    };
+    scrollTo(scrollX, end + distance);
+    requestAnimationFrame(step);
+}
+
+function follow(event) {
     const link = event.target.closest("a[href]");
-    if (link?.hash && link.href === location.href) {
+    const modified = event.ctrlKey || event.metaKey || event.shiftKey || event.altKey;
+    if (!link?.hash || link.target || modified || event.defaultPrevented) {
+        return;
+    }
+    const target = document.getElementById(decodeURIComponent(link.hash.slice(1)));
+    if (!prose?.contains(target) || link.href.split("#")[0] !== location.href.split("#")[0]) {
+        return;
+    }
+    event.preventDefault();
+    const start = scrollY;
+    const repeated = link.href === location.href;
+    location.assign(link.href);
+    if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+        glide(target, start);
+    }
+    if (repeated) {
         spotlight();
     }
-});
+}
+
+addEventListener("hashchange", spotlight);
+addEventListener("load", () => requestAnimationFrame(spotlight));
+document.addEventListener("click", follow);
