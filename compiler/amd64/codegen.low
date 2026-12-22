@@ -190,21 +190,20 @@ enum Portion {
     Functions
 }
 
-fn compose(g: *Generator, prog: *ir.Program, sites: []MapRef) -> []Portion {
+fn compose(g: *Generator, prog: *ir.Program, sites: *MapTable) -> []Portion {
     write_tail(g, prog)
-    var refs = sites
     for m in g.maps {
-        refs.push(MapRef { symbol: m.label, at: 0, map: m })
+        sites.add_site(m.label, 0, m)
     }
     var head = builder.builder()
     g.write_data_head(prog, mut head)
     [
-        Portion.Data(map_table(refs)),
+        Portion.Functions,
+        Portion.Source(g.text.to_str()),
+        Portion.Data(map_rows(sites)),
         Portion.Source(head.to_str()),
         Portion.Data(literal_table(g.chunks)),
-        Portion.Source("{data_text(g.chunks)}\n\t.text\n"),
-        Portion.Functions,
-        Portion.Source(g.text.to_str())
+        Portion.Source(data_text(g.chunks))
     ]
 }
 
@@ -215,14 +214,14 @@ pub fn generate(prog: *ir.Program, platform: Platform, table: *FuncTable?, jobs:
     ir.mark(jobs, "codegen.merge")
     let funcs: [str: str] = [:]
     var body = builder.builder()
-    var sites: []MapRef = []
+    let sites = new(MapTable {})
     for i, f in prog.funcs {
         let part = parts[i]
         funcs[f.name] = part.text
         body.write(part.text)
         g.adopt(part)
         for m in part.maps {
-            sites.push(MapRef { symbol: m.label, at: 0, map: m })
+            sites.add_site(m.label, 0, m)
         }
     }
     var out = builder.builder()
@@ -250,32 +249,22 @@ pub fn generate_pieces(prog: *ir.Program, platform: Platform, options: asm.Optio
     let staged = asm.stage(env)
     let leading = "{preamble}{runtime_text(platform)}"
     ir.mark(jobs, "codegen")
-    let built = build_parts(prog, platform, env, jobs, fn() { asm.stage_text(staged, leading) })
+    let line = new(Line { prog, platform, env, g, staged, sites: new(MapTable {}) })
+    line.run(leading, jobs)
     ir.mark(jobs, "codegen.merge")
-    var blocks: []asm.Chunk = []
-    var sites: []MapRef = []
-    for i, f in prog.funcs {
-        let result = built[i].assembled
-        match result.failure {
-            some(e) => fail e
-            none => {}
-        }
-        let block = result.chunk
-        blocks.push(block)
-        let part = built[i].part
-        g.adopt(part)
-        let owner = symbol(f.name, "")
-        for k, m in part.maps {
-            sites.push(MapRef { symbol: owner, at: block.marks[k], map: m })
-        }
+    match line.failure {
+        some(e) => fail e
+        none => {}
     }
     write_tail(g, prog)
+    let sites = line.sites
     for m in g.maps {
-        sites.push(MapRef { symbol: m.label, at: 0, map: m })
+        sites.add_site(m.label, 0, m)
     }
     var head = builder.builder()
     g.write_data_head(prog, mut head)
     var pieces: []asm.Piece = []
+    pieces.push(asm.Piece.Text(g.text.to_str()))
     pieces.push(asm.Piece.Block(map_table_chunk(sites)))
     pieces.push(asm.Piece.Text(head.to_str()))
     pieces.push(asm.Piece.Block(literal_table_chunk(g.chunks)))
@@ -303,11 +292,6 @@ pub fn generate_pieces(prog: *ir.Program, platform: Platform, options: asm.Optio
             pieces.push(asm.Piece.File(c.key, 16, c.path))
         }
     }
-    pieces.push(asm.Piece.Text("\n\t.text\n"))
-    for block in blocks {
-        pieces.push(asm.Piece.Block(block))
-    }
-    pieces.push(asm.Piece.Text(g.text.to_str()))
     Pieces { staged, pieces }
 }
 
@@ -321,6 +305,9 @@ struct Assembled {
     chunk: asm.Chunk = asm.Chunk {}
     failure: asm.Error? = none
 }
+
+const code_bytes_per_value = 8
+const values_per_fixup = 6
 
 struct Built {
     part: Part = Part {}
@@ -359,40 +346,82 @@ fn emit_batch(prog: *ir.Program, span: ir.Span, platform: Platform) -> []Part {
     parts
 }
 
-fn build_parts(prog: *ir.Program, platform: Platform, env: *asm.Env, jobs: ir.Runner, alongside: fn()) -> []Built {
-    let funcs = prog.funcs
-    var built: []Built = []
-    for _ in funcs {
-        built.push(Built {})
+struct Line {
+    prog: *ir.Program
+    platform: Platform
+    env: *asm.Env
+    g: *Generator
+    staged: *asm.Staged
+    built: []Built = []
+    sites: *MapTable
+    ends_data: bool = false
+    failure: asm.Error? = none
+}
+
+fn run(l: *Line, leading: str, jobs: ir.Runner) {
+    let funcs = l.prog.funcs
+    var values = 0
+    for f in funcs {
+        l.built.push(Built {})
+        values += f.body.values.len
     }
     let spans = ir.batches(funcs.len)
-    let order = ir.lightest_last(spans, fn(i: i64) -> i64 { funcs[i].body.values.len })
-    let each = jobs.each
-    each(spans.len + 1, fn(k: i64) {
+    ir.each_in_order(jobs, spans.len + 1, fn(k: i64) {
         if k == 0 {
-            alongside()
-            return
+            asm.stage_text(l.staged, leading)
+            asm.reserve_code(l.staged, values * code_bytes_per_value, values / values_per_fixup)
+        } else {
+            l.build_span(spans[k - 1])
         }
-        let span = order[k - 1]
-        var after_data = false
-        for i in span.start..span.start + span.len {
-            let f = funcs[i]
-            let b = region { build_direct(prog, f, platform, env, after_data) }
-            after_data = b.assembled.chunk.ends_data
-            built[i] = b
-            if i != span.start {
-                f.body = ir.Body {}
-            }
+    }, fn(k: i64) {
+        if k > 0 {
+            l.merge_span(spans[k - 1])
         }
     })
-    for span in spans {
-        if span.start > 0 && built[span.start - 1].assembled.chunk.ends_data {
-            let b = region { build_direct(prog, funcs[span.start], platform, env, true) }
-            built[span.start] = b
+}
+
+fn build_span(l: *Line, span: ir.Span) {
+    var after_data = false
+    for i in span.start..span.start + span.len {
+        let f = l.prog.funcs[i]
+        let b = region { build_direct(l.prog, f, l.platform, l.env, after_data) }
+        after_data = b.assembled.chunk.ends_data
+        l.built[i] = b
+        if i != span.start {
+            f.body = ir.Body {}
         }
-        funcs[span.start].body = ir.Body {}
     }
-    built
+}
+
+fn merge_span(l: *Line, span: ir.Span) {
+    let first = l.prog.funcs[span.start]
+    if l.ends_data {
+        let b = region { build_direct(l.prog, first, l.platform, l.env, true) }
+        l.built[span.start] = b
+    }
+    first.body = ir.Body {}
+    for i in span.start..span.start + span.len {
+        l.merge(l.prog.funcs[i], l.built[i])
+        l.built[i] = Built {}
+    }
+}
+
+fn merge(l: *Line, f: *ir.Func, b: Built) {
+    if l.failure != none {
+        return
+    }
+    if b.assembled.failure != none {
+        l.failure = b.assembled.failure
+        return
+    }
+    let chunk = b.assembled.chunk
+    asm.stage_chunk(l.staged, chunk)
+    l.ends_data = chunk.ends_data
+    l.g.adopt(b.part)
+    let owner = symbol(f.name, "")
+    for k, m in b.part.maps {
+        l.sites.add_site(owner, chunk.marks[k], m)
+    }
 }
 
 fn build_direct(prog: *ir.Program, f: *ir.Func, platform: Platform, env: *asm.Env, after_data: bool) -> Built {
