@@ -99,6 +99,15 @@ rt_hex_digits:
 	MSG_BEGIN rt_msg_index
 	.ascii "index out of range"
 	MSG_END
+	MSG_BEGIN rt_msg_wrapped
+	.ascii "integer overflow"
+	MSG_END
+	MSG_BEGIN rt_msg_conversion
+	.ascii "conversion out of range"
+	MSG_END
+	MSG_BEGIN rt_msg_shift
+	.ascii "shift count out of range"
+	MSG_END
 	MSG_BEGIN rt_msg_oom
 	.ascii "out of memory"
 	MSG_END
@@ -545,6 +554,24 @@ rt_heap_acquire:
 	.globl rt_panic_index
 rt_panic_index:
 	lea rdi, [rip+rt_msg_index]
+	jmp rt_panic_aligned
+
+	.globl rt_panic_overflow
+rt_panic_overflow:
+	lea rdi, [rip+rt_msg_wrapped]
+	jmp rt_panic_aligned
+
+	.globl rt_panic_conversion
+rt_panic_conversion:
+	lea rdi, [rip+rt_msg_conversion]
+	jmp rt_panic_aligned
+
+	.globl rt_panic_shift
+rt_panic_shift:
+	lea rdi, [rip+rt_msg_shift]
+
+rt_panic_aligned:
+	and rsp, -16
 	jmp rt_panic
 
 rt_die:
@@ -799,7 +826,7 @@ rt_panic_msg:
 	.globl rt_panic_divzero
 rt_panic_divzero:
 	lea rdi, [rip+rt_msg_divzero]
-	jmp rt_panic
+	jmp rt_panic_aligned
 
 rt_panic_oom:
 	lea rdi, [rip+rt_msg_oom]

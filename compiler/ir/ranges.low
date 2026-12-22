@@ -1,7 +1,9 @@
 import std/slices
 import types
+import wrapping
 
 const range_depth = 4
+const effort_limit = 256
 
 struct Bound {
     pub value: i64
@@ -9,6 +11,9 @@ struct Bound {
 }
 
 fn facts_at(o: *Optimizer, at: *Block) -> []Fact {
+    if o.current == at {
+        return o.facts
+    }
     var i = order_index(o.doms, at)
     if i < 0 {
         return []
@@ -26,57 +31,94 @@ fn facts_at(o: *Optimizer, at: *Block) -> []Fact {
     }
 }
 
+fn unknown_bound() -> Bound {
+    Bound { value: 0, known: false }
+}
+
+fn at_most(value: i64) -> Bound {
+    Bound { value, known: true }
+}
+
+fn lower_of(a: Bound, b: Bound) -> Bound {
+    if !a.known || (b.known && b.value < a.value) {
+        return b
+    }
+    a
+}
+
 fn upper(o: *Optimizer, value: *Value, at: *Block, depth: i64) -> Bound {
     let v = resolve(value)
-    var bound = operation_upper(o, v, depth)
+    var bound = operation_upper(o, v, at, depth)
     if v.op == OpConst {
         return bound
     }
     for f in facts_at(o, at) {
-        if f.unsigned || !same_operand(f.smaller, ref(v)) {
+        if !same_operand(f.smaller, ref(v)) || (f.unsigned && !plainly_non_negative(o, f.larger)) {
             continue
         }
         let found = operand_upper(o, f.larger, at, depth)
-        if !found.known || (!f.or_equal && found.value == min_i64) {
+        if !found.known || (!f.or_equal && found.value == wrapping.min_i64) {
             continue
         }
-        var limit = found.value
-        if !f.or_equal {
-            limit -= 1
-        }
-        if !bound.known || limit < bound.value {
-            bound = Bound { value: limit, known: true }
-        }
+        bound = lower_of(bound, at_most(if f.or_equal { found.value } else { found.value - 1 }))
     }
     bound
 }
 
+fn plainly_non_negative(o: *Optimizer, a: Operand) -> bool {
+    if a.konst {
+        return a.n >= 0
+    }
+    let v = definition(o, a.id) ?? return false
+    unsigned_narrow(v.type) || v.mem & mem_length != 0
+}
+
 fn operand_upper(o: *Optimizer, larger: Operand, at: *Block, depth: i64) -> Bound {
     if larger.konst {
-        return Bound { value: larger.n, known: true }
+        return at_most(larger.n)
     }
-    let def = definition(o, larger.id) ?? return Bound { value: 0, known: false }
+    let def = definition(o, larger.id) ?? return unknown_bound()
     if depth == 0 {
-        return Bound { value: 0, known: false }
+        return unknown_bound()
     }
     upper(o, def, at, depth - 1)
 }
 
-fn operation_upper(o: *Optimizer, v: *Value, depth: i64) -> Bound {
+const longest = 1 << 47
+
+fn operation_upper(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Bound {
     if v.op == OpConst {
-        return Bound { value: v.aux, known: true }
+        return at_most(v.aux)
+    }
+    if is_compare(v.op) || v.op == OpNot {
+        return at_most(1)
+    }
+    if v.mem & mem_length != 0 && (v.op == OpLoad || v.op == OpParam || v.op == OpResult) {
+        return at_most(longest)
+    }
+    var bound = unknown_bound()
+    match o.remainders[v.id] {
+        some(most) => { bound = at_most(most) }
+        none => {}
     }
     if unsigned_narrow(v.type) {
-        let t = types.must(v.type)
-        return Bound { value: (1 << t.bits) - 1, known: true }
+        bound = lower_of(bound, at_most((1 << types.must(v.type).bits) - 1))
     }
-    if depth == 0 || !signed_or_untyped(v.type) {
-        return Bound { value: 0, known: false }
+    if depth == 0 {
+        return bound
     }
+    lower_of(bound, computed_upper(o, v, at, depth))
+}
+
+fn computed_upper(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Bound {
     match v.op {
-        OpAdd => sum_upper(o, v, depth)
-        OpMul => product_upper(o, v, depth)
-        _ => Bound { value: 0, known: false }
+        OpAdd => sum_upper(o, v, at, depth)
+        OpMul => product_upper(o, v, at, depth)
+        OpSub => difference_upper(o, v, at, depth)
+        OpAnd => mask_upper(v)
+        OpShr => shifted_upper(o, v, at, depth)
+        OpConvert => converted_upper(o, v, at, depth)
+        _ => unknown_bound()
     }
 }
 
@@ -86,37 +128,109 @@ struct Uppers {
     ok: bool
 }
 
-fn operand_uppers(o: *Optimizer, v: *Value, depth: i64) -> Uppers {
+fn operand_uppers(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Uppers {
     let a = resolve(v.args[0])
     let b = resolve(v.args[1])
-    if !non_negative_unmemoised(o, a) || !non_negative_unmemoised(o, b) {
+    if !non_negative_at(o, a, at) || !non_negative_at(o, b, at) {
         return Uppers { x: 0, y: 0, ok: false }
     }
-    let x = upper(o, a, v.block, depth - 1)
-    let y = upper(o, b, v.block, depth - 1)
+    let x = upper(o, a, at, depth - 1)
+    let y = upper(o, b, at, depth - 1)
     Uppers { x: x.value, y: y.value, ok: x.known && y.known && x.value >= 0 && y.value >= 0 }
 }
 
-fn sum_upper(o: *Optimizer, v: *Value, depth: i64) -> Bound {
-    let u = operand_uppers(o, v, depth)
-    if !u.ok || u.x > max_of(v.type) - u.y {
-        return Bound { value: 0, known: false }
+fn sum_upper(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Bound {
+    if v.args[1].op == OpConst && v.args[1].aux < 0 {
+        return reduced_upper(o, v, at, depth)
     }
-    Bound { value: u.x + u.y, known: true }
+    let u = operand_uppers(o, v, at, depth)
+    if !u.ok || u.x > max_of(v.type) - u.y {
+        return unknown_bound()
+    }
+    at_most(u.x + u.y)
 }
 
-fn product_upper(o: *Optimizer, v: *Value, depth: i64) -> Bound {
-    let u = operand_uppers(o, v, depth)
-    if !u.ok || (u.y != 0 && u.x > max_of(v.type) / u.y) {
-        return Bound { value: 0, known: false }
+fn reduced_upper(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Bound {
+    if !signed_or_untyped(v.type) || !non_negative_at(o, resolve(v.args[0]), at) {
+        return unknown_bound()
     }
-    Bound { value: u.x * u.y, known: true }
+    let x = upper(o, v.args[0], at, depth - 1)
+    if !x.known || x.value < 0 {
+        return unknown_bound()
+    }
+    at_most(x.value + v.args[1].aux)
+}
+
+fn product_upper(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Bound {
+    let u = operand_uppers(o, v, at, depth)
+    if !u.ok || (u.y != 0 && u.x > max_of(v.type) / u.y) {
+        return unknown_bound()
+    }
+    at_most(u.x * u.y)
+}
+
+fn difference_upper(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Bound {
+    if !exact(v) && !signed_or_untyped(v.type) {
+        return unknown_bound()
+    }
+    let u = operand_uppers(o, v, at, depth)
+    if u.ok {
+        return at_most(u.x)
+    }
+    unknown_bound()
+}
+
+fn mask_upper(v: *Value) -> Bound {
+    let mask = v.args[1]
+    if mask.op == OpConst && mask.aux >= 0 {
+        return at_most(mask.aux)
+    }
+    unknown_bound()
+}
+
+fn shifted_upper(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Bound {
+    let count = v.args[1]
+    if count.op != OpConst || count.aux <= 0 || count.aux >= 64 {
+        return unknown_bound()
+    }
+    let x = resolve(v.args[0])
+    if non_negative_at(o, x, at) {
+        let held = upper(o, x, at, depth - 1)
+        return at_most(if held.known { held.value } else { wrapping.max_i64 } >> count.aux)
+    }
+    if signed_or_untyped(v.type) {
+        return at_most(wrapping.max_i64 >> count.aux)
+    }
+    at_most(wrapping.max_i64 >> (count.aux - 1))
+}
+
+fn converted_upper(o: *Optimizer, v: *Value, at: *Block, depth: i64) -> Bound {
+    if !keeps_value(v) || !non_negative_at(o, v, at) {
+        return unknown_bound()
+    }
+    upper(o, v.args[0], at, depth - 1)
+}
+
+fn keeps_value(v: *Value) -> bool {
+    let from = v.from ?? return false
+    let to = v.type ?? return false
+    types.is_integer(from) && types.is_integer(to) && from.bits > 0 && to.bits > 0 && (exact(v) || types.widens(from, to))
 }
 
 fn bounded_below_by_fact(o: *Optimizer, v: *Value) -> bool {
+    bounded_below_at(o, v, v.block)
+}
+
+fn bounded_below_at(o: *Optimizer, v: *Value, at: *Block) -> bool {
     let want = ref(v)
-    for f in facts_at(o, v.block) {
-        if f.unsigned || !same_operand(f.larger, want) || !f.smaller.konst {
+    for f in facts_at(o, at) {
+        if f.unsigned {
+            if same_operand(f.smaller, want) && plainly_non_negative(o, f.larger) {
+                return true
+            }
+            continue
+        }
+        if !same_operand(f.larger, want) || !f.smaller.konst {
             continue
         }
         if f.smaller.n >= 0 || (!f.or_equal && f.smaller.n == -1) {
@@ -127,14 +241,14 @@ fn bounded_below_by_fact(o: *Optimizer, v: *Value) -> bool {
 }
 
 fn product_non_negative(o: *Optimizer, v: *Value) -> bool {
-    operation_upper(o, v, range_depth).known
+    (exact(v) && signed_or_untyped(v.type) && factors_non_negative(o, v)) || product_upper(o, v, v.block, range_depth).known
 }
 
 fn in_range(o: *Optimizer, i: *Value, n: *Value, at: *Block) -> bool {
     if i.op == OpConst && n.op == OpConst {
-        return u64(i.aux) < u64(n.aux)
+        return wrapping.bits_of(i.aux) < wrapping.bits_of(n.aux)
     }
-    if n.op == OpConst && below_constant(o, i, n.aux, at) {
+    if n.op == OpConst && (below_constant(o, i, n.aux, at) || (n.aux == wrapping.min_i64 && non_negative_at(o, i, at))) {
         return true
     }
     let ri = ref(i)
@@ -152,7 +266,7 @@ fn in_range(o: *Optimizer, i: *Value, n: *Value, at: *Block) -> bool {
 }
 
 fn below_constant(o: *Optimizer, i: *Value, n: i64, at: *Block) -> bool {
-    if !non_negative(o, i) {
+    if !non_negative_at(o, i, at) {
         return false
     }
     let bound = upper(o, i, at, range_depth)
@@ -256,14 +370,18 @@ fn proves_non_negative(o: *Optimizer, v: *Value) -> bool {
     if v.op == OpConst {
         return v.aux >= 0
     }
-    if unsigned_narrow(v.type) {
+    if unsigned_narrow(v.type) || v.mem & mem_length != 0 || o.remainders[v.id] != none {
         return true
     }
     match v.op {
         OpPhi => induction_non_negative(o, v) || bounded_below_by_fact(o, v)
         OpAdd => increases_non_negative(o, v) || bounded_below_by_fact(o, v)
         OpMul => product_non_negative(o, v) || bounded_below_by_fact(o, v)
-        _ => bounded_below_by_fact(o, v)
+        OpSub => (exact(v) && signed_or_untyped(v.type) && ordered(o, v.args[1], v.args[0], v.block)) || bounded_below_by_fact(o, v)
+        OpAnd => masks_sign(o, v) || bounded_below_by_fact(o, v)
+        OpShr => clears_sign(o, v) || bounded_below_by_fact(o, v)
+        OpConvert => converts_non_negative(o, v) || bounded_below_by_fact(o, v)
+        _ => is_compare(v.op) || v.op == OpNot || bounded_below_by_fact(o, v)
     }
 }
 
@@ -300,7 +418,59 @@ fn non_negative_unmemoised(o: *Optimizer, v: *Value) -> bool {
         some(known) => return known
         none => {}
     }
+    o.effort += 1
+    if o.effort > effort_limit {
+        return false
+    }
     proves_non_negative(o, v)
+}
+
+fn non_negative_at(o: *Optimizer, value: *Value, at: *Block) -> bool {
+    let v = resolve(value)
+    non_negative_unmemoised(o, v) || bounded_below_at(o, v, at)
+}
+
+fn masks_sign(o: *Optimizer, v: *Value) -> bool {
+    non_negative_unmemoised(o, resolve(v.args[0])) || non_negative_unmemoised(o, resolve(v.args[1]))
+}
+
+fn clears_sign(o: *Optimizer, v: *Value) -> bool {
+    let count = v.args[1]
+    if !signed_or_untyped(v.type) && count.op == OpConst && count.aux > 0 {
+        return true
+    }
+    non_negative_unmemoised(o, resolve(v.args[0]))
+}
+
+fn converts_non_negative(o: *Optimizer, v: *Value) -> bool {
+    if !keeps_value(v) {
+        return false
+    }
+    types.must(v.from).signed != types.must(v.type).signed || non_negative_unmemoised(o, resolve(v.args[0]))
+}
+
+fn factors_non_negative(o: *Optimizer, v: *Value) -> bool {
+    non_negative_unmemoised(o, resolve(v.args[0])) && non_negative_unmemoised(o, resolve(v.args[1]))
+}
+
+fn ordered(o: *Optimizer, small: *Value, large: *Value, at: *Block) -> bool {
+    let a = ref(resolve(small))
+    let b = ref(resolve(large))
+    if same_operand(a, b) {
+        return true
+    }
+    for f in facts_at(o, at) {
+        if !same_operand(f.larger, b) {
+            continue
+        }
+        if same_operand(f.smaller, a) {
+            return true
+        }
+        if a.konst && f.smaller.konst && (!f.unsigned || (a.n >= 0 && f.smaller.n >= 0)) && (f.smaller.n >= a.n || (!f.or_equal && f.smaller.n == a.n - 1)) {
+            return true
+        }
+    }
+    false
 }
 
 fn increases_non_negative(o: *Optimizer, add: *Value) -> bool {
@@ -311,10 +481,10 @@ fn increases_non_negative(o: *Optimizer, add: *Value) -> bool {
         base = step
         step = swap
     }
-    if !signed_or_untyped(add.type) || !non_negative_unmemoised(o, step) {
+    if !signed_or_untyped(add.type) || !non_negative_unmemoised(o, step) || !non_negative_unmemoised(o, base) {
         return false
     }
-    non_negative_unmemoised(o, base) && cannot_overflow(o, add, base, step)
+    exact(add) || cannot_overflow(o, add, base, step)
 }
 
 fn signed_or_untyped(t: *types.Type?) -> bool {
@@ -328,11 +498,11 @@ fn max_of(t: *types.Type?) -> i64 {
     match t {
         some(inner) => {
             if inner.bits >= 64 {
-                return max_i64
+                return wrapping.max_i64
             }
-            (1 << (inner.bits - 1)) - 1
+            (1 << if inner.signed { inner.bits - 1 } else { inner.bits }) - 1
         }
-        none => max_i64
+        none => wrapping.max_i64
     }
 }
 
@@ -340,7 +510,7 @@ fn cannot_overflow(o: *Optimizer, add: *Value, base: *Value, step: *Value) -> bo
     if step.op == OpConst && step_below_bound(o, add, base, step.aux) {
         return true
     }
-    sum_upper(o, add, range_depth).known
+    sum_upper(o, add, add.block, range_depth).known
 }
 
 fn step_below_bound(o: *Optimizer, add: *Value, base: *Value, step: i64) -> bool {
@@ -357,4 +527,71 @@ fn bounded(larger: Operand, step: i64, limit: i64) -> bool {
         return true
     }
     larger.konst && larger.n >= 0 && larger.n <= limit && step - 1 <= limit - larger.n
+}
+
+fn overflow(o: *Optimizer, v: *Value) -> bool {
+    o.effort = 0
+    let commutes = v.aux != Op.OpSub.index
+    if commutes && v.args[0].op == OpConst && v.args[1].op != OpConst {
+        v.args = [v.args[1], v.args[0]]
+    }
+    if stays_exact(o, v) {
+        return false
+    }
+    let h = cse_hash(v)
+    if lookup_cse(o, v, h) != none {
+        return false
+    }
+    insert_cse(o, v, h)
+    true
+}
+
+fn stays_exact(o: *Optimizer, v: *Value) -> bool {
+    let t = types.must(v.type)
+    let x = resolve(v.args[0])
+    let y = resolve(v.args[1])
+    if x.op == OpConst && y.op == OpConst {
+        return constant_exact(v.aux, t, x.aux, y.aux)
+    }
+    if v.aux == Op.OpSub.index {
+        return difference_exact(o, v, t, x, y)
+    }
+    if v.aux == Op.OpMul.index {
+        return (y.op == OpConst && (y.aux == 0 || y.aux == 1)) || product_upper(o, v, v.block, range_depth).known
+    }
+    if y.op == OpConst && (y.aux == 0 || (t.signed && y.aux < 0 && y.aux != wrapping.min_i64 && non_negative_at(o, x, v.block)) || step_exact(o, v, t, x, y.aux)) {
+        return true
+    }
+    sum_upper(o, v, v.block, range_depth).known
+}
+
+fn constant_exact(op: i64, t: *types.Type, x: i64, y: i64) -> bool {
+    if op == Op.OpAdd.index {
+        return types.add(t, x, y).exact
+    }
+    if op == Op.OpSub.index {
+        return types.subtract(t, x, y).exact
+    }
+    types.multiply(t, x, y).exact
+}
+
+fn step_exact(o: *Optimizer, v: *Value, t: *types.Type, x: *Value, step: i64) -> bool {
+    if step != 1 {
+        return step > 0 && t.signed && step_below_bound(o, v, x, step)
+    }
+    let want = ref(x)
+    facts_at(o, v.block).any(fn(f) { !f.or_equal && same_operand(f.smaller, want) })
+}
+
+fn difference_exact(o: *Optimizer, v: *Value, t: *types.Type, x: *Value, y: *Value) -> bool {
+    if y.op == OpConst && y.aux == 0 {
+        return true
+    }
+    if !t.signed {
+        return ordered(o, y, x, v.block)
+    }
+    if non_negative_at(o, x, v.block) && non_negative_at(o, y, v.block) {
+        return true
+    }
+    y.op == OpConst && y.aux > 0 && facts_at(o, v.block).any(fn(f) { f.smaller.konst && same_operand(f.larger, ref(x)) && !f.unsigned && f.smaller.n >= types.bounds(t).low + y.aux })
 }

@@ -1,0 +1,160 @@
+import ir
+import types
+import wrapping
+
+fn fuse_overflows(s: *Selector) {
+    for mb in s.func.blocks {
+        for i, ins in mb.instrs {
+            if ins.op != OpOverflow {
+                continue
+            }
+            let sum = checked_by(mb, i) ?? continue
+            sum.checked = true
+            ins.dead = true
+            for a in ins.args {
+                s.count_use(a, -1)
+            }
+        }
+    }
+}
+
+fn checked_by(mb: *Mblock, at: i64) -> *Instr? {
+    let check = mb.instrs[at]
+    for i in at + 1..mb.instrs.len {
+        let ins = mb.instrs[i]
+        if ins.op.index == check.value.aux && !ins.checked && ins.value.type == check.value.type && ins.args[0] == check.args[0] && ins.args[1] == check.args[1] {
+            return ins
+        }
+        if !ir.always_frame_free(ins.op) || !ir.has_result(ins.op) {
+            return none
+        }
+    }
+    none
+}
+
+fn overflow_condition(t: *types.Type, op: ir.Op) -> str {
+    if t.signed || op == OpMul {
+        return "o"
+    }
+    "b"
+}
+
+fn checked_arithmetic(g: *Generator, fr: *Frame, ins: *Instr, op: ir.Op) {
+    let t = types.must(ins.value.type)
+    var a = fr.loc(ins.args[0])
+    var b = fr.loc(ins.args[1])
+    var dst: Operand? = none
+    match ins.dst {
+        some(d) => {
+            dst = fr.loc(d)
+        }
+        none => {}
+    }
+    if op != OpSub && (a.place == Immediate || same(dst ?? a, b)) {
+        let held = a
+        a = b
+        b = held
+    }
+    if op == OpMul && t.bits == 64 && !t.signed {
+        g.wide_multiply(dst, a, b)
+        return
+    }
+    let scratch = if ins.memory_operand() != none { gp(Rax) } else { gp(R10) }
+    let d = dst ?? scratch
+    let work = if d.place == General && !same(d, b) && !fr.overwrites_address(ins, d) { d } else { scratch }
+    let sized_work = if t.bits == 64 || (op == OpMul && t.bits == 32 && !t.signed) { work } else { dword(work) }
+    let operand = if sized_work.size == 8 { b } else { dword(b) }
+    if op == OpSub && is_zero(a) {
+        g.move(work, b)
+        g.emit("neg {sized_work.text}")
+    } else {
+        g.move(work, a)
+        g.emit_alu(binops(op), sized_work, operand)
+    }
+    g.trap_overflow(work, t, op)
+    g.move(d, work)
+}
+
+fn trap_overflow(g: *Generator, work: Operand, t: *types.Type, op: ir.Op) {
+    if t.bits < 32 {
+        g.emit("cmp {dword(work).text}, {(1 << t.bits) - 1}")
+        g.emit_jcc("a", overflow_panic, true)
+        return
+    }
+    if op == OpMul && t.bits == 32 && !t.signed {
+        g.emit("mov r11, {work.text}")
+        g.emit("shr r11, 32")
+        g.emit_jcc("nz", overflow_panic, true)
+        return
+    }
+    g.emit_jcc(overflow_condition(t, op), overflow_panic, true)
+    if t.bits == 32 && t.signed {
+        g.emit("movsxd {work.text}, {dword(work).text}")
+    }
+}
+
+const overflow_panic = "rt_panic_overflow"
+
+fn wide_multiply(g: *Generator, dst: Operand?, a: Operand, b: Operand) {
+    var x = a
+    var y = b
+    if same(y, gp(Rax)) {
+        x = b
+        y = a
+    }
+    g.move(gp(Rax), x)
+    if y.place == Immediate {
+        g.move(gp(R10), y)
+        y = gp(R10)
+    }
+    g.emit("mul {op_text(y)}")
+    g.emit_jcc("o", overflow_panic, true)
+    match dst {
+        some(d) => g.move(d, gp(Rax))
+        none => {}
+    }
+}
+
+fn check(g: *Generator, fr: *Frame, ins: *Instr) {
+    let limit = ins.args[1]
+    let kind = ins.value.aux
+    if kind == ir.check_index {
+        g.compare(fr, ins.args[0], limit)
+        g.emit_jcc("ae", "rt_panic_index", true)
+        return
+    }
+    let panic_entry = if kind == ir.check_shift { "rt_panic_shift" } else { "rt_panic_conversion" }
+    if limit.konst != none && fits_signed_32(limit.konst ?? 0) {
+        g.compare(fr, ins.args[0], limit)
+        g.emit_jcc("ae", panic_entry, true)
+        return
+    }
+    let bound = ins.value.args[1].aux
+    let x = fr.loc(ins.args[0])
+    if bound == wrapping.min_i64 {
+        g.test_sign(x)
+        g.emit_jcc("s", panic_entry, true)
+        return
+    }
+    if bound == 1 << 32 {
+        g.move(gp(R10), x)
+        g.emit("shr r10, 32")
+        g.emit_jcc("nz", panic_entry, true)
+        return
+    }
+    g.compare(fr, ins.args[0], limit)
+    g.emit_jcc("ae", panic_entry, true)
+}
+
+fn fits_signed_32(n: i64) -> bool {
+    n >= -(1 << 31) && n < 1 << 31
+}
+
+fn test_sign(g: *Generator, x: Operand) {
+    if x.place == General {
+        g.emit_test_reg(x.reg)
+        return
+    }
+    g.move(gp(R10), x)
+    g.emit_test_reg(R10)
+}
