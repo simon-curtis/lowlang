@@ -567,7 +567,7 @@ let shouted = "hi"
     |> text.repeat(3)
     |> first
 let n = input |> parse()?
-print("{ops.len} {square(2)} {cube(2)} {lengths.len} {shouted} {n}")
+print("{ops.len} {square(2)} {cube(2)} {lengths.len} {items.len} {shouted} {n}")
 ```
 
 #### Function types
@@ -741,7 +741,7 @@ let ratio: f32 = 0.5
 let length = sqrt(3.0 * 3.0 + 4.0 * 4.0)
 let whole = i64(floor(length))
 let byte = u8%(300)
-print("{mode} {shifted} {ratio} {whole} {byte}")
+print("{mode} {flags} {shifted} {ratio} {whole} {byte}")
 ```
 
 | Kind | Types |
@@ -932,7 +932,7 @@ var squares: i64[] = []
 squares.push(9)
 let middle = xs[1..3]
 xs[0] = 10
-print(xs.len + middle.len)
+print(xs.len + middle.len + squares.len)
 ```
 
 #### Slice types
@@ -1426,6 +1426,7 @@ enum List {
 
 var list = List.Nil
 list = Cons(1, new(list))
+print(list)
 
 let c = new(Counter { hits: 0 })
 c.hits += 1
@@ -1896,11 +1897,16 @@ enum IoError {
     Closed
 }
 fn open(path: str) -> i32 ! IoError {
+    if path == "" {
+        fail Closed
+    }
     3
 }
 fn close(fd: i32) {
+    print("close {fd}")
 }
 fn log(line: str) {
+    print(line)
 }
 let path = "config.low"
 fn main() ! IoError {
@@ -1936,13 +1942,19 @@ extern "c" {
     fn free(p: ptr)
 }
 fn close(fd: i32) {
+    print("close {fd}")
 }
 fn flush(sock: i32) {
+    print("flush {sock}")
 }
 fn open_file(path: str) -> File {
+    print("open {path}")
     File { fd: 3 }
 }
 fn connect(addr: str) -> Conn ! IoError {
+    if addr == "" {
+        fail Closed
+    }
     Conn { sock: 4, buf: Block[u8] { data: null } }
 }
 let addr = "localhost:8080"
@@ -3013,7 +3025,17 @@ fn sum[T: Number](xs: T[]) -> T {
     total
 }
 
-fn sort[T](mut xs: T[], less: fn(T, T) -> bool) { ... }
+fn sort[T](mut xs: T[], less: fn(T, T) -> bool) {
+    for i in 1..xs.len {
+        for j in 0..i {
+            if less(xs[i], xs[j]) {
+                let held = xs[i]
+                xs[i] = xs[j]
+                xs[j] = held
+            }
+        }
+    }
+}
 
 print(max(3, 9))
 print(max[u8](200, 100))
