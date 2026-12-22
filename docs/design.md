@@ -2354,6 +2354,26 @@ The ordinary program's diagnostics for ordinary files do not change.
 - A change to a test file rebuilds its own directory.
 - A test file under a standard library checkout is analysed as an ordinary directory of the project, not as the embedded module.
 
+#### Rejected mistakes
+
+These errors reject code that type-checks and cannot mean what it says. They apply to the program's own modules and its tests, not to the standard library.
+
+| Code | Rejects | Accepts |
+| --- | --- | --- |
+| `self-compare` | `x == x` for a value without calls. | A value that holds a float, where `x != x` tests for NaN. A generic function. |
+| `constant-condition` | `n != 1 \|\| n != 2`, `n < 3 && n > 7`, and a comparison with the end of the range of the type, such as `count < 0` on a `u64`. | A comparison of two constants. A generic function. |
+| `repeated-condition` | A condition that an earlier branch of the same `if` chain tests, when every condition between them only computes. | A condition that calls a function with an effect. |
+| `same-branches` | An `if` with `else`, or a `match`, whose branches are the same code. | Empty branches. An arm that binds a field. |
+| `self-assign` | `x = x`. | |
+| `dead-store` | An assignment that no path reads. A first value that no path reads, when it is computed from a local or is a literal other than zero, one or the empty string. | A final `[]`, `[:]`, `""` or `none`, which lets the memory go. |
+| `lost-write` | A change to a field of a struct held in a local, or a `push` or `truncate` on a slice held in a local, that no path reads. | A change through a pointer, a map or an element of a slice. |
+| `unused-parameter` | A parameter that nothing reads. | A name that starts with `_`. A function used as a value or as a `catch` mapper. A file for one target, such as `clock_linux.low`. |
+| `int-ratio` | `f64(a / b)` on integers. | `f64(a) / f64(b)`. `let whole = a / b`, then `f64(whole)`. |
+| `built-query` | A `str` that is not constant, interpolated or concatenated into the query text of `std/sql`, `std/orm` or `std/otel`. | A number or a `bool`. A constant, and a local that only ever holds one. A part passed through `sql.trusted`. |
+| `empty-test` | A test that never uses its `t`. | A test that calls `panic`. |
+
+A local that a closure captures or a `defer` reads is never a `dead-store` or a `lost-write`. `let _ = x` reads `x` on purpose.
+
 #### Lint warnings
 
 `low lint file.low` type-checks the program, or a library module whose entry directory has no `main`. It prints warnings for the program's own modules, not the standard library. It exits with status 1 if there were any.
@@ -3359,6 +3379,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `bind-type` | error | A binding is given a value that cannot be stored, such as `void`. | `let x = print("a")` |
 | `bound-twice` | error | A destructuring pattern binds one name twice. | `let { x: v, y: v } = point`, where `point` has fields `x` and `y` |
 | `break-outside` | error | `break` or `continue` appears outside a loop. | `fn main() { break }` |
+| `built-query` | error | A value that can hold SQL is put into the text of a query. | `db.query("SELECT * FROM users WHERE name = '{name}'", [])` |
 | `builtin-name` | error | A function or constant takes the name of a builtin. | `fn print(x: i64) {}` |
 | `c-callback` | error | A function passed to C as a callback has a parameter or result C cannot pass. | `extern` callback taking a `str` |
 | `capture` | error | A closure captures a `mut` parameter. | `fn f(mut n: i64) { let g = fn() { n += 1 } }` |
@@ -3369,8 +3390,10 @@ Every compile error and warning carries a code, printed after the message in bra
 | `const-in-function` | error | `const` appears inside a function body. | `fn main() { const n = 1 }` |
 | `const-pattern` | error | A match arm names a constant and binds fields. | `limit(x) => x` where `limit` is a constant |
 | `const-type` | error | A constant's value is not a number, bool or str. | `const xs = [1, 2]` |
+| `constant-condition` | error | A condition has the same outcome for every value of its subject. | `if n != 1 \|\| n != 2 {}` |
 | `constraint` | error | A type argument does not satisfy the constraint on its parameter. | `max[bool](a, b)` where `max` needs `Ordered` |
 | `conversion` | error | A value cannot be converted to the requested type. | `i64("a")` |
+| `dead-store` | error | A local is given a value that nothing reads. | `total = 5` as the last use of `total` |
 | `default-cycle` | error | A field default refers to itself. | `struct S { a: i64 = S {}.a }` |
 | `defer` | error | A deferred statement nests `defer`, leaves its scope or returns. | `defer { return }` |
 | `dependency` | error | A `build.low` dependency is missing, unfetched or clashes with another. | `build.local("vendor/shapes")` in `build.low` with no `vendor/shapes` directory |
@@ -3386,6 +3409,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `embed` | error | `embed` or `embed_dir` is given something other than an existing path literal. | `embed("missing.txt")` |
 | `empty-interpolation` | error | A string holds `{}` with nothing inside. | `"a {} b"` |
 | `empty-pattern` | error | A destructuring pattern has no fields. | `struct P { x: i64 }` then `let {} = P { x: 1 }` |
+| `empty-test` | error | A test never uses its `t`, so it cannot fail. | `fn test_sum(t: *testing.T) { print(sum([1, 2])) }` |
 | `empty-type` | error | A struct has no fields or an enum has no variants. | `struct Empty {}` |
 | `error-type` | error | An error type is not an enum. | `fn f() ! i64 {}` |
 | `escape` | error | An escape sequence in a string or character literal is malformed. | `"\q"` |
@@ -3410,6 +3434,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `infer-type` | error | A type cannot be inferred and needs an annotation. | `let xs = []` |
 | `infinite-size` | error | A struct or enum contains itself by value. | `struct Node { next: Node }` |
 | `instance-limit` | error | A generic is instantiated with too many distinct type arguments. | a generic function called at thousands of types |
+| `int-ratio` | error | The quotient of two integers is converted to a float. | `f64(done / total)` where both are `i64` |
 | `kernel-construct` | error | A kernel, or a function it calls, uses a construct a kernel cannot run. | `kernel fn k(id: u32, mut out: u32[]) { print(id) }` |
 | `kernel-device` | error | A kernel given to `launch` uses something its device build cannot hold. | `launch(k, 1, pair, mut out)` where `k` takes the struct `pair` by value |
 | `kernel-literal` | error | A number literal in a kernel takes a 64-bit type because its context gives it none. | `kernel fn k(id: u32, mut out: f32[]) { let half = 0.5 }` |
@@ -3421,6 +3446,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `large-struct` | warning | A struct is large enough that every copy is costly. | a struct of 64 or more words |
 | `launch-kernel` | error | The first argument of `launch` is not the name of a kernel. | `fn plain(id: u32) {}` then `launch(plain, 4)` |
 | `loop-bindings` | error | A `for` loop binds more names than its iterable gives. | `for a, b in 0..3 {}` |
+| `lost-write` | error | A local copy is changed and never read afterwards. | `var copy = user` then `copy.name = "ada"` at the end of a function |
 | `main-signature` | error | `main` takes parameters or returns a value. | `fn main(x: i64) {}` |
 | `main-use` | error | A function, drop or field default uses what the statements outside a function produce. | `fn f() { main() }` beside top-level statements |
 | `manifest` | error | A `build.low` holds something its reader does not accept. | `version("one")` in `build.low` |
@@ -3475,10 +3501,14 @@ Every compile error and warning carries a code, printed after the message in bra
 | `region-escape` | error | Code in a region stores a value made there in memory from outside it, grows such memory, or passes such a value to `spawn`. | `var kept: i64[] = []` then `region { kept.push(1) }` |
 | `region-exit` | error | `return`, `break`, `continue` or `?` leaves a region. | `region { return 1 }` |
 | `region-result` | error | A region returns a value that holds region memory it cannot copy out. | `let f = region { fn() -> i64 { 1 } }` |
+| `repeated-condition` | error | A branch of an `if` chain tests what an earlier branch tests. | `if n > 5 {} else if n > 5 {}` |
 | `reserved-name` | error | A name starts with `__`. | `fn __f() {}` |
 | `return-type` | error | A function body produces a type other than its declared result. | `fn f() -> i64 { "a" }` |
 | `return-value` | error | `return` has a value in a function that returns nothing. | `fn f() { return 1 }` |
+| `same-branches` | error | Every branch of an `if` or a `match` is the same. | `if ready { 1 } else { 1 }` |
 | `select-else` | error | A `select` has more than one `else`. | two `else` arms in one `select` |
+| `self-assign` | error | A place is assigned to itself. | `size = size` |
+| `self-compare` | error | Both sides of a comparison are the same value. | `if size == size {}` |
 | `spawn-call` | error | `spawn` is not followed by a function call. | `spawn 1` |
 | `spawn-mut` | error | `spawn` is given a `mut` argument, or a receiver that the call changes as one. | `spawn fill(mut xs)` |
 | `spawn-write` | error | A spawned closure changes a local it captures. | `var n = 0` then `spawn fn() { n = 5 }()` |
@@ -3509,6 +3539,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `unused-import` | error | An imported module is never used in the file. | `import std/text` with no use of `text` |
 | `unused-label` | error | A loop label is never used. | `outer: for i in 0..3 { print(i) }` |
 | `unused-local` | error | A local binding is never read; `_` and names starting with `_` are exempt. | `let n = 1` and nothing reads `n` |
+| `unused-parameter` | error | A function never reads a parameter whose name does not start with `_`. | `fn area(width: i64, height: i64) -> i64 { width * width }` |
 | `use-after-move` | error | A value with `drop` is used after it was moved, or may have been. | `take(f)` twice, where `f` has `drop` |
 | `use-std` | warning | A function repeats one in the standard library. | a hand-written `trim` that matches `text.trim` |
 | `using-pattern` | error | `using` is followed by a destructuring pattern. | `using { x } = p` |

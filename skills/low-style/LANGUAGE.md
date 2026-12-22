@@ -163,6 +163,8 @@ fn main() ! io.Error {
 - A newline ends a statement. A block is an expression, and its last expression is its value. Use `return` only to leave early.
 - `let` can't be assigned again. `var` can.
 - These are errors: a local that nothing reads, an import that nothing uses, and a second binding of a name in one scope. `let _ = value` drops a value on purpose.
+- These are errors too, because the code can't mean what it says: an assignment that nothing reads, `x == x`, a condition that is always true or always false, a condition that an earlier branch tested, and an `if` whose branches are the same.
+- A struct is a copy. Changing a field of a local copy that nothing reads afterwards is an error. Write the copy back, or use a `*T`.
 - A map, a `*T` pointer and the elements of a slice change through a `let`. Use `var` when you assign the name again, or call `push`, `pop` or `truncate` on it.
 - A module has no variables. A `const` holds a number, a `bool` or a `str`. For a table, write a function that returns it.
 - Lint flags a name of one letter. Name each thing for what it holds.
@@ -171,6 +173,7 @@ fn main() ! io.Error {
 
 - The numbers are `i64`, `i32`, `u64`, `u32`, `u16`, `u8`, `f64` and `f32`. The two operands of an operator have the same type.
 - A conversion is a call: `i64(letter)`, `f64(count)`, `u8(value)`.
+- `f64(a / b)` on integers is an error, since the division drops the fraction first. Write `f64(a) / f64(b)`.
 - `T[]` is a slice, `[K: V]` is a map, `T?` is an optional and `*T` is a pointer.
 - `new(value)` makes a pointer. A pointer is never null. For a pointer that can be absent, write `*T?`.
 - `s[i]` is one byte, a `u8`. `for c in s` gives each code point as a `u32`.
@@ -185,6 +188,7 @@ fn main() ! io.Error {
 - A local can't share the name of a function that it calls.
 - A `mut` parameter refers to the caller's variable. Call the function on that argument: `point.shift(2)`. Mark any other `mut` argument at the call: `low.swap(mut high)`.
 - `x |> f(a)` also calls `f(x, a)`.
+- A parameter that nothing reads is an error. Remove it, or start its name with `_` when a caller needs the shape.
 - A closure is `fn(x) x * 2`. Put the body in braces when it starts with `!`: `fn(x) { !done(x) }`.
 - A generic function is `fn largest[T: Ord](items: T[])`. The common constraints are `Eq`, `Ord`, `Hash`, `Number`, `Integer` and `Float`.
 
@@ -211,6 +215,7 @@ fn main() ! io.Error {
 
 - `"{expression}"` puts a value of any type into a string. `{{` and `}}` are plain braces.
 - `"{value,width:format}"` aligns and formats. `{name,-6}` pads on the right, `{orange:x6}` writes six hex digits and `{ratio:f2}` writes two decimals.
+- Query text is a constant. A `str` from a variable goes in as a parameter, and interpolating one into the text of `std/sql` or `std/orm` is an error.
 - `a + b` joins two strings. `==` and `<` compare the contents.
 
 ### Structs
@@ -226,4 +231,5 @@ fn main() ! io.Error {
 - A declaration or a struct field is private to its module unless you mark it `pub`.
 - A project root holds a `build.low` file. Imports of your own modules start at that root.
 - A test file ends in `_test.low`. A test is `fn test_<name>(t: *testing.T)`.
+- A test that never uses its `t` is an error.
 - `low test <dir>` runs the tests of one module. `low test <dir>/...` runs every module below it.

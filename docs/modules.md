@@ -1382,6 +1382,10 @@ Edits return a new document.
 
 `ConnectionHandle` is the copyable view of closures that `std/orm` and `std/sql/pool` use. The owner holds it in its public `handle` field. `adopt` makes an owner from one. The other types are `Value`, `Rows`, `Error`, `Options` and `Dialect`.
 
+### Query text
+
+A value goes into a query as a parameter. The compiler rejects a `str` that is not constant inside the text of a query with `built-query`. `sql.trusted(part)` accepts a part the program chose, such as a column name matched against a list.
+
 ### SQL streaming and cancellation
 
 Besides `query`, `each` and `execute`, a handle has `stream`. It passes each result set of a call in order as `Event`s:

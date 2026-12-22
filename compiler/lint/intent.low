@@ -1,0 +1,189 @@
+import ast
+import builtin
+import lexer
+import std/text
+import target
+import types
+
+fn integer_ratio(l: *Linter, n: ast.Node) {
+    let c = call_in(n) ?? return
+    if c.builtin != builtin.ID.Convert || c.args.len != 1 || l.generic {
+        return
+    }
+    let to = ast.type_of(ast.Expr.Call(c)) ?? return
+    let b = binary_in(ast.Node.Expr(bare(c.args[0]))) ?? return
+    let from = ast.type_of(ast.Expr.Binary(b)) ?? return
+    if b.op != lexer.Kind.Slash || to.kind != types.Kind.FloatKind || from.kind != types.Kind.IntKind {
+        return
+    }
+    let name = to.text()
+    reject(l, b.pos, "int-ratio", "this divides two integers and drops the fraction before {name} sees it; write {name}(…) / {name}(…), or bind the integer quotient with let first")
+}
+
+fn chooses_its_params(f: *ast.Func) -> bool {
+    let file = f.file ?? return false
+    let own = f.template == none && f.closure == none && f.external == none && !f.derived && !f.kernel && !f.top_level && !text.contains(f.name, "..")
+    own && (f.called || !f.exported) && !f.as_value && !f.callback && !f.maps_errors && !target.varies(file.path)
+}
+
+fn unread_param(l: *Linter, n: ast.Node) {
+    let f = func_in(n) ?? return
+    if f.body == none || !chooses_its_params(f) && !is_test(f) {
+        return
+    }
+    for i, p in f.params {
+        if i >= f.param_locals.len {
+            continue
+        }
+        let local = f.param_locals[i]
+        if local.read || local.assigned || local.captured {
+            continue
+        }
+        if is_test(f) {
+            if panics(f) {
+                return
+            }
+            reject(l, f.pos, "empty-test", "{f.name} never uses {p.name}, so it passes whatever the code does; assert something with {p.name}")
+        } else if !text.starts_with(p.name, "_") {
+            reject(l, p.pos, "unused-parameter", "{f.name} never reads {p.name}; use it, remove it, or name it _{p.name}")
+        }
+    }
+}
+
+fn panics(f: *ast.Func) -> bool {
+    var found = false
+    ast.inspect(ast.Node.Func(f), fn(n: ast.Node) -> bool {
+        match call_in(n) {
+            some(c) => { found = found || c.builtin == builtin.ID.Panic }
+            none => {}
+        }
+        !found
+    })
+    found
+}
+
+fn is_test(f: *ast.Func) -> bool {
+    let file = f.file ?? return false
+    f.closure == none && text.starts_with(f.name, "test_") && !text.contains(f.name, "..") && target.is_test(file.path)
+}
+
+fn built_query(l: *Linter, n: ast.Node) {
+    match n {
+        Stmt(s) => {
+            match s {
+                Let(d) => {
+                    let local = d.local ?? return
+                    if l.spliced_in(d.value) {
+                        l.spliced[local] = true
+                    } else if !local.assigned && l.fixed_text(d.value) {
+                        l.spliced[local] = false
+                    }
+                }
+                Assign(a) => {
+                    let local = root_local(a.target) ?? return
+                    if l.spliced_in(a.value) || a.op == lexer.Kind.PlusAssign && l.can_hold_syntax(a.value) {
+                        l.spliced[local] = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        Expr(e) => {
+            match e {
+                Call(c) => query_argument(l, c)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn query_argument(l: *Linter, c: *ast.Call) {
+    let called = c.target ?? return
+    let source = called.source()
+    let file = source.file ?? return
+    if !text.starts_with(file.module, "std/sql") && !text.starts_with(file.module, "std/orm") && !text.starts_with(file.module, "std/otel") {
+        return
+    }
+    for i, p in source.params {
+        if i >= c.args.len || p.name != "text" && p.name != "query" && p.name != "sql" {
+            continue
+        }
+        let arg = bare(c.args[i])
+        let local = root_local(arg)
+        let held = match local {
+            some(found) => l.spliced[found] ?? false
+            none => false
+        }
+        if held || l.spliced_in(arg) {
+            reject(l, ast.position(arg), "built-query", "this puts a value into the text of a query, where the value can change what the query does; write a placeholder and pass the value as a parameter")
+        }
+    }
+}
+
+fn spliced_in(l: *Linter, e: ast.Expr) -> bool {
+    match e {
+        Interp(n) => {
+            for part in n.parts {
+                if l.can_hold_syntax(part.x) {
+                    return true
+                }
+            }
+            false
+        }
+        Binary(n) => {
+            if n.op != lexer.Kind.Plus {
+                return false
+            }
+            let spine = ast.left_spine(n)
+            var found = l.spliced_in(spine[spine.len - 1].x) || l.can_hold_syntax(spine[spine.len - 1].x)
+            for link in spine {
+                found = found || l.spliced_in(link.y) || l.can_hold_syntax(link.y)
+            }
+            found
+        }
+        _ => false
+    }
+}
+
+fn fixed_text(l: *Linter, e: ast.Expr) -> bool {
+    if constant_of(e) != none {
+        return true
+    }
+    match e {
+        Ident(n) => {
+            let local = n.ident_local() ?? return false
+            !(l.spliced[local] ?? true)
+        }
+        Interp(_) => !l.spliced_in(e)
+        Binary(_) => !l.spliced_in(e)
+        Block(b) => l.fixed_text(ast.sole_tail(b) ?? return false)
+        If(n) => l.fixed_text(ast.Expr.Block(n.then)) && l.fixed_text(n.otherwise ?? return false)
+        Match(m) => {
+            for arm in m.arms {
+                if !l.fixed_text(arm.body) {
+                    return false
+                }
+            }
+            true
+        }
+        Call(c) => std_name(c) == "sql.trusted"
+        _ => false
+    }
+}
+
+fn can_hold_syntax(l: *Linter, e: ast.Expr) -> bool {
+    if constant_of(e) != none {
+        return false
+    }
+    if l.fixed_text(e) {
+        return false
+    }
+    let t = ast.type_of(e) ?? return false
+    match t.kind {
+        IntKind => false
+        FloatKind => false
+        BoolKind => false
+        _ => true
+    }
+}

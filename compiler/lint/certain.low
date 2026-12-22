@@ -1,0 +1,351 @@
+import ast
+import diag
+import lexer
+import std/slices
+import types
+
+struct Test {
+    subject: ast.Expr
+    op: lexer.Kind
+    value: ast.Expr
+}
+
+struct Range {
+    low: i64
+    high: i64
+    barred: []i64 = []
+}
+
+fn certain_condition(l: *Linter, n: ast.Node) {
+    let b = binary_in(n) ?? return
+    match b.op {
+        AndAnd => certain_chain(l, b)
+        OrOr => certain_chain(l, b)
+        _ => {
+            if comparison_operator(b.op) != none {
+                compared_with_itself(l, b)
+                beyond_its_type(l, b)
+            }
+        }
+    }
+}
+
+fn binary_in(n: ast.Node) -> *ast.Binary? {
+    match n {
+        Expr(e) => {
+            match e {
+                Binary(b) => b
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+fn compared_with_itself(l: *Linter, b: *ast.Binary) {
+    if !repeatable(b.x) || constant_of(b.x) != none || !alike(b.x, b.y) {
+        return
+    }
+    let t = ast.type_of(b.x) ?? return
+    if l.generic || t.kind == types.Kind.VectorKind || t.float_words().any(fn(bits) bits > 0) {
+        return
+    }
+    reject(l, b.pos, "self-compare", "both sides of {lexer.kind_text(b.op)} are the same value; compare it with something else")
+}
+
+fn beyond_its_type(l: *Linter, b: *ast.Binary) {
+    if l.generic {
+        return
+    }
+    let t = test_of(b) ?? return
+    if ast.const_of(t.value) != none {
+        return
+    }
+    let of = ast.type_of(t.subject) ?? return
+    let limits = limits_of(of) ?? return
+    let value = integer_in(t.value) ?? return
+    let low_side = t.op == lexer.Kind.Lt || t.op == lexer.Kind.GtEq
+    let high_side = t.op == lexer.Kind.Gt || t.op == lexer.Kind.LtEq
+    if low_side && value == limits.low {
+        fixed(l, b, t.op == lexer.Kind.GtEq, "a {of.text()} is never below {limits.low}")
+    }
+    if high_side && value == limits.high && !of.is_u64() {
+        fixed(l, b, t.op == lexer.Kind.LtEq, "a {of.text()} is never above {limits.high}")
+    }
+}
+
+fn limits_of(t: *types.Type) -> types.Bounds? {
+    if t.kind != types.Kind.IntKind || t.bits == 0 {
+        return none
+    }
+    if t.bits < 64 {
+        return t.bounds()
+    }
+    types.Bounds { low: 0 when !t.signed else least, high: most }
+}
+
+const most = 9223372036854775807
+const least = -9223372036854775807 - 1
+
+fn fixed(l: *Linter, b: *ast.Binary, outcome: bool, why: str) {
+    reject(l, b.pos, "constant-condition", "this comparison is always {outcome}; {why}")
+}
+
+fn certain_chain(l: *Linter, head: *ast.Binary) {
+    if l.joined[head] != none {
+        return
+    }
+    let all = head.op == lexer.Kind.AndAnd
+    var tests: []Test = []
+    for link in ast.left_spine(head) {
+        if link.op != head.op {
+            add_test(mut tests, ast.Expr.Binary(link), all)
+            break
+        }
+        l.joined[link] = true
+        add_test(mut tests, link.y, all)
+        match link.x {
+            Binary(_) => {}
+            _ => add_test(mut tests, link.x, all)
+        }
+    }
+    for i, first in tests {
+        var same: []Test = [first]
+        for other in tests[i + 1..] {
+            if alike(first.subject, other.subject) {
+                same.push(other)
+            }
+        }
+        if same.len > 1 && conflict(same) {
+            let joiner = "&&" when all else "||"
+            reject(l, head.pos, "constant-condition", "this condition is always {!all}; no value of {subject_of(first.subject).text} {"meets every test" when all else "fails every test"} joined by {joiner}")
+            return
+        }
+    }
+}
+
+fn add_test(mut tests: []Test, e: ast.Expr, all: bool) {
+    let b = match e {
+        Binary(b) => b
+        _ => return
+    }
+    let t = test_of(b) ?? return
+    if !repeatable(t.subject) || !subject_of(t.subject).ok {
+        return
+    }
+    tests.push(t when all else Test { subject: t.subject, op: negated(t.op), value: t.value })
+}
+
+fn test_of(b: *ast.Binary) -> Test? {
+    if comparison_operator(b.op) == none {
+        return none
+    }
+    if constant_of(b.x) != none {
+        return Test { subject: b.y, op: mirrored(b.op), value: b.x } when constant_of(b.y) == none
+    }
+    Test { subject: b.x, op: b.op, value: b.y } when constant_of(b.y) != none
+}
+
+fn negated(op: lexer.Kind) -> lexer.Kind {
+    match op {
+        Eq => NotEq
+        NotEq => Eq
+        Lt => GtEq
+        GtEq => Lt
+        Gt => LtEq
+        LtEq => Gt
+        _ => op
+    }
+}
+
+fn mirrored(op: lexer.Kind) -> lexer.Kind {
+    match op {
+        Lt => Gt
+        Gt => Lt
+        LtEq => GtEq
+        GtEq => LtEq
+        _ => op
+    }
+}
+
+fn integer_in(e: ast.Expr) -> i64? {
+    match ast.literal(e) {
+        IntLit(n) => n.value when !n.wide
+        _ => none
+    }
+}
+
+fn conflict(tests: []Test) -> bool {
+    integer_conflict(tests) ?? equality_conflict(tests)
+}
+
+fn equality_conflict(tests: []Test) -> bool {
+    for i, first in tests {
+        if first.op != lexer.Kind.Eq {
+            continue
+        }
+        for j, other in tests {
+            if i == j {
+                continue
+            }
+            let same = constant_of(first.value) == constant_of(other.value)
+            if other.op == lexer.Kind.Eq && !same && distinct_constants(first.value, other.value) || other.op == lexer.Kind.NotEq && same {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn distinct_constants(x: ast.Expr, y: ast.Expr) -> bool {
+    if ast.const_of(x) == none && ast.const_of(y) == none {
+        return true
+    }
+    match ast.literal(x) {
+        StrLit(a) => {
+            match ast.literal(y) {
+                StrLit(b) => a.value != b.value
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+fn integer_conflict(tests: []Test) -> bool? {
+    var range = Range { low: least, high: most }
+    for t in tests {
+        let value = integer_in(t.value) ?? return none
+        if (t.op == lexer.Kind.Lt && value == least) || (t.op == lexer.Kind.Gt && value == most) {
+            return true
+        }
+        match t.op {
+            Eq => range.narrow(value, value)
+            NotEq => range.barred.push(value)
+            Lt => range.narrow(least, value - 1)
+            LtEq => range.narrow(least, value)
+            Gt => range.narrow(value + 1, most)
+            GtEq => range.narrow(value, most)
+            _ => return none
+        }
+    }
+    if range.low > range.high {
+        return true
+    }
+    for value in range.barred {
+        if range.low == value && range.high == value {
+            return true
+        }
+    }
+    false
+}
+
+fn narrow(mut r: Range, low: i64, high: i64) {
+    r.low = max(r.low, low)
+    r.high = min(r.high, high)
+}
+
+fn max(x: i64, y: i64) -> i64 {
+    x when x > y else y
+}
+
+fn min(x: i64, y: i64) -> i64 {
+    x when x < y else y
+}
+
+fn repeated_choice(l: *Linter, n: ast.Node) {
+    let e = match n {
+        Expr(e) => e
+        _ => return
+    }
+    match e {
+        If(head) => {
+            if l.tested[head] == none {
+                repeated_condition(l, head)
+            }
+        }
+        Match(m) => same_arms(l, m)
+        _ => {}
+    }
+}
+
+fn repeated_condition(l: *Linter, head: *ast.If) {
+    let links = ast.else_chain(head)
+    var seen: [str: bool] = [:]
+    var outcomes: []str = []
+    for link in links {
+        l.tested[link] = true
+        outcomes.push(outline(ast.Expr.Block(link.then)))
+        if !steady(link.cond, l.purity) {
+            seen = [:]
+            continue
+        }
+        let text = outline(link.cond)
+        if seen[text] != none {
+            reject(l, ast.position(link.cond), "repeated-condition", "an earlier branch of this if already tests the same condition, so this branch never runs")
+        }
+        seen[text] = true
+    }
+    let last = links[links.len - 1].otherwise ?? return
+    outcomes.push(outline(last))
+    if head.then.stmts.len == 0 && head.then.tail == none || !all_same(outcomes) {
+        return
+    }
+    reject(l, head.pos, "same-branches", "every branch of this if is the same; change one, or drop the condition")
+}
+
+fn same_arms(l: *Linter, m: *ast.Match) {
+    if m.arms.len < 2 {
+        return
+    }
+    var outcomes: []str = []
+    for arm in m.arms {
+        if arm.pattern.bindings.len > 0 || arm.pattern.local != none || empty(arm.body) {
+            return
+        }
+        outcomes.push(outline(arm.body))
+    }
+    if all_same(outcomes) {
+        reject(l, m.pos, "same-branches", "every arm of this match is the same; change one, or drop the match")
+    }
+}
+
+fn empty(e: ast.Expr) -> bool {
+    match e {
+        Block(b) => b.stmts.len == 0 && b.tail == none
+        _ => false
+    }
+}
+
+fn all_same(outcomes: []str) -> bool {
+    for outcome in outcomes {
+        if outcome != outcomes[0] {
+            return false
+        }
+    }
+    true
+}
+
+fn self_assigned(l: *Linter, n: ast.Node) {
+    let a = assign_in(n) ?? return
+    if a.op != lexer.Kind.Assign || a.splat || !repeatable(a.target) || !alike(a.target, a.value) {
+        return
+    }
+    reject(l, a.pos, "self-assign", "this assigns {subject_of(a.target).text} to itself; assign another value, or remove the statement")
+}
+
+fn assign_in(n: ast.Node) -> *ast.Assign? {
+    match n {
+        Stmt(s) => {
+            match s {
+                Assign(a) => a
+                _ => none
+            }
+        }
+        _ => none
+    }
+}
+
+fn reject(l: *Linter, pos: diag.Pos, code: str, msg: str) {
+    l.warned(diag.error(pos, code, msg))
+}

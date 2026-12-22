@@ -1,0 +1,541 @@
+import ast
+import builtin
+import diag
+import lexer
+
+const batch = 64
+
+struct Turn {
+    leave: u64
+    again: u64
+}
+
+struct Flow {
+    l: *Linter
+    bits: [*ast.Local: i64]
+    names: []*ast.Local
+    live: u64 = 0
+    kept: u64 = 0
+    blamed: u64 = 0
+    loops: []Turn = []
+    quiet: bool = false
+}
+
+fn lost_values(l: *Linter, n: ast.Node) {
+    match n {
+        Func(f) => {
+            if f.closure == none && f.template == none {
+                l.lost_in(f.body ?? return)
+            }
+        }
+        Expr(e) => {
+            match e {
+                Closure(c) => l.lost_in(c.body)
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn lost_in(l: *Linter, body: *ast.Block) {
+    let found = followed(body)
+    var from = 0
+    for from < found.names.len {
+        let to = min(from + batch, found.names.len)
+        let bits: [*ast.Local: i64] = [:]
+        for at in from..to {
+            bits[found.names[at]] = at - from
+        }
+        let f = new(Flow { l, bits, names: found.names[from..to] })
+        for local, _ in found.deferred {
+            f.kept |= f.mask(local)
+        }
+        f.live = f.kept
+        f.block_back(body)
+        from = to
+    }
+}
+
+struct Followed {
+    names: []*ast.Local = []
+    deferred: [*ast.Local: bool] = [:]
+}
+
+fn followed(body: *ast.Block) -> *Followed {
+    let found = new(Followed {})
+    ast.inspect(ast.Node.Expr(ast.Expr.Block(body)), fn(n: ast.Node) -> bool {
+        match n {
+            Stmt(s) => {
+                match s {
+                    Let(d) => {
+                        match d.local {
+                            some(local) => found.follow(local, d.is_using)
+                            none => {}
+                        }
+                    }
+                    Defer(d) => found.defer_reads(d)
+                    _ => {}
+                }
+                true
+            }
+            Expr(e) => {
+                match e {
+                    Closure(_) => false
+                    _ => true
+                }
+            }
+            _ => true
+        }
+    })
+    found
+}
+
+fn follow(found: *Followed, local: *ast.Local, owned: bool) {
+    if local.assigned && local.read && !local.captured && !local.ref && !owned {
+        found.names.push(local)
+    }
+}
+
+fn defer_reads(found: *Followed, d: *ast.Defer) {
+    ast.inspect(ast.Node.Stmt(d.body), fn(n: ast.Node) -> bool {
+        match n {
+            Expr(e) => {
+                match e {
+                    Ident(id) => {
+                        match id.ident_local() {
+                            some(local) => { found.deferred[local] = true }
+                            none => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+}
+
+fn mask(f: *Flow, local: *ast.Local) -> u64 {
+    let at = f.bits[local] ?? return 0
+    u64(1) << at
+}
+
+fn block_back(f: *Flow, b: *ast.Block) {
+    f.maybe_back(b.tail)
+    for back in 0..b.stmts.len {
+        f.stmt_back(b.stmts[b.stmts.len - 1 - back])
+    }
+}
+
+fn maybe_back(f: *Flow, e: ast.Expr?) {
+    f.expr_back(e ?? return)
+}
+
+fn all_back(f: *Flow, list: []ast.Expr) {
+    for back in 0..list.len {
+        f.expr_back(list[list.len - 1 - back])
+    }
+}
+
+fn stmt_back(f: *Flow, s: ast.Stmt) {
+    match s {
+        Let(n) => f.let_back(n)
+        Assign(n) => f.assign_back(n)
+        ExprStmt(n) => f.expr_back(n.x)
+        For(n) => f.for_back(n)
+        Break(n) => { f.live = f.loops[f.loops.len - 1 - n.depth].leave }
+        Continue(n) => { f.live = f.loops[f.loops.len - 1 - n.depth].again }
+        Return(n) => {
+            f.live = f.kept
+            f.maybe_back(n.value)
+        }
+        Fail(n) => {
+            f.live = f.kept
+            f.expr_back(n.value)
+        }
+        Defer(_) => {}
+        Spawn(n) => {
+            match n.body {
+                some(body) => f.block_back(body)
+                none => f.expr_back(ast.Expr.Call(n.call))
+            }
+        }
+        Fork(n) => {
+            f.all_back(n.branches)
+            for back in 0..n.stmts.len {
+                f.stmt_back(n.stmts[n.stmts.len - 1 - back])
+            }
+        }
+        Send(n) => {
+            f.expr_back(n.value)
+            f.expr_back(n.chan)
+        }
+        ForIn(n) => {
+            let after = f.live
+            f.repeat_back(n.body, after, after)
+            f.live |= after
+            f.maybe_back(n.end)
+            f.expr_back(n.iter)
+        }
+    }
+}
+
+fn let_back(f: *Flow, n: *ast.Let) {
+    match n.local {
+        some(local) => {
+            let bit = f.mask(local)
+            if bit != 0 && (f.live | f.blamed) & bit == 0 && !placeholder(n.value) {
+                f.lost(n.pos, "dead-store", "nothing reads the first value of {local.name}; use it, or start {local.name} with the value that is read")
+            }
+            f.live &= ~bit
+        }
+        none => {}
+    }
+    f.expr_back(n.value)
+}
+
+fn placeholder(e: ast.Expr) -> bool {
+    match e {
+        IntLit(n) => return n.value == 0 || n.value == 1
+        StrLit(n) => return n.value == ""
+        FloatLit(n) => return n.value == 0.0 || n.value == 1.0
+        _ => {}
+    }
+    var computes = false
+    ast.inspect(ast.Node.Expr(e), fn(n: ast.Node) -> bool {
+        match n {
+            Expr(part) => {
+                match part {
+                    Call(c) => { computes = computes || takes_a_value(c) }
+                    Try(_) => { computes = true }
+                    Closure(_) => return false
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        !computes
+    })
+    !computes
+}
+
+fn takes_a_value(c: *ast.Call) -> bool {
+    if c.builtin == builtin.ID.Convert || c.builtin == builtin.ID.New || c.call_variant() != none {
+        return false
+    }
+    for arg in c.args {
+        if !settled_argument(arg) {
+            return true
+        }
+    }
+    false
+}
+
+fn settled_argument(e: ast.Expr) -> bool {
+    var settled = true
+    ast.inspect(ast.Node.Expr(e), fn(n: ast.Node) -> bool {
+        match n {
+            Expr(part) => {
+                match part {
+                    Ident(id) => { settled = settled && id.ident_local() == none }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        settled
+    })
+    settled
+}
+
+fn assign_back(f: *Flow, n: *ast.Assign) {
+    if n.entry != none || n.release != none || n.flag != none {
+        f.expr_back(n.target)
+        f.expr_back(n.value)
+        return
+    }
+    match n.target {
+        Ident(id) => {
+            let local = id.ident_local() ?? return f.expr_back(n.value)
+            let bit = f.mask(local)
+            if bit != 0 && f.live & bit == 0 && !lets_go(n) {
+                f.lost(n.pos, "dead-store", "nothing reads the value this gives {local.name}; use it, or remove the assignment")
+            }
+            if n.op == lexer.Kind.Assign {
+                f.live &= ~bit
+                f.expr_back(n.value)
+                return
+            }
+            let read = f.live & bit
+            f.expr_back(n.value)
+            f.live |= read
+        }
+        _ => {
+            match part_of(n.target) {
+                some(local) => {
+                    f.part_lost(n.pos, local, "changes")
+                    f.indexes_back(n.target)
+                }
+                none => f.expr_back(n.target)
+            }
+            f.expr_back(n.value)
+        }
+    }
+}
+
+fn lets_go(n: *ast.Assign) -> bool {
+    if n.op != lexer.Kind.Assign {
+        return false
+    }
+    match n.value {
+        SliceLit(list) => list.elems.len == 0
+        MapLit(entries) => entries.keys.len == 0
+        StrLit(text) => text.value == ""
+        _ => ast.is_none(n.value)
+    }
+}
+
+fn part_lost(f: *Flow, pos: diag.Pos, local: *ast.Local, does: str) {
+    let bit = f.mask(local)
+    if bit != 0 && f.live & bit == 0 {
+        f.blamed |= bit
+        f.lost(pos, "lost-write", "this {does} {local.name}, which nothing reads afterwards, so the change is lost; write {local.name} back to where it came from, or change the original in place")
+    }
+}
+
+fn part_of(target: ast.Expr) -> *ast.Local? {
+    match target {
+        Ident(id) => id.ident_local()
+        Selector(s) => part_of(s.x) when s.selector_field() != none && by_value(s.x)
+        Index(x) => part_of(x.x) when by_value(x.x)
+        _ => none
+    }
+}
+
+fn by_value(e: ast.Expr) -> bool {
+    let t = ast.type_of(e) ?? return false
+    match t.kind {
+        StructKind => true
+        ArrayKind => true
+        VectorKind => true
+        _ => false
+    }
+}
+
+fn indexes_back(f: *Flow, target: ast.Expr) {
+    match target {
+        Selector(s) => f.indexes_back(s.x)
+        Index(x) => {
+            f.expr_back(x.index)
+            f.indexes_back(x.x)
+        }
+        _ => {}
+    }
+}
+
+fn for_back(f: *Flow, n: *ast.For) {
+    let after = f.live
+    let leaves = n.cond != none
+    if leaves {
+        f.maybe_back(n.cond)
+    } else {
+        f.live = f.kept
+    }
+    f.repeat_back(n.body, after, f.live)
+    f.live |= if leaves { after } else { f.kept }
+    f.maybe_back(n.cond)
+}
+
+fn repeat_back(f: *Flow, body: *ast.Block, after: u64, start: u64) {
+    let quiet = f.quiet
+    f.quiet = true
+    let once = f.round_back(body, after, start)
+    f.quiet = quiet
+    f.live = f.round_back(body, after, start | once)
+}
+
+fn round_back(f: *Flow, body: *ast.Block, leave: u64, again: u64) -> u64 {
+    f.loops.push(Turn { leave, again })
+    f.live = again
+    f.block_back(body)
+    f.loops.truncate(f.loops.len - 1)
+    f.live
+}
+
+fn lost(f: *Flow, pos: diag.Pos, code: str, msg: str) {
+    if !f.quiet {
+        f.l.reject(pos, code, msg)
+    }
+}
+
+fn expr_back(f: *Flow, e: ast.Expr) {
+    match e {
+        IntLit(_) => {}
+        FloatLit(_) => {}
+        StrLit(_) => {}
+        BoolLit(_) => {}
+        Subject(_) => {}
+        Closure(_) => {}
+        Block(n) => f.block_back(n)
+        Ident(n) => {
+            let local = n.ident_local() ?? return
+            f.live |= f.mask(local)
+        }
+        Selector(n) => f.expr_back(n.x)
+        StructLit(n) => {
+            for back in 0..n.fields.len {
+                f.expr_back(n.fields[n.fields.len - 1 - back].value)
+            }
+        }
+        Ref(n) => f.expr_back(n.x)
+        Index(n) => {
+            f.expr_back(n.index)
+            f.expr_back(n.x)
+        }
+        Instance(n) => {
+            f.maybe_back(n.fallback)
+            f.expr_back(n.x)
+        }
+        Slicing(n) => {
+            f.maybe_back(n.hi)
+            f.maybe_back(n.lo)
+            f.expr_back(n.x)
+        }
+        SliceLit(n) => f.all_back(n.elems)
+        MapLit(n) => {
+            f.all_back(n.values)
+            f.all_back(n.keys)
+        }
+        Interp(n) => {
+            for back in 0..n.parts.len {
+                f.expr_back(n.parts[n.parts.len - 1 - back].x)
+            }
+        }
+        Unary(n) => f.expr_back(n.x)
+        Binary(n) => f.binary_back(n)
+        Call(n) => f.call_back(n)
+        If(n) => f.if_back(n)
+        Match(n) => {
+            f.arms_back(n.arms, f.kept)
+            f.expr_back(n.x)
+        }
+        Select(n) => f.select_back(n)
+        Receiver(n) => f.expr_back(n.x)
+        Try(n) => {
+            f.live |= f.kept
+            f.expr_back(n.x)
+        }
+        Catch(n) => {
+            let after = f.live
+            f.arms_back(n.arms, after)
+            match n.map {
+                some(map) => {
+                    f.expr_back(ast.Expr.Call(map))
+                    f.live |= after
+                }
+                none => {}
+            }
+            f.expr_back(n.x)
+        }
+        Or(n) => {
+            f.sometimes_back(n.fallback)
+            f.expr_back(n.x)
+        }
+        When(n) => {
+            f.sometimes_back(n.x)
+            f.expr_back(n.cond)
+        }
+        Region(n) => f.block_back(n.body)
+    }
+}
+
+fn sometimes_back(f: *Flow, e: ast.Expr) {
+    let after = f.live
+    f.expr_back(e)
+    f.live |= after
+}
+
+fn binary_back(f: *Flow, n: *ast.Binary) {
+    let spine = ast.left_spine(n)
+    for link in spine {
+        match link.op {
+            AndAnd => f.sometimes_back(link.y)
+            OrOr => f.sometimes_back(link.y)
+            Coalesce => f.sometimes_back(link.y)
+            _ => f.expr_back(link.y)
+        }
+    }
+    f.expr_back(spine[spine.len - 1].x)
+}
+
+fn call_back(f: *Flow, n: *ast.Call) {
+    let grows = n.builtin == builtin.ID.Push || n.builtin == builtin.ID.Truncate
+    if !grows || n.args.len == 0 {
+        f.all_back(n.args)
+        f.expr_back(n.callee)
+        return
+    }
+    let list = bare(n.args[0])
+    match part_of(list) {
+        some(local) => {
+            f.part_lost(n.pos, local, "changes the length of" when local_itself(list) else "changes")
+            f.indexes_back(list)
+        }
+        none => f.expr_back(list)
+    }
+    f.all_back(n.args[1..])
+}
+
+fn local_itself(e: ast.Expr) -> bool {
+    match e {
+        Ident(_) => true
+        _ => false
+    }
+}
+
+fn if_back(f: *Flow, head: *ast.If) {
+    let after = f.live
+    let links = ast.else_chain(head)
+    f.maybe_back(links[links.len - 1].otherwise)
+    var rest = f.live
+    for back in 0..links.len {
+        let link = links[links.len - 1 - back]
+        f.live = after
+        f.block_back(link.then)
+        f.live |= rest
+        f.expr_back(link.cond)
+        rest = f.live
+    }
+}
+
+fn arms_back(f: *Flow, arms: []*ast.Arm, start: u64) {
+    let after = f.live
+    var joined = start
+    for back in 0..arms.len {
+        let arm = arms[arms.len - 1 - back]
+        f.live = after
+        f.expr_back(arm.body)
+        joined |= f.live
+        f.live = joined
+        f.maybe_back(arm.pattern.test)
+        joined = f.live
+    }
+    f.live = joined
+}
+
+fn select_back(f: *Flow, n: *ast.Select) {
+    let after = f.live
+    var joined = f.kept
+    for c in n.cases {
+        f.live = after
+        f.expr_back(c.body)
+        joined |= f.live
+    }
+    f.live = joined
+    for c in n.cases {
+        f.maybe_back(c.value)
+        f.maybe_back(c.chan)
+    }
+}
