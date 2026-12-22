@@ -127,7 +127,7 @@ def main(d, printed):
     c.printed(wide, as_longs(cells[0:2])[0])
     c.printed(wide, cells[2])
     ends = longs([0, 0, 0, 0])
-    limits = Run(d, "limits", [64, double(1.0e30)], [(longs([-1099511627776]), 1), (ends, 4)]).invoke(0)
+    limits = Run(d, "limits", [41, double(1.0e6)], [(longs([-1099511627776]), 1), (ends, 4)]).invoke(0)
     for end in as_longs(ends):
         c.printed(limits, end)
     steps = floats([0.0])

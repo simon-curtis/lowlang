@@ -22,6 +22,8 @@ enum Halt {
 }
 
 const index_trap = "index out of range"
+const overflow_trap = "integer overflow"
+const conversion_trap = "conversion out of range"
 const unknown_capacity = -1
 
 struct Object {
@@ -229,10 +231,10 @@ fn removed(values: []Value, at: i64) -> []Value {
 }
 
 fn chosen(ty: *Type, subject: Value, arms: i64) -> i64 ! Halt {
-    var arm = i64(subject.bits)
     if ty.shape == Shape.Optional {
-        arm = if subject.has { 0 } else { 1 }
+        return if subject.has { 0 } else { 1 }
     }
+    let arm = i64(subject.bits)
     if arm >= arms {
         fail Undefined
     }
@@ -486,7 +488,7 @@ fn assign(ip: *Interpreter, s: *Assign, f: *Frame) ! Halt {
         keep(place, value)
         return
     }
-    keep(place, binary(s.op, ty.kind, expr_type(s.value), stored(place), value)?)
+    keep(place, binary(s.op, s.wraps, ty.kind, expr_type(s.value), stored(place), value)?)
 }
 
 fn each_loop(ip: *Interpreter, s: *Each, f: *Frame) -> Flow ! Halt {
@@ -639,7 +641,7 @@ fn eval(ip: *Interpreter, e: Expr, f: *Frame) -> Value ! Halt {
         Binary(n) => binary_expr(ip, n, f)?
         Convert(n) => {
             let x = eval(ip, n.x, f)?
-            convert(expr_type(n.x), n.to, x)?
+            convert(n, x)?
         }
         IfExpr(n) => {
             let cond = eval(ip, n.cond, f)?
@@ -873,7 +875,7 @@ fn unary(ip: *Interpreter, e: *Unary, f: *Frame) -> Value ! Halt {
         return Value { float: -x.float }
     }
     if e.op == Op.Neg {
-        return Value { bits: wrap(k, -x.bits) }
+        return Value { bits: int_arith(Op.Sub, e.wraps, k, 0, x.bits)? }
     }
     Value { bits: wrap(k, ~x.bits) }
 }
@@ -902,7 +904,7 @@ fn binary_expr(ip: *Interpreter, e: *Binary, f: *Frame) -> Value ! Halt {
     if is_compare(e.op) {
         return compare(e.op, expr_type(e.l), l, r)
     }
-    binary(e.op, expr_type(e.l), expr_type(e.r), l, r)
+    binary(e.op, e.wraps, expr_type(e.l), expr_type(e.r), l, r)
 }
 
 fn bool_value(b: bool) -> Value {
@@ -933,14 +935,14 @@ fn compare_ordered[T: Ord](op: Op, a: T, b: T) -> bool {
     }
 }
 
-fn binary(op: Op, k: Kind, rk: Kind, l: Value, r: Value) -> Value ! Halt {
+fn binary(op: Op, wraps: bool, k: Kind, rk: Kind, l: Value, r: Value) -> Value ! Halt {
     if is_float(k) {
         return float_arith(op, k, l.float, r.float)
     }
     if is_shift(op) {
-        return Value { bits: shift(op, k, rk, l.bits, r.bits) }
+        return Value { bits: shift(op, k, rk, l.bits, r.bits)? }
     }
-    let bits = int_arith(op, k, l.bits, r.bits)?
+    let bits = int_arith(op, wraps, k, l.bits, r.bits)?
     Value { bits }
 }
 
@@ -961,11 +963,51 @@ fn float_arith(op: Op, k: Kind, a: f64, b: f64) -> Value {
     Value { float: round_to(k, v) }
 }
 
-fn int_arith(op: Op, k: Kind, a: u64, b: u64) -> u64 ! Halt {
+fn exact_signed(op: Op, k: Kind, a: u64, b: u64) -> bool {
+    let x = extend(k, a)
+    let y = extend(k, b)
     match op {
-        Add => return wrap(k, a + b)
-        Sub => return wrap(k, a - b)
-        Mul => return wrap(k, a * b)
+        Add => {
+            let sum = x +% y
+            extend(k, u64%(sum)) == sum && (x ^ sum) & (y ^ sum) >= 0
+        }
+        Sub => {
+            let difference = x -% y
+            extend(k, u64%(difference)) == difference && (x ^ y) & (x ^ difference) >= 0
+        }
+        _ => {
+            if x == 0 {
+                return true
+            }
+            if x == -1 {
+                return y != min_signed(k)
+            }
+            let product = x *% y
+            extend(k, u64%(product)) == product && product / x == y
+        }
+    }
+}
+
+fn exact_unsigned(op: Op, k: Kind, a: u64, b: u64) -> bool {
+    match op {
+        Add => b <= mask(k) - a
+        Sub => a >= b
+        _ => a == 0 || b <= mask(k) / a
+    }
+}
+
+fn exact(op: Op, k: Kind, a: u64, b: u64) -> bool {
+    if signed(k) { exact_signed(op, k, a, b) } else { exact_unsigned(op, k, a, b) }
+}
+
+fn int_arith(op: Op, wraps: bool, k: Kind, a: u64, b: u64) -> u64 ! Halt {
+    if overflows(op) && !wraps && !exact(op, k, a, b) {
+        fail Trap(overflow_trap)
+    }
+    match op {
+        Add => return wrap(k, a +% b)
+        Sub => return wrap(k, a -% b)
+        Mul => return wrap(k, a *% b)
         And => return a & b
         Or => return a | b
         Xor => return a ^ b
@@ -974,10 +1016,10 @@ fn int_arith(op: Op, k: Kind, a: u64, b: u64) -> u64 ! Halt {
     if b == 0 {
         fail Trap("integer divide by zero")
     }
-    divide(op, k, a, b)
+    divide(op, k, a, b)?
 }
 
-fn divide(op: Op, k: Kind, a: u64, b: u64) -> u64 {
+fn divide(op: Op, k: Kind, a: u64, b: u64) -> u64 ! Halt {
     if !signed(k) {
         if op == Op.Div {
             return a / b
@@ -986,42 +1028,48 @@ fn divide(op: Op, k: Kind, a: u64, b: u64) -> u64 {
     }
     let x = extend(k, a)
     let y = extend(k, b)
-    if y == -1 {
-        if op == Op.Div {
-            return wrap(k, u64(-x))
-        }
-        return 0
+    if op == Op.Rem {
+        return if y == -1 { 0 } else { wrap(k, u64%(x % y)) }
     }
-    if op == Op.Div {
-        return wrap(k, u64(x / y))
+    if y == -1 && x == min_signed(k) {
+        fail Trap(overflow_trap)
     }
-    wrap(k, u64(x % y))
+    wrap(k, u64%(x / y))
 }
 
-fn shift(op: Op, k: Kind, ck: Kind, a: u64, count: u64) -> u64 {
-    var n = wrap(ck, count)
-    let huge = n >= 64 || (signed(ck) && extend(ck, count) < 0)
+fn shift(op: Op, k: Kind, ck: Kind, a: u64, count: u64) -> u64 ! Halt {
+    let n = wrap(ck, count)
+    if n >= u64(bits(k)) {
+        fail Trap("shift count out of range")
+    }
     if op == Op.Shl {
-        if huge || i64(n) >= bits(k) {
-            return 0
-        }
         return wrap(k, a << n)
     }
     if signed(k) {
-        if huge {
-            n = 63
-        }
-        return wrap(k, u64(extend(k, a) >> n))
-    }
-    if huge || i64(n) >= bits(k) {
-        return 0
+        return wrap(k, u64%(extend(k, a) >> n))
     }
     a >> n
 }
 
-fn convert(from: Kind, to: Kind, v: Value) -> Value ! Halt {
+fn below_zero(k: Kind, v: u64) -> bool {
+    signed(k) && extend(k, v) < 0
+}
+
+fn convert_int(e: *Convert, from: Kind, bits: u64) -> u64 ! Halt {
+    let whole = u64%(extend(from, bits))
+    let kept = wrap(e.to, whole)
+    let same = u64%(extend(e.to, kept)) == whole && below_zero(from, bits) == below_zero(e.to, kept)
+    if !same && !e.wraps {
+        fail Trap(conversion_trap)
+    }
+    kept
+}
+
+fn convert(e: *Convert, v: Value) -> Value ! Halt {
+    let from = expr_type(e.x)
+    let to = e.to
     if is_int(from) && is_int(to) {
-        return Value { bits: wrap(to, u64(extend(from, v.bits))) }
+        return Value { bits: convert_int(e, from, v.bits)? }
     }
     if is_int(from) {
         return Value { float: int_to_float(from, to, v.bits) }
@@ -1071,10 +1119,10 @@ fn float_to_int(to: Kind, v: f64) -> u64 ! Halt {
         hi = exp2(width - 1)
     }
     if t != t || t < lo || t >= hi {
-        fail Undefined
+        fail Trap(conversion_trap)
     }
     if signed(to) {
-        return wrap(to, u64(i64(t)))
+        return wrap(to, u64%(i64(t)))
     }
     u64(t)
 }
