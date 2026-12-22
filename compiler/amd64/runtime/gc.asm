@@ -86,6 +86,20 @@ rt_gc_env:
 	ret
 
 rt_gc_set_threshold:
+	mov rcx, [rip+rt_gc_survived]
+	shr rcx, 3
+	add rcx, [rip+rt_gc_survived]
+	mov [rip+rt_gc_survived], rax
+	cmp rax, rcx
+	jbe 4f
+	lea rcx, [4*rax]
+	cmp rcx, GROWTH_LIMIT
+	jbe 5f
+	mov ecx, GROWTH_LIMIT
+5:
+	cmp rax, rcx
+	cmovb rax, rcx
+4:
 	mov rcx, 524288
 	cmp rax, rcx
 	cmovb rax, rcx

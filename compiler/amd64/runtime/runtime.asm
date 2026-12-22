@@ -142,6 +142,8 @@ rt_live_words:
 	.zero 8
 rt_alloc_since:
 	.zero 8
+rt_gc_survived:
+	.zero 8
 rt_gc_threshold:
 	.zero 8
 rt_dirty:
