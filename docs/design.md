@@ -170,9 +170,9 @@ Builds each named program and places its executable in `LOW_BIN`, or in `bin` in
 
 | State | Program | Detail |
 | --- | --- | --- |
-| `installed` | Built and placed by `low install`, or by `low upgrade` from a repository that did not hold it at another commit. | The directory or file it was built from, or `<source>[@<ref>]` and the first 12 digits of the commit. |
+| `installed` | Built and placed by `low install`, or by `low upgrade` when the new commit is the first to declare it. | The directory or file it was built from, or `<source>[@<ref>]` and the first 12 digits of the commit. |
 | `upgraded` | Of a repository, and moved from one commit to another. | `<source>[@<ref>] <old> -> <new>`, with 12 digits of each commit. |
-| `rebuilt` | Built from a directory by `low upgrade`. | The directory or file it was built from. |
+| `rebuilt` | Built by `low upgrade` from a directory, or from a repository at the commit it was already at. | As for `installed`. |
 | `up to date` | Left as it is by `low upgrade`. | As for `installed`. |
 | `removed` | Its executable and record are gone. | The path of the executable. |
 
@@ -207,6 +207,7 @@ An operand names a repository when it starts with `https://`. An operand without
 | `ref` | The branch or tag after the `@`. Absent when the install follows the default branch. |
 | `commit` | The commit that is installed. |
 | `program` | The directory of the program in the repository, `.` for its root. |
+| `compiler` | The SHA-256 of the `low` executable that built it. |
 
 ### low upgrade
 
@@ -217,7 +218,7 @@ $ low upgrade [name]...
 Rebuilds each named program that `installed.json` records, with the configuration it records, and replaces its executable where it is. With no name it upgrades every recorded program.
 
 - A program built from a directory is rebuilt from that directory.
-- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit and its executable exists, nothing is fetched or built, and each is `up to date`. Otherwise the repository is installed again at that commit.
+- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit, its executable exists and the running `low` built it, nothing is fetched or built, and each is `up to date`. Otherwise the repository is installed again at that commit. So a new `low` rebuilds every program. The repository that the running `low` was installed from is the exception: it is `up to date` whichever `low` built it.
 - A name that is not recorded is an error before anything is upgraded.
 - When the running `low` is one of the programs to upgrade, it is upgraded first. When that replaces its executable, the new executable runs `low upgrade` for the programs that are left, so the new compiler builds them, and its exit status is the exit status of the upgrade. `LOW_UPGRADE_LEDGER` carries the width of the names and the count of each state to it, so the rows keep one width and the last line counts every program. The others follow in the order they were named, or in the order of `installed.json`.
 - A program that fails to upgrade is reported on standard error as `<name>: <error>`. The others are still upgraded, and the exit status is 1.
