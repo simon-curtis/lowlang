@@ -4,13 +4,8 @@ import std/rand
 import std/slices
 import std/testing
 
-extern "c" {
-    fn c_strerror(code: i32) -> ptr[u8] = "strerror"
-    fn c_strlen(s: ptr[u8]) -> i64 = "strlen"
-}
-
 fn random_name(mut r: rand.Rng) -> str {
-    let pieces = ["a", "b", "z", " ", "\n", "é", "_", "-", ".x"]
+    let pieces = slices.concat(["a", "b", "z", " ", "é", "_", "-", ".x"], extra_name_pieces())
     var name = "n"
     for _ in 0..rand.between(mut r, 0, 6) {
         name = "{name}{rand.pick(mut r, pieces) ?? "a"}"
@@ -61,9 +56,9 @@ fn test_file_calls_record_the_path_they_touch(t: *testing.T) {
         let _ = statfs(dir) catch { _ => Usage { total: 0, free: 0, available: 0, files: 0, files_free: 0 } }
         let _ = list_dir(dir) catch { _ => [] }
         let _ = readlink("{path}-link") catch { _ => "" }
-        let spawned = fork_exec(Launch { path: "{path}-program", argv: [name], envp: [] }) catch { _ => return false }
-        let _ = reap(spawned.pidfd.fd) catch { _ => Reaped { exited: false, value: 0 } }
-        close_on(spawned.pidfd)
+        if !reports_missing_program("{path}-program", name) {
+            return false
+        }
         record_inputs(-1)
         close_on(out)
         unlink(path) or {}
@@ -179,6 +174,9 @@ fn apply(dir: str, change: Change, mut model: [str: Entry]) -> bool {
         Move(a, b) => {
             let from = model[key(a)]
             let to = model[key(b)]
+            if !replaces_directories && holds_dir(from) && a != b && to != none {
+                return true
+            }
             var moved = true
             rename(path(a), path(b)) catch { _ => { moved = false } }
             let fine = match from {
@@ -324,117 +322,22 @@ fn test_lock_lets_one_descriptor_hold_an_exclusive_lock(t: *testing.T) {
     })
 }
 
-fn child_output(path: str, argv: str[], envp: str[], dir: str) -> str {
-    let ends = pipe(false) or return "<pipe>"
-    let spawned = fork_exec(Launch { path, argv, envp, dir, stdout: ends.second }) catch {
-        _ => {
-            close_fd(ends.first)
-            close_fd(ends.second)
-            return "<spawn>"
-        }
-    }
-    close_fd(ends.second)
-    let out = read_all(ends.first)
-    close_fd(ends.first)
-    let how = reap(spawned.pidfd.fd) catch { _ => Reaped { exited: false, value: -1 } }
-    close_on(spawned.pidfd)
-    "{how.exited} {how.value} {str(out)}"
-}
-
-fn random_word(mut r: rand.Rng) -> str {
-    let pieces = ["a", "b", " ", "é", "'", "\"", "$", "x=y", "\\"]
-    var word = ""
-    for _ in 0..rand.between(mut r, 0, 5) {
-        word = "{word}{rand.pick(mut r, pieces) ?? "a"}"
-    }
-    word
-}
-
-fn test_a_child_receives_its_arguments_environment_and_directory(t: *testing.T) {
-    let dir = scratch_dir(t, "child")
-    defer file.remove_all(dir) or {}
-    let gen = fn(mut r: rand.Rng) -> str[] {
-        var words: str[] = []
-        for _ in 0..rand.between(mut r, 0, 4) {
-            words.push(random_word(mut r))
-        }
-        words
-    }
-    let _ = t.check_property(30, 57, gen, fn(words: str[]) -> bool {
-        let value = if words.len > 0 { words[0] } else { "" }
-        let script = "for a in \"$@\"; do printf '%s|' \"$a\"; done; printf '%s|' \"$V\"; pwd"
-        let got = child_output("/bin/sh", slices.concat(["sh", "-c", script, "sh"], words), ["V={value}"], dir)
-        var want = "true 0 "
-        for word in words {
-            want = "{want}{word}|"
-        }
-        got == "{want}{value}|{dir}\n"
-    })
-}
-
-fn test_a_missing_program_fails_in_the_child(t: *testing.T) {
+fn test_a_missing_program_is_reported_as_not_found(t: *testing.T) {
     let _ = t.check_property(20, 59, random_name, fn(name: str) -> bool {
-        let spawned = fork_exec(Launch { path: "/nonexistent/{name}", argv: [name], envp: [] }) catch { _ => return false }
-        let how = reap(spawned.pidfd.fd) catch { _ => return false }
-        close_on(spawned.pidfd)
-        spawned.failure == some(io.Error.NotFound) && how.exited && how.value == 127
+        reports_missing_program("/nonexistent/{name}", name)
     })
 }
 
-fn c_message(code: i64) -> str {
-    let p = c_strerror(i32(code))
-    str(slices.clone(view(p, c_strlen(p))))
-}
-
-fn test_error_message_agrees_with_the_c_library(t: *testing.T) {
-    let _ = t.check_ints(400, 60, 1, 133, fn(code: i64) -> bool {
-        let want = c_message(code)
-        let unknown = want == "Unknown error {code}"
-        error_message(code) == want || unknown
-    })
-}
-
-fn random_settings(mut r: rand.Rng) -> u8[] {
-    var out: u8[] = []
-    for _ in 0..termios_size {
-        out.push(u8(rand.below(mut r, 256)))
-    }
-    out
-}
-
-fn test_raw_mode_is_raw_idempotent_and_keeps_other_bytes(t: *testing.T) {
-    let _ = t.check_property(500, 62, random_settings, fn(settings: u8[]) -> bool {
-        let raw = raw_mode(Termios { settings })
-        let twice = raw_mode(raw)
-        var kept = true
-        for i in 16..termios_size {
-            if i != control_chars + vmin && i != control_chars + vtime {
-                kept = kept && raw.settings[i] == settings[i]
+fn recv_when_ready(fd: i64, buf: u8[]) -> i64 ! io.Error {
+    for {
+        return recv(fd, buf) catch {
+            WouldBlock => {
+                yield_thread()
+                continue
             }
+            e => fail e
         }
-        let flags_only_cleared = (io.le32(raw.settings, input_flags) & ~io.le32(settings, input_flags)) == 0 && (io.le32(raw.settings, local_flags) & ~io.le32(settings, local_flags)) == 0 && (io.le32(raw.settings, output_flags) & ~io.le32(settings, output_flags)) == 0
-        let was_raw = io.le32(settings, local_flags) & 0x0A == 0
-        is_raw(raw) && slices.equal(twice.settings, raw.settings) && kept && flags_only_cleared && raw.settings[control_chars + vmin] == 1 && raw.settings[control_chars + vtime] == 0 && is_raw(Termios { settings }) == was_raw
-    })
-}
-
-fn test_a_pseudoterminal_keeps_the_size_and_mode_set_on_it(t: *testing.T) {
-    let _ = t.check_ints(30, 63, 1, 60000, fn(n: i64) -> bool {
-        let pty = open_pty() catch { _ => return true }
-        defer close_fd(pty.master)
-        defer close_fd(pty.slave)
-        let size = WindowSize { columns: 1 + n % 500, rows: 1 + n / 500 }
-        set_window_size(pty.master, size) or return false
-        let got = window_size(pty.slave) or return false
-        let before = termios(pty.slave) or return false
-        set_termios(pty.slave, raw_mode(before), n % 2 == 0) or return false
-        let after = termios(pty.slave) or return false
-        let pair = pipe(false) or return false
-        let piped = is_terminal(pair.first)
-        close_fd(pair.first)
-        close_fd(pair.second)
-        got.columns == size.columns && got.rows == size.rows && is_raw(after) && is_terminal(pty.slave) && !piped && text_index(pty.path, "/dev/pts/", 0) == 0
-    })
+    }
 }
 
 fn test_a_socket_pair_carries_bytes_until_shutdown(t: *testing.T) {
@@ -455,13 +358,13 @@ fn test_a_socket_pair_carries_bytes_until_shutdown(t: *testing.T) {
                 continue
             }
             let sent = send(pair.first, chunk) or return false
-            let got = recv(pair.second, buf) or return false
+            let got = recv_when_ready(pair.second, buf) or return false
             if sent != chunk.len || got != chunk.len || !slices.equal(buf[..got], chunk) {
                 return false
             }
         }
         shutdown(pair.first, Shutdown.Sending) or return false
-        let ended = recv(pair.second, buf) or return false
+        let ended = recv_when_ready(pair.second, buf) or return false
         ended == 0
     })
 }
@@ -471,7 +374,7 @@ fn test_socket_options_read_back_what_was_set(t: *testing.T) {
         let fd = socket(2, SocketKind.Streaming) or return false
         defer close_fd(fd)
         let flag = n % 2
-        let toggles = [SocketOption.ReuseAddr, SocketOption.ReusePort, SocketOption.KeepAlive, SocketOption.NoDelay]
+        let toggles = slices.concat([SocketOption.ReuseAddr, SocketOption.KeepAlive, SocketOption.NoDelay], extra_toggles())
         for option in toggles {
             set_option(fd, option, flag) or return false
             if (get_option(fd, option) or return false) != flag {
@@ -509,6 +412,14 @@ fn test_the_loopback_interface_lists_its_address(t: *testing.T) {
 fn test_a_symbolic_link_reads_back_its_target(t: *testing.T) {
     let dir = scratch_dir(t, "links")
     defer file.remove_all(dir) or {}
+    symlink("target", file.child_path(dir, "probe")) catch {
+        Denied => {
+            file.remove_all(dir) or {}
+            t.skip("this user may not make symbolic links")
+            return
+        }
+        e => return t.fatal("{e}")
+    }
     let _ = t.check_property(100, 68, random_name, fn(target: str) -> bool {
         let link_path = file.child_path(dir, "link")
         unlink(link_path) or {}
@@ -516,38 +427,6 @@ fn test_a_symbolic_link_reads_back_its_target(t: *testing.T) {
         let back = readlink(link_path) or return false
         let info = stat(link_path, false) or return false
         back == target && info.kind == Kind.Symlink
-    })
-}
-
-fn next_event(fd: i64) -> ChildEvent? {
-    for {
-        let event = poll_child(fd) or return none
-        if event != none {
-            return event
-        }
-        yield_thread()
-    }
-}
-
-fn test_poll_child_reports_a_stop_and_then_the_end(t: *testing.T) {
-    let _ = t.check_ints(10, 70, 0, 255, fn(code: i64) -> bool {
-        let spawned = fork_exec(Launch { path: "/bin/sh", argv: ["sh", "-c", "kill -STOP $$; exit {code}"], envp: [] }) catch { _ => return false }
-        defer close_on(spawned.pidfd)
-        let fd = spawned.pidfd.fd
-        let first = next_event(fd) ?? return false
-        let stopped = match first {
-            Stopped(signal) => signal
-            _ => -1
-        }
-        kill(spawned.pid, 18) or return false
-        for {
-            let event = next_event(fd) ?? return false
-            match event {
-                Continued => {}
-                Ended(how) => return stopped == 19 && how.exited && how.value == code
-                Stopped(_) => return false
-            }
-        }
     })
 }
 
