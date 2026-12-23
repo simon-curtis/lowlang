@@ -1,5 +1,7 @@
+import std/io
 import std/sql
 import std/sql/driver
+import std/sync
 import std/sys
 
 extern "sqlite3" {
@@ -50,17 +52,18 @@ pub struct Config {
 
 /// The copyable state of an open database: the native handle, the file path and the cache of prepared statements.
 ///
-/// `close_on` closes it. Every copy refers to the same database, so a closed handle makes calls through any copy fail with `sql.Error.Closed`.
+/// `close_on` closes it. Every copy refers to the same database, so a closed handle makes calls through any copy fail with `sql.Error.Closed`. Green threads can share it. SQLite runs one of their calls at a time.
 pub struct DatabaseHandle {
     db: ptr
     path: str
-    open: bool
-    statements: [str: ptr]
+    guard: *io.Guard
+    lock: sync.Mutex
+    idle: [str: ptr]
 }
 
 /// An open SQLite database that closes itself when dropped.
 ///
-/// Calls block the calling OS thread. The database prepares each distinct text once and caches the statement until the database is closed.
+/// Calls block the calling OS thread. The database caches the prepared statement of each distinct text until the database is closed. A call that runs a text while another call runs the same text prepares its own statement.
 pub struct Database {
     /// The copyable `DatabaseHandle` for the database.
     pub handle: *DatabaseHandle
@@ -68,6 +71,9 @@ pub struct Database {
 }
 
 const transient = -1
+const result_ok: i32 = 0
+const result_row: i32 = 100
+const result_done: i32 = 101
 
 fn flags(c: Config) -> i32 {
     var f: i32 = 0x10040
@@ -96,16 +102,23 @@ fn failure(db: ptr, code: i32) -> sql.Error {
     sql.server_error("{sqlite3_extended_errcode(db)}", str(sqlite3_errmsg(db)))
 }
 
-fn check(h: *DatabaseHandle, code: i32) ! sql.Error {
-    if code != 0 {
-        fail failure(h.db, code)
-    }
+fn closed(h: *DatabaseHandle) -> bool {
+    using lease = io.enter(h.guard) or return true
+    false
 }
 
-fn live(h: *DatabaseHandle) ! sql.Error {
-    if !h.open {
+fn outcome(h: *DatabaseHandle, code: i32) -> i32 ! sql.Error {
+    if code == result_ok || code == result_row || code == result_done {
+        return code
+    }
+    if closed(h) {
         fail Closed
     }
+    fail failure(h.db, code)
+}
+
+fn enter(h: *DatabaseHandle) -> io.Lease ! sql.Error {
+    io.enter(h.guard) or fail Closed
 }
 
 fn open_handle(path: str, c: Config) -> *DatabaseHandle ! sql.Error {
@@ -120,7 +133,10 @@ fn open_handle(path: str, c: Config) -> *DatabaseHandle ! sql.Error {
         fail e
     }
     let _ = sqlite3_busy_timeout(db, i32(c.busy_timeout))
-    new(DatabaseHandle { db: db, path: path, open: true, statements: [:] })
+    let lock = sync.mutex()
+    let idle: [str: ptr] = [:]
+    let guard = io.guard(fn() { sqlite3_interrupt(db) }, fn() { release(db, idle) })
+    new(DatabaseHandle { db, path, guard, lock, idle })
 }
 
 /// Opens the database file at `path` using the settings in `c`.
@@ -141,17 +157,18 @@ pub fn close(d: Database) {
     close_on(d.handle)
 }
 
-/// Finalizes the cached statements and closes the database behind the handle. Closing a closed database has no effect.
-pub fn close_on(h: *DatabaseHandle) {
-    if !h.open {
-        return
-    }
-    for text, stmt in h.statements {
+fn release(db: ptr, idle: [str: ptr]) {
+    for _, stmt in idle {
         sqlite3_finalize(stmt)
     }
-    h.statements = [:]
-    let _ = sqlite3_close_v2(h.db)
-    h.open = false
+    let _ = sqlite3_close_v2(db)
+}
+
+/// Closes the database behind the handle. Closing a closed database has no effect.
+///
+/// It interrupts the calls that are running, and they fail with `sql.Error.Closed`. The database finalizes its cached statements and closes once the last of them has returned, so a row callback can close the database it reads from.
+pub fn close_on(h: *DatabaseHandle) {
+    io.retire(h.guard)
 }
 
 /// Runs the SQL script, which may hold several statements separated by `;`, without parameters and discards any rows.
@@ -162,20 +179,37 @@ pub fn exec(d: Database, script: str) ! sql.Error {
 }
 
 fn exec_on(h: *DatabaseHandle, script: str) ! sql.Error {
-    live(h)?
-    check(h, sqlite3_exec(h.db, cstr(script), null, null, null))?
+    using lease = enter(h)?
+    sync.lock(h.lock)
+    defer sync.unlock(h.lock)
+    let _ = outcome(h, sqlite3_exec(h.db, cstr(script), null, null, null))?
 }
 
-fn prepared(h: *DatabaseHandle, text: str) -> ptr ! sql.Error {
-    live(h)?
-    match h.statements[text] {
-        some(stmt) => return stmt
+fn borrow(h: *DatabaseHandle, text: str) -> ptr ! sql.Error {
+    sync.lock(h.lock)
+    defer sync.unlock(h.lock)
+    match h.idle[text] {
+        some(stmt) => {
+            h.idle.delete(text)
+            return stmt
+        }
         none => {}
     }
     var stmt: ptr = null
-    check(h, sqlite3_prepare_v2(h.db, cstr(text), -1, mut stmt, null))?
-    h.statements[text] = stmt
+    let _ = outcome(h, sqlite3_prepare_v2(h.db, cstr(text), -1, mut stmt, null))?
     stmt
+}
+
+fn give_back(h: *DatabaseHandle, text: str, stmt: ptr) {
+    sync.lock(h.lock)
+    defer sync.unlock(h.lock)
+    if h.idle[text] != none {
+        sqlite3_finalize(stmt)
+        return
+    }
+    let _ = sqlite3_reset(stmt)
+    let _ = sqlite3_clear_bindings(stmt)
+    h.idle[text] = stmt
 }
 
 fn bind_text(stmt: ptr, at: i32, s: str) -> i32 {
@@ -215,17 +249,24 @@ fn bind_value(stmt: ptr, at: i32, v: sql.Value) -> i32 {
     }
 }
 
-fn statement(h: *DatabaseHandle, text: str, values: sql.Value[]) -> ptr ! sql.Error {
-    let stmt = prepared(h, text)?
-    let _ = sqlite3_reset(stmt)
-    let _ = sqlite3_clear_bindings(stmt)
+fn bind_all(h: *DatabaseHandle, stmt: ptr, values: sql.Value[]) ! sql.Error {
     if i64(sqlite3_bind_parameter_count(stmt)) != values.len {
         fail Conversion
     }
+    sync.lock(h.lock)
+    defer sync.unlock(h.lock)
     for i, v in values {
-        check(h, bind_value(stmt, i32(i + 1), v))?
+        let _ = outcome(h, bind_value(stmt, i32(i + 1), v))?
     }
-    stmt
+}
+
+fn step(h: *DatabaseHandle, stmt: ptr) -> bool ! sql.Error {
+    if closed(h) {
+        fail Closed
+    }
+    sync.lock(h.lock)
+    defer sync.unlock(h.lock)
+    outcome(h, sqlite3_step(stmt))? == result_row
 }
 
 fn optional_text(p: ptr[u8]) -> str {
@@ -274,30 +315,30 @@ fn row(stmt: ptr, width: i64) -> sql.Value[] {
 }
 
 fn walk(h: *DatabaseHandle, text: str, values: sql.Value[], receive: fn(sql.Event) -> bool) ! sql.Error {
-    let stmt = statement(h, text, values)?
+    using lease = enter(h)?
+    let stmt = borrow(h, text)?
+    if stmt == null {
+        if values.len > 0 {
+            fail Conversion
+        }
+        let done = sql.Event.Done(0)
+        receive(done)
+        return
+    }
+    defer give_back(h, text, stmt)
+    bind_all(h, stmt, values)?
     let cols = columns(stmt)
     var found = 0
     if cols.len > 0 {
         let described = sql.Event.Columns(cols)
         if !receive(described) {
-            let _ = sqlite3_reset(stmt)
             return
         }
     }
-    for {
-        let code = sqlite3_step(stmt)
-        if code == 101 {
-            let _ = sqlite3_reset(stmt)
-            break
-        }
-        if code != 100 {
-            let _ = sqlite3_reset(stmt)
-            fail failure(h.db, code)
-        }
+    for step(h, stmt)? {
         let values_found = sql.Event.Row(row(stmt, cols.len))
         found += 1
         if !receive(values_found) {
-            let _ = sqlite3_reset(stmt)
             return
         }
     }
@@ -316,7 +357,7 @@ fn walk(h: *DatabaseHandle, text: str, values: sql.Value[], receive: fn(sql.Even
 /// - `sql.Error.Cancelled` when `cancel` interrupts it
 /// - `sql.Error.Server` for any other failure
 ///
-/// Rows hold `Null`, `Int`, `Float`, `Text` or `Bytes` values.
+/// Rows hold `Null`, `Int`, `Float`, `Text` or `Bytes` values. A `text` that holds no statement, such as an empty one or a comment, returns no columns and no rows.
 pub fn each(d: Database, text: str, values: sql.Value[], visit: fn(sql.Column[], sql.Value[]) -> bool) ! sql.Error {
     walk(d.handle, text, values, driver.rows(visit))?
 }
@@ -344,14 +385,14 @@ pub fn stream(d: Database, text: str, values: sql.Value[], receive: fn(sql.Event
 }
 
 fn execute_on(h: *DatabaseHandle, text: str, values: sql.Value[]) -> i64 ! sql.Error {
+    using lease = enter(h)?
     walk(h, text, values, driver.ignore_event)?
     sqlite3_changes64(h.db)
 }
 
 fn interrupt_on(h: *DatabaseHandle) {
-    if h.open {
-        sqlite3_interrupt(h.db)
-    }
+    using lease = enter(h) or return
+    sqlite3_interrupt(h.db)
 }
 
 /// Interrupts the statements running on the database with `sqlite3_interrupt`, from any green thread. Each statement fails with `sql.Error.Cancelled`, and the database stays usable. It does nothing when no statement runs or the database is closed.
@@ -372,9 +413,7 @@ pub fn execute(d: Database, text: str, values: sql.Value[]) -> i64 ! sql.Error {
 
 /// Returns the row id of the most recent successful `INSERT` on this database, or `0` when the database is closed.
 pub fn last_insert_id(d: Database) -> i64 {
-    if !d.handle.open {
-        return 0
-    }
+    using lease = enter(d.handle) or return 0
     sqlite3_last_insert_rowid(d.handle.db)
 }
 
@@ -402,7 +441,7 @@ pub fn rollback(d: Database) ! sql.Error {
 ///
 /// The copy runs in one step and retries every 10 milliseconds while the source or the target is locked. Returns `sql.Error.Closed` when the database is closed and `sql.Error.Server` or `sql.Error.Busy` when the target cannot be opened or the copy fails.
 pub fn backup(d: Database, path: str) ! sql.Error {
-    live(d.handle)?
+    using lease = enter(d.handle)?
     using target = open(path)?
     let copy = sqlite3_backup_init(target.handle.db, cstr("main"), d.handle.db, cstr("main"))
     if copy == null {

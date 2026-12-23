@@ -1,8 +1,14 @@
 import std/crypto
-import std/crypto/hash
 import std/crypto/x509
 import std/io
 import std/slices
+
+const ext_padding = 21
+const ext_pre_shared_key = 41
+const ext_early_data = 42
+const ext_cookie = 44
+const ext_key_share = 51
+const ext_encrypted_hello = 0xFE0D
 
 struct KeyShareEntry {
     group: i64
@@ -25,22 +31,30 @@ struct ClientHello {
     status_request: bool
 }
 
+/// Returns the host name of the `server_name` extension (RFC 6066 section 3), or the empty string without one.
+///
+/// Fails with `Invalid` for a second host name and for one with a byte that is not printable ASCII.
 fn host_name(exts: Extension[]) -> str ! io.Error {
     let raw = match find_extension(exts, 0) {
         some(found) => found
         none => return ""
     }
     let c = io.cursor(raw)
-    let list = io.cursor(io.take_prefixed(c, 2)?)
+    let list = io.cursor(filled(io.take_prefixed(c, 2)?)?)
     io.finish(c)?
+    var host: u8[] = []
     for io.left(list) > 0 {
         let kind = io.take_u8(list)?
-        let name = io.take_prefixed(list, 2)?
-        if kind == 0 {
-            return str(name)
+        let name = filled(io.take_prefixed(list, 2)?)?
+        if kind != 0 {
+            continue
         }
+        if host.len > 0 || name.any(fn(b) b <= 0x20 || b >= 0x7F) {
+            fail Invalid
+        }
+        host = name
     }
-    ""
+    str(host)
 }
 
 fn asks_for_status(exts: Extension[]) -> bool ! io.Error {
@@ -56,6 +70,14 @@ fn asks_for_status(exts: Extension[]) -> bool ! io.Error {
     kind == 1
 }
 
+/// Returns `list`, or fails with `Malformed` when it is empty and its extension wants an entry.
+fn filled(list: u8[]) -> u8[] ! io.Error {
+    if list.len == 0 {
+        fail Malformed
+    }
+    list
+}
+
 fn parse_client_hello(body: u8[]) -> ClientHello ! io.Error {
     let c = io.cursor(body)
     let hello_version = io.take_be16(c)?
@@ -64,12 +86,12 @@ fn parse_client_hello(body: u8[]) -> ClientHello ! io.Error {
     if session_id.len > 32 {
         fail Malformed
     }
-    let suites_raw = io.cursor(io.take_prefixed(c, 2)?)
+    let suites_raw = io.cursor(filled(io.take_prefixed(c, 2)?)?)
     var suites: i64[] = []
     for io.left(suites_raw) > 0 {
         suites.push(io.take_be16(suites_raw)?)
     }
-    let compressions = io.take_prefixed(c, 1)?
+    let compressions = filled(io.take_prefixed(c, 1)?)?
     var exts: Extension[] = []
     if io.left(c) > 0 {
         exts = extensions(c)?
@@ -79,7 +101,7 @@ fn parse_client_hello(body: u8[]) -> ClientHello ! io.Error {
     match find_extension(exts, 43) {
         some(raw) => {
             let vc = io.cursor(raw)
-            let list = io.cursor(io.take_prefixed(vc, 1)?)
+            let list = io.cursor(filled(io.take_prefixed(vc, 1)?)?)
             io.finish(vc)?
             for io.left(list) > 0 {
                 versions.push(io.take_be16(list)?)
@@ -106,6 +128,7 @@ fn parse_client_hello(body: u8[]) -> ClientHello ! io.Error {
         some(raw) => {
             let sc = io.cursor(raw)
             let list = io.cursor(io.take_prefixed(sc, 2)?)
+            io.finish(sc)?
             for io.left(list) > 0 {
                 let group = io.take_be16(list)?
                 shares.push(KeyShareEntry { group, key: io.take_prefixed(list, 2)? })
@@ -117,9 +140,10 @@ fn parse_client_hello(body: u8[]) -> ClientHello ! io.Error {
     match find_extension(exts, 16) {
         some(raw) => {
             let ac = io.cursor(raw)
-            let list = io.cursor(io.take_prefixed(ac, 2)?)
+            let list = io.cursor(filled(io.take_prefixed(ac, 2)?)?)
+            io.finish(ac)?
             for io.left(list) > 0 {
-                protocols.push(str(io.take_prefixed(list, 1)?))
+                protocols.push(str(filled(io.take_prefixed(list, 1)?)?))
             }
         }
         none => {}
@@ -130,6 +154,20 @@ fn parse_client_hello(body: u8[]) -> ClientHello ! io.Error {
         hello_version, random, session_id, suites, compressions, exts, versions, groups, shares, schemes, protocols,
         server_name, status_request,
     }
+}
+
+struct Greeting {
+    hello: ClientHello
+    raw: u8[]
+}
+
+fn read_client_hello(c: *Channel) -> Greeting ! io.Error {
+    let m = expect_message(c, 1)?
+    let hello = parse_client_hello(m.body) catch {
+        Invalid => fail abort(c, 47, Invalid)
+        _ => fail abort(c, 50, Malformed)
+    }
+    Greeting { hello, raw: m.raw }
 }
 
 fn server_hello(random: u8[], session_id: u8[], suite: Suite, group: i64, key: u8[], retry: bool) -> u8[] {
@@ -217,15 +255,17 @@ fn encrypted_extensions(c: *Channel, protocol: str) -> u8[] {
     handshake_message(8, body)
 }
 
-fn choose_protocol(offered: str[], supported: str[]) -> str {
+/// Returns the first protocol of `supported` that the client offers, or the empty string when either side names none.
+fn choose_protocol(c: *Channel, offered: str[], supported: str[]) -> str ! io.Error {
+    if offered.len == 0 || supported.len == 0 {
+        return ""
+    }
     for p in supported {
-        for o in offered {
-            if o == p {
-                return p
-            }
+        if slices.contains(offered, p) {
+            return p
         }
     }
-    ""
+    fail refuse(c, 120)
 }
 
 fn refuse(c: *Channel, description: i64) -> io.Error {
@@ -255,14 +295,14 @@ fn choose_version(config: Config, hello: ClientHello) -> i64 {
 /// - The cipher suite is the first in `config.cipher_suites` that the client also offers and that suits the key.
 /// - The group is the first in `config.groups` that the client supports. The server sends a HelloRetryRequest when the client sent no share for it.
 /// - The signature scheme must be one the client offers and the key allows. RSA keys sign with PSS in TLS 1.3.
-/// - The protocol is the first in `config.alpn` that the client also offers.
+/// - The protocol is the first in `config.alpn` that the client also offers. The server refuses a client whose offer holds none of them with a `no_application_protocol` alert (RFC 7301 section 3.2).
 ///
 /// The server does not request client certificates.
 ///
 /// Blocks the green thread until the handshake completes. Fails in these cases:
 ///
 /// - `Invalid` when the key or certificates are missing or the version range is unusable
-/// - `Unsupported` when no version, suite, group or scheme is shared
+/// - `Unsupported` when no version, suite, group, scheme or application protocol is shared
 /// - `Malformed` or `Invalid` for protocol violations
 ///
 /// A failed handshake does not close `s`. When it succeeds, closing or dropping the `Session` also closes `s`.
@@ -282,21 +322,23 @@ pub fn server_handle(s: io.Stream, config: Config) -> *SessionHandle ! io.Error 
         let _ = static_credentials(config)?
     }
     let c = channel(s)
-    let m = expect_message(c, 1)?
-    let hello = parse_client_hello(m.body) or fail abort(c, 50, Malformed)
+    c.serving = true
+    let greeting = read_client_hello(c)?
+    c.handshaking = true
+    let hello = greeting.hello
     let version = choose_version(config, hello)
-    if version < 0 {
-        fail refuse(c, 70)
-    }
     if slices.contains(hello.suites, 0x5600) && version < config.max_version {
         fail refuse(c, 86)
+    }
+    if version < 0 {
+        fail refuse(c, 70)
     }
     let resolved = present(c, config, hello)?
     c.version = version
     if version == 0x0303 {
-        return server12(c, resolved.config, resolved.key, hello, m.raw)
+        return server12(c, resolved.config, resolved.key, hello, greeting.raw)
     }
-    let done = server13(c, resolved.config, resolved.key, hello, m.raw)?
+    let done = server13(c, resolved.config, resolved.key, hello, greeting.raw)?
     session(c, done.protocol, done.group, done.suite, suite_code(done.suite), done.chain)
 }
 
@@ -366,8 +408,54 @@ fn require_protocol(c: *Channel, protocol: str) ! io.Error {
     }
 }
 
+/// Refuses a ClientHello that TLS 1.3 forbids (RFC 8446 sections 4.1.2, 4.2.8 and 9.2 and appendix D.5).
+fn check_hello13(c: *Channel, hello: ClientHello) ! io.Error {
+    if hello.hello_version == 0x0300 {
+        fail refuse(c, 70)
+    }
+    if hello.compressions.len != 1 || hello.compressions[0] != 0 {
+        fail refuse(c, 47)
+    }
+    for kind in [10, 13, 51] {
+        if find_extension(hello.exts, kind) == none {
+            fail refuse(c, 109)
+        }
+    }
+    for i, share in hello.shares {
+        if !slices.contains(hello.groups, share.group) || hello.shares[..i].any(fn(s) s.group == share.group) {
+            fail refuse(c, 47)
+        }
+    }
+}
+
+/// Returns the extensions of `hello` that a client must repeat after a HelloRetryRequest.
+fn repeated_extensions(hello: ClientHello) -> Extension[] {
+    let changeable = [ext_padding, ext_pre_shared_key, ext_early_data, ext_cookie, ext_key_share, ext_encrypted_hello]
+    hello.exts.filter(fn(e) { !slices.contains(changeable, e.kind) })
+}
+
+/// Reports whether `second` answers a HelloRetryRequest with the changes to `first` that RFC 8446 section 4.1.2 allows.
+fn repeats(first: ClientHello, second: ClientHello) -> bool {
+    let before = repeated_extensions(first)
+    let after = repeated_extensions(second)
+    if find_extension(second.exts, ext_early_data) != none || before.len != after.len {
+        return false
+    }
+    for i, e in before {
+        if e.kind != after[i].kind || !slices.equal(e.body, after[i].body) {
+            return false
+        }
+    }
+    first.hello_version == second.hello_version && slices.equal(first.random, second.random) &&
+        slices.equal(first.session_id, second.session_id) && slices.equal(first.suites, second.suites)
+}
+
 fn server13(c: *Channel, config: Config, key: x509.PrivateKey, first_hello: ClientHello, first: u8[]) -> Done13 ! io.Error {
+    check_hello13(c, first_hello)?
     check_quic_hello(c, first_hello)?
+    if find_extension(first_hello.exts, ext_early_data) != none {
+        c.skippable = early_data_limit
+    }
     var hello = first_hello
     var transcript = first
     let suite = match choose_suite(config.cipher_suites, hello.suites) {
@@ -383,6 +471,8 @@ fn server13(c: *Channel, config: Config, key: x509.PrivateKey, first_hello: Clie
     if group < 0 {
         fail refuse(c, 40)
     }
+    let protocol = choose_protocol(c, hello.protocols, config.alpn)?
+    require_protocol(c, protocol)?
     var share = share_of(hello, group)
     let offered = match share {
         some(_) => true
@@ -394,10 +484,15 @@ fn server13(c: *Channel, config: Config, key: x509.PrivateKey, first_hello: Clie
         io.append(mut transcript, retry)
         write_record(c, 22, retry)?
         write_record(c, 20, [1])?
-        let m = expect_message(c, 1)?
-        hello = parse_client_hello(m.body) or fail abort(c, 50, Malformed)
+        let second = read_client_hello(c)?
+        c.skippable = 0
+        hello = second.hello
+        check_hello13(c, hello)?
+        if !repeats(first_hello, hello) {
+            fail refuse(c, 47)
+        }
         check_quic_hello(c, hello)?
-        io.append(mut transcript, m.raw)
+        io.append(mut transcript, second.raw)
         share = share_of(hello, group)
     }
     let entry = match share {
@@ -405,12 +500,12 @@ fn server13(c: *Channel, config: Config, key: x509.PrivateKey, first_hello: Clie
         none => fail refuse(c, 47)
     }
     let exchanged = server_exchange(entry.group, entry.key) or fail refuse(c, 47)
-    let protocol = choose_protocol(hello.protocols, config.alpn)
-    require_protocol(c, protocol)?
     let reply = server_hello(crypto.random(32), hello.session_id, suite, entry.group, exchanged.public, false)
     io.append(mut transcript, reply)
     write_record(c, 22, reply)?
-    write_record(c, 20, [1])?
+    if offered {
+        write_record(c, 20, [1])?
+    }
     let k = schedule(suite, exchanged.secret, transcript)
     set_write_key(c, suite, k.server_handshake)?
     set_read_key(c, suite, k.client_handshake)?
@@ -436,11 +531,9 @@ fn server13(c: *Channel, config: Config, key: x509.PrivateKey, first_hello: Clie
     write_record(c, 22, flight)?
     let client_app = derive_secret(k, k.master, "c ap traffic", transcript)
     let server_app = derive_secret(k, k.master, "s ap traffic", transcript)
-    let client_fin = expect_message(c, 20)?
-    if !hash.equal(client_fin.body, finished_mac(k, k.client_handshake, transcript)) {
-        fail abort(c, 51, Invalid)
-    }
     set_write_key(c, suite, server_app)?
+    let client_fin = expect_message(c, 20)?
+    check_finished(c, client_fin, finished_mac(k, k.client_handshake, transcript))?
     set_read_key(c, suite, client_app)?
     let parameters = peer_parameters(c, hello.exts)?
     Done13 { protocol, group: entry.group, suite, chain: [], peer_parameters: parameters }

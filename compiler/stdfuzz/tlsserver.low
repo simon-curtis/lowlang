@@ -1,0 +1,394 @@
+import std/crypto
+import std/crypto/hash
+import std/crypto/x509
+import std/io
+import std/slices
+import std/tls
+
+fn server_config(p: *Peer) -> tls.Config {
+    let c = p.choice
+    let staples: u8[][] = if c.status { [[0x30, 0x01, 0x00]] } else { [] }
+    let certificates = [p.credential.certificate]
+    let base = tls.Config {
+        alpn: server_protocols()
+        groups: c.groups
+        cipher_suites: c.suites
+        min_version: c.oldest
+        max_version: c.newest
+    }
+    var out = base
+    if c.extra {
+        out.credentials = tls.CredentialSource {
+            choose: fn(info) -> tls.Credentials {
+                p.asked_name = info.server_name
+                tls.Credentials { certificates, key: p.credential.key, staples, protocol: "" }
+            }
+        }
+        return out
+    }
+    out.certificates = certificates
+    out.key = p.credential.key
+    out.staples = staples
+    out
+}
+
+fn offers_old(c: Choice) -> bool {
+    c.peer_old || !c.sentinel
+}
+
+fn send_client_hello(p: *Peer, groups: i64[], shares: tls.Extension[], cookie: u8[]?) {
+    let c = p.choice
+    var head: u8[] = [3, 3]
+    io.append(mut head, p.client_random)
+    io.put_prefixed(mut head, p.session_id, 1)
+    tls.put_u16_list(mut head, offered_codes(p))
+    io.append(mut head, [1, 0])
+    var exts = [
+        tls.Extension { kind: extension_name, body: server_name_body(tls_host) }
+        tls.Extension { kind: extension_groups, body: u16s(groups) }
+        tls.Extension { kind: extension_schemes, body: u16s(x509.signature_schemes()) }
+    ]
+    if !c.peer_old {
+        var listed: u8[] = []
+        io.put_prefixed(mut listed, if offers_old(c) { [3, 4, 3, 3] } else { [3, 4] }, 1)
+        exts.push(tls.Extension { kind: extension_versions, body: listed })
+        var entries: u8[] = []
+        for s in shares {
+            io.put_be16(mut entries, s.kind)
+            io.put_prefixed(mut entries, s.body, 2)
+        }
+        var share_body: u8[] = []
+        io.put_prefixed(mut share_body, entries, 2)
+        exts.push(tls.Extension { kind: extension_share, body: share_body })
+    }
+    if c.protocol > 0 {
+        exts.push(tls.Extension { kind: extension_protocols, body: name_list(peer_protocols(c.protocol)) })
+    }
+    if c.status {
+        exts.push(tls.Extension { kind: extension_status, body: [1, 0, 0, 0, 0] })
+    }
+    if offers_old(c) {
+        exts.push(tls.Extension { kind: extension_master, body: [] })
+        exts.push(tls.Extension { kind: extension_points, body: [1, 0] })
+        exts.push(tls.Extension { kind: extension_renegotiation, body: [0] })
+    }
+    match cookie {
+        some(body) => exts.push(tls.Extension { kind: 44, body })
+        none => {}
+    }
+    p.hello = emit_message(p, client_hello_kind, head, exts)
+    if p.hello.len >= 38 {
+        p.client_random = p.hello[6..38]
+    }
+    flush_flight(p)
+}
+
+fn offered_codes(p: *Peer) -> i64[] {
+    let codes = all_suites()
+    if p.choice.suite < codes.len {
+        return [codes[p.choice.suite]]
+    }
+    codes
+}
+
+fn offered_groups(p: *Peer) -> i64[] {
+    var out = [p.choice.group]
+    for g in all_groups() {
+        if g != p.choice.group {
+            out.push(g)
+        }
+    }
+    out
+}
+
+fn server_protocols() -> str[] {
+    ["h2", "http/1.1"]
+}
+
+fn server_should_accept(p: *Peer) -> bool {
+    let c = p.choice
+    p.version = if !c.peer_old && c.newest == tls.tls13 { tls.tls13 } else { tls.tls12 }
+    if p.version == tls.tls12 && (c.oldest != tls.tls12 || !offers_old(c)) {
+        return false
+    }
+    let offered = peer_protocols(c.protocol)
+    if offered.len > 0 && !offered.any(fn(name) slices.contains(server_protocols(), name)) {
+        return false
+    }
+    for code in suites_for(p.version, c.key) {
+        if slices.contains(offered_codes(p), code) && slices.contains(c.suites, code) {
+            return p.version == tls.tls13 || !slices.equal(c.groups, [tls.x25519_mlkem768])
+        }
+    }
+    false
+}
+
+fn start_client(p: *Peer) {
+    p.acceptable = server_should_accept(p)
+    p.client_random = crypto.random(32)
+    p.session_id = if p.choice.peer_old { [] } else { crypto.random(32) }
+    let share = new_share(p, p.choice.group)
+    let shares: tls.Extension[] = if p.choice.retry { [] } else { [tls.Extension { kind: share.group, body: share.public }] }
+    send_client_hello(p, offered_groups(p), shares, none)
+}
+
+fn new_share(p: *Peer, group: i64) -> tls.Share {
+    let share = tls.ephemeral_share(group) catch { _ => panic("tls: no share for a known group") }
+    p.share = share
+    share
+}
+
+fn answer_server(p: *Peer) {
+    if p.stopped {
+        return
+    }
+    match p.stage {
+        0 => answer_server_hello(p)
+        1 => answer_server_hello(p)
+        2 => finish_client12(p)
+        _ => {}
+    }
+}
+
+struct Selected {
+    random: u8[]
+    session_id: u8[]
+    code: i64
+    exts: tls.Extension[]
+}
+
+fn read_selected(raw: u8[]) -> Selected ! io.Error {
+    let c = io.cursor(raw[4..])
+    if io.take_be16(c)? != tls.tls12 {
+        fail Malformed
+    }
+    let random = io.take(c, 32)?
+    let session_id = io.take_prefixed(c, 1)?
+    let code = io.take_be16(c)?
+    if io.take_u8(c)? != 0 {
+        fail Malformed
+    }
+    let exts = tls.extensions(c)?
+    io.finish(c)?
+    Selected { random, session_id, code, exts }
+}
+
+fn answer_server_hello(p: *Peer) {
+    let raw = expect_from(p, server_hello_kind) ?? return
+    let selected = read_selected(raw) catch { _ => panic("tls: the server sent a malformed ServerHello") }
+    let offer = read_offer(p.hello) catch { _ => panic("tls: the server answered a malformed ClientHello") }
+    let old = tls.find_extension(selected.exts, extension_versions) == none
+    p.version = if old { tls.tls12 } else { tls.tls13 }
+    if p.version == tls.tls12 && p.choice.newest == tls.tls13 && slices.contains(offer.versions, tls.tls13) {
+        panic("tls: the server picked TLS 1.2 over TLS 1.3")
+    }
+    if offer.versions.len > 0 && !slices.contains(offer.versions, p.version) {
+        panic("tls: the server picked a version the client did not offer")
+    }
+    if !slices.contains(offer.suites, selected.code) {
+        panic("tls: the server picked a suite the client did not offer")
+    }
+    p.code = selected.code
+    p.suite = suite_of(p.code, p.version) ?? panic("tls: the server picked a suite of another version")
+    p.server_random = selected.random
+    if old {
+        io.append(mut p.transcript, raw)
+        read_flight12(p, selected, offer)
+        return
+    }
+    if !slices.equal(selected.session_id, offer.session_id) {
+        panic("tls: the server did not echo the session id")
+    }
+    let share = tls.find_extension(selected.exts, extension_share) ?? panic("tls: the server sent no key share")
+    p.group = io.be16(share, 0)
+    if hash.equal(selected.random, tls.retry_random()) {
+        retry_server(p, raw, offer)
+        return
+    }
+    if !slices.contains(share_groups(offer), p.group) {
+        panic("tls: the server picked a group without a share")
+    }
+    io.append(mut p.transcript, raw)
+    read_flight13(p, share[4..], offer)
+}
+
+fn share_groups(offer: Offered) -> i64[] {
+    var out: i64[] = []
+    for s in offer.shares {
+        out.push(s.kind)
+    }
+    out
+}
+
+fn retry_server(p: *Peer, raw: u8[], offer: Offered) {
+    if p.stage == 1 {
+        panic("tls: the server asked for a second retry")
+    }
+    if !slices.contains(offer.groups, p.group) || slices.contains(share_groups(offer), p.group) {
+        panic("tls: the server asked for a group it should not")
+    }
+    p.stage = 1
+    p.transcript = slices.concat(tls.message_hash(tls.suite_hash(p.suite), p.transcript), raw)
+    let share = new_share(p, p.group)
+    send_client_hello(p, offered_groups(p), [tls.Extension { kind: share.group, body: share.public }], none)
+}
+
+fn check_protocol(offer: Offered, exts: tls.Extension[]) {
+    let body = tls.find_extension(exts, extension_protocols) ?? return
+    let names = names_of(body) catch { _ => panic("tls: the server sent a malformed protocol") }
+    if names.len != 1 || !slices.contains(offer.protocols, names[0]) {
+        panic("tls: the server picked a protocol the client did not offer")
+    }
+}
+
+fn check_signature(p: *Peer, signed: u8[], content: u8[]) {
+    let rules = if p.version == tls.tls13 { x509.SignatureRules.Tls13 } else { x509.SignatureRules.Tls12 }
+    let certificate = x509.parse(p.credential.certificate) catch { _ => panic("tls: the test certificate does not parse") }
+    if !x509.verify_signature(certificate.public_key, io.be16(signed, 0), content, signed[4..], rules) {
+        panic("tls: the server signature does not verify")
+    }
+}
+
+fn read_flight13(p: *Peer, server_key: u8[], offer: Offered) {
+    p.stage = 3
+    let share = p.share ?? return
+    let secret: u8[]? = if share.group == p.group { some_secret(share, server_key) } else { none }
+    let shared = secret ?? {
+        give_up(p, "the server key share is unusable")
+        return
+    }
+    let k = tls.key_schedule(p.suite, "tls13 ", shared, p.transcript)
+    p.schedule = k
+    p.wire.reading = sealer13(p.suite, k.server_handshake)
+    let extended = take_message(p, encrypted_extensions_kind) ?? return
+    let exts = tls.extensions(io.cursor(extended[4..])) catch { _ => panic("tls: the server sent malformed extensions") }
+    check_protocol(offer, exts)
+    let _ = take_message(p, certificate_kind) ?? return
+    let content = tls.verify_content(k.hash, p.transcript, false)
+    let verify = take_message(p, certificate_verify_kind) ?? return
+    check_signature(p, verify[4..], content)
+    let expected = tls.finished_mac(k, k.server_handshake, p.transcript)
+    let fin = take_message(p, finished_kind) ?? return
+    if !slices.equal(fin[4..], expected) {
+        panic("tls: the server Finished does not match the transcript")
+    }
+    p.client_application = tls.derive_secret(k, k.master, "c ap traffic", p.transcript)
+    p.server_application = tls.derive_secret(k, k.master, "s ap traffic", p.transcript)
+    p.wire.writing = sealer13(p.suite, k.client_handshake)
+    let _ = emit_message(p, finished_kind, tls.finished_mac(k, k.client_handshake, p.transcript), none)
+    flush_flight(p)
+    p.wire.writing = sealer13(p.suite, p.client_application)
+    p.wire.reading = sealer13(p.suite, p.server_application)
+    p.complete = true
+}
+
+fn some_secret(share: tls.Share, public: u8[]) -> u8[]? {
+    let secret = tls.shared_secret(share, public) or return none
+    secret
+}
+
+fn read_flight12(p: *Peer, selected: Selected, offer: Offered) {
+    p.stage = 2
+    if p.choice.newest == tls.tls13 && !hash.equal(p.server_random[24..], tls.downgrade_sentinel(1)) {
+        panic("tls: the server did not mark a downgrade")
+    }
+    check_protocol(offer, selected.exts)
+    let _ = take_message(p, certificate_kind) ?? return
+    if tls.find_extension(selected.exts, extension_status) != none {
+        let _ = take_message(p, certificate_status_kind) ?? return
+    }
+    let exchange = take_message(p, server_exchange_kind) ?? return
+    let _ = take_message(p, server_done_kind) ?? return
+    let body = exchange[4..]
+    let params = body[..4 + i64(body[3])]
+    p.group = io.be16(body, 1)
+    if !slices.contains(offer.groups, p.group) {
+        panic("tls: the server picked a group the client did not offer")
+    }
+    check_signature(p, body[params.len..], slices.concat(slices.concat(p.client_random, p.server_random), params))
+    let share = new_share(p, p.group)
+    var key: u8[] = []
+    io.put_prefixed(mut key, share.public, 1)
+    let _ = emit_message(p, client_exchange_kind, key, none)
+    flush_flight(p)
+    let keys = derive_keys12(p, params[4..]) ?? panic("tls: the server sent an unusable key exchange")
+    io.append(mut p.wire.to_subject, plain_record(record_change_cipher, [1]))
+    p.wire.writing = sealer12(p.suite, keys.client_key, keys.client_iv)
+    let mac = tls.verify_data(tls.suite_hash(p.suite), p.master, "client finished", p.transcript)
+    let _ = emit_message(p, finished_kind, mac, none)
+    flush_flight(p)
+}
+
+fn finish_client12(p: *Peer) {
+    p.stage = 3
+    let share = p.share ?? return
+    if !await_change_cipher(p) {
+        return
+    }
+    let keys = tls.key_block12(p.suite, p.master, p.client_random, p.server_random)
+    p.wire.reading = sealer12(p.suite, keys.server_key, keys.server_iv)
+    let expected = tls.verify_data(tls.suite_hash(p.suite), p.master, "server finished", p.transcript)
+    let fin = take_message(p, finished_kind) ?? return
+    if !slices.equal(fin[4..], expected) {
+        panic("tls: the server Finished does not match the transcript")
+    }
+    p.complete = share.group == p.group
+}
+
+fn server_handshake(p: *Peer) -> *tls.SessionHandle? {
+    p.wire.respond = fn() { answer_server(p) }
+    start_client(p)
+    let h = attempt(fn() -> *tls.SessionHandle ! io.Error { tls.server_handle(wire_stream(p.wire), server_config(p)) }) ?? {
+        if p.acceptable && !p.changed {
+            panic("tls: the server refused an honest client")
+        }
+        return none
+    }
+    if p.broken {
+        panic("tls: the server accepted a broken handshake")
+    }
+    if !p.acceptable && !p.changed {
+        panic("tls: the server accepted a choice it does not support")
+    }
+    if p.version == tls.tls12 {
+        finish_client12(p)
+    }
+    if !p.complete {
+        panic("tls: the server finished before the client")
+    }
+    check_agreement(p, h)
+    if p.choice.extra && !p.changed && p.asked_name != tls_host {
+        panic("tls: the credential source saw another server name")
+    }
+    h
+}
+
+fn tls_server_target() -> Case {
+    let ring = new(Keyring { made: [:] })
+    Case {
+        name: "tls_server"
+        accepts: fn(data: u8[]) -> bool {
+            if data.len < choice_len {
+                return false
+            }
+            let p = new_peer(ring, read_choice(data), read_edits(data[choice_len..]))
+            let h = server_handshake(p) ?? return false
+            check_exchange(p, h)
+            true
+        }
+        seeds: fn() -> u8[][] {
+            [
+                [0, 0, 0, 0, 0]
+                [0x18, 0x2F, 2, 0, 1]
+                [0x44, 0x1F, 0, 0, 0]
+                [0x01, 0x2F, 2, 0, 3]
+                [0x80, 0x12, 1, 0, 2]
+                [0x24, 0x0F, 3, 0, 5]
+                [0xC8, 0x5F, 0x43, 0, 0x0C]
+                slices.concat(io.buffer(choice_len), edit_bytes(0, 13, 2, []))
+                slices.concat(io.buffer(choice_len), edit_bytes(1, 14, 0, [1]))
+            ]
+        }
+        tokens: edit_tokens()
+    }
+}

@@ -1,0 +1,286 @@
+import std/crypto/x509
+import std/io
+import std/testing
+
+/// A stream that reads fixed bytes and keeps what is written to it, with a channel over it.
+struct Fed {
+    stream: io.Stream
+    channel: *Channel
+    sent: *Buffered
+}
+
+struct Buffered {
+    bytes: u8[]
+}
+
+fn fed(input: u8[]) -> Fed {
+    let rest = new(Buffered { bytes: input })
+    let sent = new(Buffered { bytes: [] })
+    let stream = io.Stream {
+        read: fn(buf) {
+            let count = io.copy(buf, rest.bytes)
+            rest.bytes = rest.bytes[count..]
+            count
+        }
+        write: fn(data) {
+            io.append(mut sent.bytes, data)
+            data.len
+        }
+        close: fn() {}
+    }
+    Fed { stream, channel: channel(stream), sent }
+}
+
+fn plain(kind: i64, body: u8[]) -> u8[] {
+    var out: u8[] = [u8(kind), 3, 3]
+    io.put_prefixed(mut out, body, 2)
+    out
+}
+
+fn secret() -> u8[] {
+    bytes("a traffic secret of thirty-two b")
+}
+
+fn traffic_key() -> *Protection {
+    protection(Suite.Aes128Gcm, secret()) or panic("the secret gave no key")
+}
+
+/// Returns `records` as a TLS 1.3 peer protects them with `secret`, one record for each.
+fn sealed(records: Record[]) -> u8[] {
+    let f = fed([])
+    f.channel.version = tls13
+    f.channel.write_key = some(traffic_key())
+    var out: u8[] = []
+    for r in records {
+        seal_into(f.channel, mut out, r.kind, r.data)
+    }
+    out
+}
+
+/// A TLS 1.3 server channel that reads `input` with `secret`, during the handshake or after it.
+fn reading(input: u8[], handshaking: bool) -> Fed {
+    let f = fed(input)
+    f.channel.version = tls13
+    f.channel.serving = true
+    f.channel.handshaking = handshaking
+    f.channel.read_key = some(traffic_key())
+    f
+}
+
+fn established(f: Fed) -> *SessionHandle {
+    session(f.channel, "", group_x25519, Suite.Aes128Gcm, 0x1301, [])
+}
+
+fn joined(parts: u8[][]) -> u8[] {
+    var out: u8[] = []
+    for p in parts {
+        io.append(mut out, p)
+    }
+    out
+}
+
+fn data(text: str) -> Record {
+    Record { kind: 23, data: bytes(text) }
+}
+
+fn handshake(bytes: u8[]) -> Record {
+    Record { kind: 22, data: bytes }
+}
+
+struct Refusal {
+    input: u8[]
+    alert: u8
+}
+
+/// Each input a server refuses once the handshake is over, with the alert it answers (RFC 8446 sections 4.6.3, 5, 5.1, 5.4 and 6).
+fn refused_after_handshake() -> [str: Refusal] {
+    [
+        "plaintext close_notify": Refusal { input: joined([sealed([data("half")]), plain(21, [1, 0])]), alert: 10 },
+        "change_cipher_spec": Refusal { input: plain(20, [1]), alert: 10 },
+        "unknown content type": Refusal { input: plain(24, [1]), alert: 10 },
+        "SSLv2 hello": Refusal { input: [0x80, 0x2E, 1, 0, 2, 0, 0], alert: 10 },
+        "record of zeros": Refusal { input: sealed([Record { kind: 0, data: [0, 0] }]), alert: 10 },
+        "empty alert": Refusal { input: sealed([Record { kind: 21, data: [] }]), alert: 10 },
+        "empty handshake record": Refusal { input: sealed([handshake([])]), alert: 10 },
+        "short alert": Refusal { input: sealed([Record { kind: 21, data: [1] }]), alert: 50 },
+        "padding over the limit": Refusal { input: sealed([Record { kind: 0, data: io.buffer(16385) }]), alert: 22 },
+        "data inside a handshake message": Refusal { input: sealed([handshake([24, 0, 0]), data("x")]), alert: 10 },
+        "message after a key update": Refusal { input: sealed([handshake([24, 0, 0, 1, 0, 24])]), alert: 10 },
+        "key update with a bad value": Refusal { input: sealed([handshake([24, 0, 0, 1, 2])]), alert: 47 },
+        "key update with no value": Refusal { input: sealed([handshake([24, 0, 0, 0])]), alert: 50 },
+        "session ticket from a client": Refusal { input: sealed([handshake([4, 0, 0, 0])]), alert: 10 },
+    ]
+}
+
+fn test_a_server_refuses_what_tls13_forbids_after_the_handshake(t: *testing.T) {
+    let _ = t.table(refused_after_handshake(), fn(t, c) {
+        let f = reading(c.input, false)
+        let e = failure(fn() { let _ = io.read_all(stream_on(established(f)))? })
+        t.is_true(e != none && e != some(io.Error.Eof))
+        t.equal_slice(f.sent.bytes, plain(21, [2, c.alert]))
+    })
+}
+
+fn failure(work: fn() ! io.Error) -> io.Error? {
+    work() catch { e => return some(e) }
+    none
+}
+
+fn test_a_protected_close_notify_ends_a_session(t: *testing.T) {
+    let f = reading(sealed([data("whole"), Record { kind: 21, data: [1, 90] }, Record { kind: 21, data: [1, 0] }]), false)
+    let got = io.read_all(stream_on(established(f))) catch { e => return t.error("read failed: {e}") }
+    t.equal(str(got), "whole")
+}
+
+fn test_the_handshake_drops_only_a_change_cipher_spec_of_one(t: *testing.T) {
+    let finished = sealed([handshake([20, 0, 0, 0])])
+    let tolerated = reading(joined([plain(20, [1]), plain(20, [1]), finished]), true)
+    let r = read_record(tolerated.channel) catch { e => return t.error("read failed: {e}") }
+    t.equal(r.kind, 22)
+    let others: u8[][] = [[1, 1], [2]]
+    for body in others {
+        let f = reading(joined([plain(20, body), finished]), true)
+        t.is_true(failure(fn() { let _ = read_record(f.channel)? }) == some(io.Error.Malformed))
+    }
+}
+
+fn test_a_plaintext_alert_is_read_until_the_first_protected_record(t: *testing.T) {
+    let early = reading(plain(21, [2, 42]), true)
+    let r = read_record(early.channel) catch { e => return t.error("read failed: {e}") }
+    t.equal(r.kind, 21)
+    let late = reading(joined([sealed([handshake([11, 0, 0, 0])]), plain(21, [2, 42])]), true)
+    let _ = read_record(late.channel) catch { e => return t.error("read failed: {e}") }
+    t.is_true(failure(fn() { let _ = read_record(late.channel)? }) == some(io.Error.Malformed))
+}
+
+fn test_a_server_skips_early_data_within_the_limit(t: *testing.T) {
+    let garbage = plain(23, io.buffer(1000))
+    let first = sealed([handshake([20, 0, 0, 0])])
+    let f = reading(joined([garbage, garbage, first, garbage]), true)
+    f.channel.skippable = early_data_limit
+    let r = read_record(f.channel) catch { e => return t.error("read failed: {e}") }
+    t.equal(r.kind, 22)
+    t.is_true(failure(fn() { let _ = read_record(f.channel)? }) == some(io.Error.Invalid))
+    let over = reading(joined([garbage, garbage, first]), true)
+    over.channel.skippable = 1500
+    t.is_true(failure(fn() { let _ = read_record(over.channel)? }) == some(io.Error.Invalid))
+}
+
+fn test_a_new_read_key_refuses_a_message_begun_under_the_old_one(t: *testing.T) {
+    let f = fed([])
+    f.channel.pending = [8]
+    t.is_true(failure(fn() { set_read_key(f.channel, Suite.Aes128Gcm, secret())? }) == some(io.Error.Malformed))
+}
+
+fn test_a_key_update_changes_the_read_key(t: *testing.T) {
+    let old = traffic_key()
+    let next = fed([])
+    next.channel.version = tls13
+    next.channel.write_key = some(updated(old) or return t.error("the key did not update"))
+    var after: u8[] = []
+    seal_into(next.channel, mut after, 23, bytes("after"))
+    let f = reading(joined([sealed([handshake([24, 0, 0, 1, 0])]), after]), false)
+    let buf = io.buffer(64)
+    let n = read_on(established(f), buf) catch { e => return t.error("read failed: {e}") }
+    t.equal(str(buf[..n]), "after")
+}
+
+fn test_a_message_over_the_limit_is_refused_at_its_header(t: *testing.T) {
+    let f = reading(sealed([handshake([4, 0xFF, 0xFF, 0xFF])]), false)
+    t.is_true(failure(fn() { let _ = read_on(established(f), io.buffer(64))? }) == some(io.Error.TooLarge))
+}
+
+fn test_a_failed_session_does_not_write(t: *testing.T) {
+    let f = reading(sealed([handshake([99, 0, 0, 0])]), false)
+    let s = established(f)
+    t.is_true(failure(fn() { let _ = read_on(s, io.buffer(64))? }) == some(io.Error.Malformed))
+    t.is_true(failure(fn() { let _ = write_on(s, bytes("more"))? }) != none)
+}
+
+fn hello_of(suites: i64[], shares: Share[]) -> u8[] {
+    let config = Config { server_name: "localhost", min_version: tls13 }
+    client_hello(config, Offer { random: io.buffer(32), session_id: io.buffer(32), suites, groups: [group_x25519], parameters: none }, shares, [])
+}
+
+fn accepts_hello(kind: i64, body: u8[]) -> bool {
+    var hello: u8[] = [3, 3]
+    io.append(mut hello, io.buffer(32))
+    io.append(mut hello, [0, 0, 2, 0x13, 0x01, 1, 0])
+    var exts: u8[] = []
+    put_extension(mut exts, kind, body)
+    io.put_prefixed(mut hello, exts, 2)
+    let _ = parse_client_hello(hello) or return false
+    true
+}
+
+fn test_an_extension_with_bytes_after_its_list_is_malformed(t: *testing.T) {
+    t.equal(accepts_hello(51, [0, 5, 0, 0x1D, 0, 1, 7]), true)
+    t.equal(accepts_hello(51, [0, 5, 0, 0x1D, 0, 1, 7, 9]), false)
+    t.equal(accepts_hello(16, [0, 3, 2, 'h', '2']), true)
+    t.equal(accepts_hello(16, [0, 3, 2, 'h', '2', 9]), false)
+}
+
+fn last_alert(sent: u8[]) -> i64 {
+    if sent.len < 7 || sent[sent.len - 7] != 21 {
+        return -1
+    }
+    i64(sent[sent.len - 1])
+}
+
+fn test_a_server_that_changes_the_suite_after_a_retry_is_refused(t: *testing.T) {
+    let tape = new(Buffered { bytes: [] })
+    let sent = new(Buffered { bytes: [] })
+    let id = io.buffer(32)
+    var stage = 0
+    let answers = io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            if tape.bytes.len == 0 && stage < 2 {
+                io.copy(id, sent.bytes[5 + 4 + 2 + 32 + 1..])
+                let retry = stage == 0
+                let suite = if retry { Suite.Aes128Gcm } else { Suite.Aes256Gcm }
+                let random = if retry { retry_random() } else { io.buffer(32) }
+                let hello = server_hello(random, id, suite, group_p256, io.buffer(65), retry)
+                append_records(fed([]).channel, mut tape.bytes, 22, hello)
+                stage += 1
+            }
+            let n = io.copy(buf, tape.bytes)
+            tape.bytes = tape.bytes[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            io.append(mut sent.bytes, data)
+            data.len
+        }
+        close: fn() {}
+    }
+    let config = Config { verify: false, groups: [group_x25519, group_p256], min_version: tls13 }
+    let refused = client_refused(answers, config)
+    t.equal(refused, true)
+    t.equal(stage, 2)
+    t.equal(last_alert(sent.bytes), 47)
+}
+
+fn client_refused(s: io.Stream, config: Config) -> bool {
+    let _ = client_handle(s, config) catch {
+        Malformed => return true
+        _ => return false
+    }
+    false
+}
+
+fn test_a_client_that_changes_its_suite_after_a_retry_is_refused(t: *testing.T) {
+    let share = ephemeral_share(group_x25519) or return
+    let f = fed(joined([plain(22, hello_of([0x1301], [])), plain(22, hello_of([0x1302], [share]))]))
+    let config = Config { certificates: [[0]], key: x509.PrivateKey.Ed25519(io.buffer(32)) }
+    let kind = server_failure(f.stream, config)
+    t.equal(kind, "unsupported")
+    t.equal(last_alert(f.sent.bytes), 47)
+}
+
+fn server_failure(s: io.Stream, config: Config) -> str {
+    let _ = server_handle(s, config) catch {
+        Unsupported => return "unsupported"
+        _ => return "another error"
+    }
+    "accepted"
+}

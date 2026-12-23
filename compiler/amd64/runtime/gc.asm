@@ -22,6 +22,8 @@ rt_gc_mode:
 	.zero 8
 rt_gc_trace:
 	.zero 8
+rt_gc_sites:
+	.zero 4*(1<<SITE_SHIFT)
 rt_gc_count:
 	.zero 8
 rt_gc_ticks:
@@ -82,6 +84,9 @@ rt_gc_env:
 	cmp eax, 101
 	mov edx, GC_EVERY
 	cmove ecx, edx
+	cmp eax, 112
+	mov edx, GC_POLL
+	cmove ecx, edx
 	mov byte ptr [rip+rt_gc_mode], cl
 	ret
 
@@ -100,7 +105,7 @@ rt_gc_set_threshold:
 	cmp rax, rcx
 	cmovb rax, rcx
 4:
-	mov rcx, 524288
+	mov ecx, MIN_THRESHOLD
 	cmp rax, rcx
 	cmovb rax, rcx
 	movzx ecx, byte ptr [rip+rt_gc_mode]
@@ -115,7 +120,7 @@ rt_gc_set_threshold:
 	jmp 2f
 3:
 	cmp ecx, GC_EVERY
-	jne 2f
+	jb 2f
 	xor eax, eax
 2:
 	mov [rip+rt_gc_threshold], rax
@@ -149,6 +154,55 @@ rt_gc_stamp:
 	pop rdx
 	pop rcx
 	pop rax
+	ret
+
+rt_poll_arm:
+	TLS_GET rcx, TLS_M
+	mov rcx, [rcx+M_FLAG]
+	cmp byte ptr [rip+rt_gc_mode], GC_POLL
+	sete byte ptr [rcx]
+	ret
+
+rt_site_due:
+	TLS_GET rax, TLS_G
+	mov rdi, [rax+G_PC]
+rt_site_due_at:
+	imul rdi, rdi, -1640531535
+	shl rdi, 32
+	shr rdi, 64-SITE_SHIFT
+	lea rdx, [rip+rt_gc_sites]
+	mov ecx, [rdx+4*rdi]
+	inc dword ptr [rdx+4*rdi]
+	xor eax, eax
+	cmp ecx, SITE_SURE
+	jb 1f
+	lea edx, [rcx-1]
+	test edx, ecx
+	jnz 2f
+1:
+	inc eax
+2:
+	ret
+
+rt_gc_at_site:
+	call rt_site_due_at
+	test eax, eax
+	jz 1f
+	call rt_heap_acquire
+	call rt_gc
+	mov qword ptr [rip+rt_heap_lock], 0
+	mov eax, 1
+1:
+	ret
+
+rt_gc_for_alloc:
+	cmp byte ptr [rip+rt_gc_mode], GC_POLL
+	jne rt_gc
+	cmp qword ptr [rip+rt_alloc_since], MIN_THRESHOLD
+	jae rt_gc
+	call rt_site_due
+	test eax, eax
+	jnz rt_gc
 	ret
 
 rt_gc_stats_collect:

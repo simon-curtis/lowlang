@@ -1,0 +1,171 @@
+import std/header
+import std/http/hpack
+import std/http/huffman
+import std/slices
+import std/text
+
+const hpack_section_limit = 1 << 20
+
+struct Replay {
+    limit: i64
+    decoder: *hpack.Decoder
+    entries: header.Header[]
+}
+
+fn hpack_limit(choice: u8) -> i64 {
+    match choice & 7 {
+        0 => 0
+        1 => 32
+        2 => 64
+        3 => 100
+        4 => 256
+        5 => 1024
+        6 => 4096
+        _ => 65536
+    }
+}
+
+fn headers_size(fields: header.Header[]) -> i64 {
+    var size = 0
+    for h in fields {
+        size += 32 + h.name.len + h.value.len
+    }
+    size
+}
+
+fn same_headers(a: header.Header[], b: header.Header[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i, h in a {
+        if h.name != b[i].name || h.value != b[i].value {
+            return false
+        }
+    }
+    true
+}
+
+fn put_coded(mut out: u8[], s: str) {
+    huffman.put_integer(mut out, 0x80, 7, huffman.encoded_size(s))
+    huffman.encode(mut out, s)
+}
+
+fn indexed_literals(fields: header.Header[]) -> u8[] {
+    var out: u8[] = []
+    for h in fields {
+        out.push(0x40)
+        put_coded(mut out, h.name)
+        put_coded(mut out, h.value)
+    }
+    out
+}
+
+fn announced_size(block: u8[], current: i64) -> i64 {
+    var size = current
+    var at = 0
+    for at < block.len && block[at] & 0xE0 == 0x20 {
+        size = huffman.read_integer(block, mut at, 5, 5) or return size
+    }
+    size
+}
+
+fn check_table(decoder: *hpack.Decoder, limit: i64) {
+    let size = hpack.table_size(decoder)
+    if size > limit {
+        panic("hpack: the dynamic table is larger than its limit")
+    }
+    if size != headers_size(hpack.table_entries(decoder)) {
+        panic("hpack: the table size is not the sum of its entries")
+    }
+}
+
+fn check_encoder(fields: header.Header[]) {
+    let block = hpack.encode(hpack.encoder(), fields)
+    let decoder = hpack.decoder(0)
+    let again = hpack.decode(decoder, block) catch { _ => panic("hpack: an encoded block does not decode") }
+    var lowered: header.Header[] = []
+    for h in fields {
+        lowered.push(header.Header { name: text.lower(h.name), value: h.value })
+    }
+    if !same_headers(again, lowered) {
+        panic("hpack: an encoded block decodes to other fields")
+    }
+}
+
+fn check_replay(r: *Replay, fields: header.Header[]) {
+    let again = hpack.decode(r.decoder, indexed_literals(fields)) catch { _ => panic("hpack: indexed literals do not decode") }
+    if !same_headers(again, fields) {
+        panic("hpack: indexed literals decode to other fields")
+    }
+    for h in fields {
+        r.entries = slices.concat([h], r.entries)
+        for headers_size(r.entries) > r.limit {
+            r.entries = r.entries[..r.entries.len - 1]
+        }
+    }
+    if !same_headers(hpack.table_entries(r.decoder), r.entries) {
+        panic("hpack: the table holds other entries than the literals inserted")
+    }
+}
+
+fn hpack_target() -> Case {
+    Case {
+        name: "hpack"
+        accepts: fn(data: u8[]) -> bool {
+            if data.len == 0 {
+                return false
+            }
+            let limit = hpack_limit(data[0])
+            let decoder = hpack.decoder(limit)
+            let replay = new(Replay { limit, decoder: hpack.decoder(limit), entries: [] })
+            var announced = limit
+            var at = 1
+            for at < data.len {
+                let ends = at + 1 + i64(data[at])
+                let end = if ends < data.len { ends } else { data.len }
+                let block = data[at + 1..end]
+                let fields = hpack.decode(decoder, block) catch { _ => return false }
+                announced = announced_size(block, announced)
+                if headers_size(fields) > hpack_section_limit {
+                    panic("hpack: the fields are larger than the section limit")
+                }
+                check_table(decoder, announced)
+                check_encoder(fields)
+                check_replay(replay, fields)
+                at = end
+            }
+            true
+        }
+        seeds: hpack_seeds
+    }
+}
+
+fn hpack_blocks(choice: u8, blocks: u8[][]) -> u8[] {
+    var out = [choice]
+    for block in blocks {
+        out.push(u8(block.len))
+        for byte in block {
+            out.push(byte)
+        }
+    }
+    out
+}
+
+fn hpack_seeds() -> u8[][] {
+    let first = [
+        header.Header { name: ":method", value: "GET" }
+        header.Header { name: ":path", value: "/orders" }
+        header.Header { name: ":authority", value: "www.example.com" }
+    ]
+    let second = [
+        header.Header { name: "cache-control", value: "no-cache" }
+        header.Header { name: "custom-key", value: "custom-value" }
+    ]
+    let plain = hpack.encoder()
+    [
+        hpack_blocks(6, [hpack.encode(plain, first), hpack.encode(plain, second)])
+        hpack_blocks(6, [indexed_literals(first), indexed_literals(second), [0xBE, 0xBF, 0xC2]])
+        hpack_blocks(3, [indexed_literals(first), [0x20, 0x3F, 0x45], indexed_literals(second), [0xBE]])
+        hpack_blocks(6, [[0x82, 0x86, 0x84, 0x41, 0x0F, 'w', 'w', 'w', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 'c', 'o', 'm'], [0x82, 0x86, 0x84, 0xBE, 0x58, 0x08, 'n', 'o', '-', 'c', 'a', 'c', 'h', 'e'], [0x10, 0x01, 'x', 0x01, 'y']])
+    ]
+}

@@ -1,9 +1,16 @@
 import std/header
 import std/http/huffman
 import std/io
+import std/slices
 import std/text
 
-struct Hpack {
+const max_section_size = 1 << 20
+const integer_tail = 5
+
+/// An HPACK decoder (RFC 7541). It holds the dynamic table that the header blocks of one connection build up.
+///
+/// A decoder does no I/O and is not safe for concurrent use. After any failure of `decode` its table can differ from the table of the peer, so the caller must close the connection and must not use the decoder again.
+pub struct Decoder {
     statics: header.Header[]
     table: header.Header[]
     size: i64
@@ -11,22 +18,36 @@ struct Hpack {
     limit: i64
 }
 
-fn new_hpack(limit: i64) -> *Hpack {
-    new(Hpack { statics: static_table(), table: [], size: 0, max: limit, limit })
+/// Returns a decoder with an empty dynamic table.
+///
+/// `limit` is the largest dynamic table size the peer's encoder may set. It is the value that `SETTINGS_HEADER_TABLE_SIZE` advertises, and the size the table starts with. `decoder` treats a negative `limit` as 0.
+pub fn decoder(limit: i64) -> *Decoder {
+    let bound = if limit < 0 { 0 } else { limit }
+    new(Decoder { statics: static_table(), table: [], size: 0, max: bound, limit: bound })
+}
+
+/// Returns the size of the dynamic table in bytes. Each entry counts its name length, its value length and 32.
+pub fn table_size(t: *Decoder) -> i64 {
+    t.size
+}
+
+/// Returns the entries in the dynamic table, newest first.
+pub fn table_entries(t: *Decoder) -> header.Header[] {
+    slices.clone(t.table)
 }
 
 fn entry_size(h: header.Header) -> i64 {
     32 + h.name.len + h.value.len
 }
 
-fn evict(t: *Hpack) {
+fn evict(t: *Decoder) {
     for t.size > t.max && t.table.len > 0 {
         t.size -= entry_size(t.table[t.table.len - 1])
         t.table = t.table[..t.table.len - 1]
     }
 }
 
-fn insert(t: *Hpack, h: header.Header) {
+fn insert(t: *Decoder, h: header.Header) {
     let size = entry_size(h)
     if size > t.max {
         t.table = []
@@ -42,7 +63,7 @@ fn insert(t: *Hpack, h: header.Header) {
     evict(t)
 }
 
-fn lookup(t: *Hpack, index: i64) -> header.Header ! io.Error {
+fn lookup(t: *Decoder, index: i64) -> header.Header ! io.Error {
     if index >= 1 && index <= t.statics.len {
         return t.statics[index - 1]
     }
@@ -54,7 +75,7 @@ fn lookup(t: *Hpack, index: i64) -> header.Header ! io.Error {
 }
 
 fn read_int(b: u8[], mut at: i64, prefix: i64) -> i64 ! io.Error {
-    huffman.read_integer(b, mut at, prefix, 5) catch {
+    huffman.read_integer(b, mut at, prefix, integer_tail) catch {
         _ => fail Malformed
     }
 }
@@ -76,7 +97,16 @@ fn read_string(b: u8[], mut at: i64) -> str ! io.Error {
     str(raw)
 }
 
-fn decode(t: *Hpack, block: u8[]) -> header.Header[] ! io.Error {
+/// Decodes one complete header block, the joined fragments of a HEADERS frame and its CONTINUATION frames, and returns its fields in order.
+///
+/// It applies the block's insertions and size updates to the dynamic table. It fails with `TooLarge` when the fields measure more than 1 MiB, where each counts its name length, its value length and 32. It fails with `Malformed` in these cases:
+///
+/// - the block ends inside a field
+/// - an index names no entry
+/// - an integer has more than 5 bytes after its prefix
+/// - a Huffman coded string is invalid
+/// - a table size update is above the limit of the decoder or follows a field
+pub fn decode(t: *Decoder, block: u8[]) -> header.Header[] ! io.Error {
     var fields: header.Header[] = []
     var at = 0
     var size = 0
@@ -112,7 +142,7 @@ fn decode(t: *Hpack, block: u8[]) -> header.Header[] ! io.Error {
             fields.push(h)
         }
         size += entry_size(fields[fields.len - 1])
-        if size > 1 << 20 {
+        if size > max_section_size {
             fail TooLarge
         }
     }
@@ -124,13 +154,24 @@ fn encode_string(mut out: u8[], s: str) {
     text.append(mut out, s)
 }
 
-fn encode(statics: header.Header[], fields: header.Header[]) -> u8[] {
+/// An HPACK encoder (RFC 7541) that uses the static table and leaves the peer's dynamic table empty, so it keeps no state between blocks.
+pub struct Encoder {
+    statics: header.Header[]
+}
+
+/// Returns an encoder.
+pub fn encoder() -> Encoder {
+    Encoder { statics: static_table() }
+}
+
+/// Returns the header block of `fields`, with the names in lower case.
+pub fn encode(e: Encoder, fields: header.Header[]) -> u8[] {
     var out: u8[] = []
     for f in fields {
         let name = text.lower(f.name)
         var name_index = 0
         var full_index = 0
-        for i, s in statics {
+        for i, s in e.statics {
             if s.name == name {
                 if name_index == 0 {
                     name_index = i + 1
