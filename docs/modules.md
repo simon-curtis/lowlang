@@ -41,8 +41,27 @@ All three are `Unsupported` on Linux.
 
 | Area | Functions |
 | --- | --- |
-| Files | `open` with an `Open` mode, `stat`, `fstat`, `access`, `chmod`, `chown`, `set_times`, `unlink`, `rmdir`, `mkdir`, `rename`, `symlink`, `link`, `readlink`, `statfs`, `lock`, `seek`, `fsync`, `ftruncate`, `list_dir`, `random_bytes`, and `memory_file` and `seal`, which make an in-memory file and seal it against changes |
+| Files | `open` with an `Open` mode, `stat`, `fstat`, `access`, `chmod`, `chown`, `set_times`, `set_exact_times`, `unlink`, `rmdir`, `mkdir`, `rename`, `symlink`, `link`, `readlink`, `statfs`, `lock`, `seek`, `fsync`, `ftruncate`, `list_dir`, `random_bytes`, and `memory_file` and `seal`, which make an in-memory file and seal it against changes |
 | Processes | `fork_exec`, `reap`, `poll_child`, `kill`, `kill_group`, signal dispositions and handlers, identity, working directory, `arguments`, `environment`, `executable_path`, anonymous and executable memory, `map_fork_marker` (a page that reads 0 in a forked child) and `exit_process` |
+
+#### Links and times of a file
+
+`stat` and `fstat` return a `Stat`. `FileTime` holds `seconds` and `subsec_nanos`.
+
+| Field | What it holds |
+| --- | --- |
+| `links` | The number of names the file has. It is `-1` when the system does not tell, as for a pipe, socket or console on Windows, and `0` for an open file whose last name was removed. |
+| `accessed` and `modified` | Whole seconds since the Unix epoch, rounded toward negative infinity. |
+| `accessed_subsec_nanos` and `modified_subsec_nanos` | The nanoseconds after that second, from `0` to `999999999`, before 1970 too. They are multiples of 100 on Windows. |
+
+To compare two times, compare the seconds and then the nanoseconds.
+
+| Function | What it sets |
+| --- | --- |
+| `set_times` | Whole seconds, with the nanoseconds set to zero. |
+| `set_exact_times` | A `FileTime` for each time. It fails with `Invalid` when `subsec_nanos` is outside its range. |
+
+Both leave a time that is `none` as it is, and stamp a symbolic link itself when `follow` is `false`. On Windows both fail with `Invalid` for a time that is not after the start of 1601.
 
 ### Job control
 
@@ -174,7 +193,7 @@ Writes that do not open a file record nothing. These functions are examples:
 - `rename`
 - `mkdir`
 - `chmod`
-- `set_times`
+- `set_times` and `set_exact_times`
 
 ### Performance measurement
 
@@ -269,9 +288,9 @@ The separator and volume rules come from `std/filepath`. `copy` and `walk` also 
 `Info` also carries these fields:
 
 - `regular` and `link`
-- `accessed`
+- `accessed`, `accessed_subsec_nanos` and `modified_subsec_nanos`
 - `uid` and `gid`
-- `device` and `inode`
+- `device`, `inode` and `links`
 
 The module has these further functions:
 
