@@ -564,31 +564,72 @@ module.exports = grammar({
     match_block: $ => prec(1, seq('{', separated($, $.match_arm), '}')),
 
     match_arm: $ => seq(
-      field('pattern', choice($.pattern, $.test_pattern)),
+      field('pattern', $._arm_pattern),
+      repeat(seq('|', field('pattern', $._arm_pattern))),
       '=>',
       field('value', $._expression),
     ),
+
+    _arm_pattern: $ => choice($.pattern, $.test_pattern, $._arm_value),
+
+    _arm_value: $ => prec(1, choice(
+      $.integer,
+      $.float,
+      $.char,
+      $.string,
+      $.raw_string,
+      $.boolean,
+      $.parenthesized_expression,
+      $.unary_expression,
+      $.field_expression,
+      alias($.arm_expression, $.binary_expression),
+    )),
+
+    _arm_operand: $ => prec(1, choice(
+      $._arm_value,
+      $.identifier,
+      $.call_expression,
+      $.index_expression,
+    )),
+
+    arm_expression: $ => {
+      const table = [
+        [PREC.additive, choice('+', '-', '+%', '-%', '^')],
+        [PREC.multiplicative, choice('*', '*%', '/', '%', '&', '<<', '>>')],
+      ];
+      return choice(...table.map(([precedence, operator]) => prec.left(precedence, seq(
+        field('left', $._arm_operand),
+        field('operator', operator),
+        field('right', $._arm_operand),
+      ))));
+    },
 
     test_pattern: $ => {
       const table = [
         [PREC.compare, choice('==', '!=', '<', '<=', '>', '>=')],
         [PREC.coalesce, '??'],
-        [PREC.additive, choice('+', '-', '+%', '-%', '|', '^')],
+        [PREC.additive, choice('+', '-', '+%', '-%', '^')],
         [PREC.multiplicative, choice('*', '*%', '/', '%', '&', '<<', '>>')],
       ];
-      const opening = table.map(([precedence, operator]) => prec.left(precedence, seq(
+      const openers = [
+        [PREC.compare, choice('==', '!=', '<', '<=', '>', '>=')],
+        [PREC.coalesce, '??'],
+        [PREC.additive, choice('+', '+%', '-%', '^')],
+        [PREC.multiplicative, choice('*%', '/', '%', '&', '<<', '>>')],
+      ];
+      const opening = openers.map(([precedence, operator]) => prec.left(precedence, seq(
         field('operator', operator),
-        field('right', $._expression),
+        field('right', $._arm_operand),
       )));
       const extended = table.map(([precedence, operator]) => prec.left(precedence, seq(
         field('left', $.test_pattern),
         field('operator', operator),
-        field('right', $._expression),
+        field('right', $._arm_operand),
       )));
       const joined = [[PREC.or, '||'], [PREC.and, '&&']].map(([precedence, operator]) => prec.left(precedence, seq(
         field('left', $.test_pattern),
         field('operator', operator),
-        field('right', $.test_pattern),
+        field('right', choice($.test_pattern, $._arm_operand)),
       )));
       return choice(...opening, ...extended, ...joined);
     },
