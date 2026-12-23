@@ -9,7 +9,7 @@ import std/text
 pub struct Config {
     /// The host name the client sends as the SNI (RFC 6066) and verifies the certificate against. The client does not send an IP address as SNI. With the empty string, the default, the client sends no name. With `verify` on, it then accepts any certificate name.
     pub server_name: str = ""
-    /// The application protocols for ALPN (RFC 7301), such as `["h2", "http/1.1"]`. A client offers them and fails with `Malformed` when the server selects one not listed. A server selects the first of its own that the client offers, or none. Empty by default.
+    /// The application protocols for ALPN (RFC 7301), such as `["h2", "http/1.1"]`. A client offers them and fails with `Malformed` when the server selects one not listed. A server selects the first of its own that the client offers. It refuses a client that offers only others with a `no_application_protocol` alert, and selects none for a client that offers none. Empty by default, which selects none.
     pub alpn: str[] = []
     /// The trust anchors a client verifies the server chain against. When the list is empty, the default, the client uses the system roots from `x509.system_roots`.
     pub roots: x509.Certificate[] = []
@@ -108,6 +108,7 @@ pub struct SessionHandle {
 }
 
 fn session(c: *Channel, protocol: str, group: i64, suite: Suite, code: i64, peers: x509.Certificate[]) -> *SessionHandle {
+    c.handshaking = false
     new(SessionHandle {
         channel: c
         protocol
@@ -126,6 +127,9 @@ pub const tls12 = 0x0303
 
 /// The TLS 1.3 protocol version code, `0x0304`.
 pub const tls13 = 0x0304
+
+/// The alert that a TLS 1.3 peer sends before `close_notify` when it closes for a reason of its own (RFC 8446 section 6.1).
+const user_canceled = 90
 
 fn versions_valid(config: Config) -> bool {
     config.min_version >= 0x0303 && config.max_version <= 0x0304 && config.min_version <= config.max_version
@@ -169,18 +173,26 @@ pub fn verify_content(h: hash.Algorithm, transcript: u8[], client: bool) -> u8[]
 fn on_post_handshake(t: *SessionHandle, m: Message) ! io.Error {
     let c = t.channel
     if c.version == 0x0303 {
-        if m.kind == 0 || m.kind == 1 {
+        let renegotiation = if c.serving { 1 } else { 0 }
+        if m.kind == renegotiation {
             warn(c, 100)
             return
         }
         fail abort(c, 10, Malformed)
     }
-    if m.kind == 4 {
+    if m.kind == 4 && !c.serving {
         return
     }
-    if m.kind != 24 || m.body.len != 1 || m.body[0] > 1 {
-        fail Malformed
+    if m.kind != 24 {
+        fail abort(c, 10, Malformed)
     }
+    if m.body.len != 1 {
+        fail abort(c, 50, Malformed)
+    }
+    if m.body[0] > 1 {
+        fail abort(c, 47, Malformed)
+    }
+    end_on_message(c)?
     match c.read_key {
         some(key) => {
             c.read_key = updated(key)?
@@ -230,21 +242,28 @@ pub fn read_on(t: *SessionHandle, buf: u8[]) -> i64 ! io.Error {
         let r = read_record(c)?
         match r.kind {
             23 => {
+                if c.version == 0x0304 {
+                    end_on_message(c)?
+                }
                 t.buffered = r.data
             }
             22 => {
                 io.append(mut c.pending, r.data)
-                for c.pending.len >= 4 && c.pending.len >= 4 + io.be24(c.pending, 1) {
+                for holds_message(c)? {
                     let m = read_handshake(c)?
                     on_post_handshake(t, m)?
                 }
             }
             21 => {
-                if r.data.len >= 2 && r.data[1] == 0 {
+                if r.data.len != 2 {
+                    fail abort(c, 50, Malformed)
+                }
+                if r.data[1] == 0 {
                     t.done = true
                     return 0
                 }
-                if c.version == 0x0303 && r.data.len == 2 && r.data[0] == 1 {
+                let warning = if c.version == 0x0303 { r.data[0] == 1 } else { i64(r.data[1]) == user_canceled }
+                if warning {
                     continue
                 }
                 c.failed = true

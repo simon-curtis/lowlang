@@ -106,6 +106,13 @@ fn filetime(seconds: i64) -> u8[] {
     t
 }
 
+const delete_access: u32 = 1114112
+const rename_info_ex_class: i32 = 22
+const rename_replace = 1
+const rename_posix = 2
+const rename_ignore_readonly = 64
+const rename_name_offset = 20
+
 fn is_link_tag(tag: i64) -> bool {
     tag == 0xA000000C || tag == 0xA0000003
 }
@@ -286,7 +293,11 @@ pub fn rmdir(path: str) ! io.Error {
         fail win_error(code)
     }
     checked(SetFileAttributesW(__slice_ptr(name), a & ~attribute_readonly))?
-    checked(RemoveDirectoryW(__slice_ptr(name)))?
+    if RemoveDirectoryW(__slice_ptr(name)) == 0 {
+        let e = last_error()
+        SetFileAttributesW(__slice_ptr(name), a)
+        fail e
+    }
 }
 
 /// Creates the directory `path` with permission bits `mode`, filtered by the process umask.
@@ -294,11 +305,72 @@ pub fn mkdir(path: str, mode: i64) ! io.Error {
     checked(CreateDirectoryW(__slice_ptr(wide(path)), null))?
 }
 
-/// Renames the entry `from` to `to`, replacing an existing `to`.
-pub fn rename(from: str, to: str) ! io.Error {
+/// Returns the attributes of the entry at `path` itself, or `none` when there is none that can be read.
+fn entry_at(path: str) -> Stat? {
+    let h = open_handle(path, read_attributes, 3, backup_semantics | open_reparse_point) or return none
+    defer CloseHandle(h)
+    describe(h, false) or none
+}
+
+fn move(from: str, to: str, flags: u32) ! io.Error {
     let source = wide(from)
     let destination = wide(to)
-    checked(MoveFileExW(__slice_ptr(source), __slice_ptr(destination), 1))?
+    checked(MoveFileExW(__slice_ptr(source), __slice_ptr(destination), flags))?
+}
+
+/// Moves the directory `from`, described by `source`, to `to`. `MoveFileExW` replaces a file with a directory when it may replace, and never replaces a directory. So it may not, and `replace_empty` takes over for a directory at `to`.
+fn move_directory(from: str, source: Stat, to: str) ! io.Error {
+    move(from, to, 0) catch {
+        failure => {
+            let target = entry_at(to) ?? fail failure
+            if target.kind != Kind.Dir {
+                fail NotDir
+            }
+            if target.device == source.device && target.inode == source.inode {
+                fail failure
+            }
+            replace_empty(from, to)?
+        }
+    }
+}
+
+/// Moves the directory `from` onto the empty directory `to` in one step, as POSIX renames do. File systems without such a rename refuse it.
+fn replace_empty(from: str, to: str) ! io.Error {
+    let name = wide(to)
+    let size = 2 * wide_length(name, 0)
+    let info = io.buffer(rename_name_offset + name.len)
+    io.set_le32(info, 0, rename_replace | rename_posix | rename_ignore_readonly)
+    io.set_le32(info, 16, size)
+    for i in 0..size {
+        info[rename_name_offset + i] = name[i]
+    }
+    let h = open_handle(from, delete_access, 3, backup_semantics | open_reparse_point)?
+    defer CloseHandle(h)
+    checked(SetFileInformationByHandle(h, rename_info_ex_class, __slice_ptr(info), u32(info.len)))?
+}
+
+/// Renames the entry `from` to `to`, replacing an existing `to`.
+///
+/// A directory replaces only an empty directory. It fails with `NotDir` when `to` is anything else, and any other entry fails with `IsDir` when `to` is a directory. On Windows a directory replaces an empty directory only where the file system has POSIX renames, and the call fails and changes nothing elsewhere.
+pub fn rename(from: str, to: str) ! io.Error {
+    let source = entry_at(from)
+    match source {
+        some(entry) => {
+            if entry.kind == Kind.Dir {
+                move_directory(from, entry, to)?
+                return
+            }
+        }
+        none => {}
+    }
+    move(from, to, 1) catch {
+        failure => {
+            if source != none && (entry_at(to) ?? fail failure).kind == Kind.Dir {
+                fail IsDir
+            }
+            fail failure
+        }
+    }
 }
 
 fn parent_of(path: str) -> str {
@@ -436,12 +508,19 @@ pub fn lock(fd: i64, kind: LockKind) -> bool ! io.Error {
     fail win_error(code)
 }
 
+const error_seek_on_device = 132
+
 /// Moves the position of the descriptor `fd` by `offset` bytes relative to `from` and returns the new position.
+///
+/// Fails with `Os` on a pipe, a socket or a terminal, which have no position. The code is 29 on Linux and 132 on Windows.
 pub fn seek(fd: i64, offset: i64, from: Seek) -> i64 ! io.Error {
     let method: u32 = match from {
         FromStart => 0
         FromCurrent => 1
         FromEnd => 2
+    }
+    if GetFileType(handle(fd)) == file_type_pipe || is_terminal(fd) {
+        fail win_error(error_seek_on_device)
     }
     var position: i64 = 0
     checked(SetFilePointerEx(handle(fd), offset, mut position, method))?

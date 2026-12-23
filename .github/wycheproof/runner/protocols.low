@@ -1,0 +1,126 @@
+import std/crypto/bls12381
+import std/crypto/hpke
+import std/crypto/jose
+import std/crypto/pairing
+import std/json
+import std/slices
+
+const hpke_suite = "HPKE suite other than DHKEM(X25519) or MLKEM768-X25519 with HKDF-SHA256 and AES-256-GCM or ChaCha20-Poly1305"
+
+/// The KEM refuses a bad key before the AEAD of the suite takes part, so ChaCha20-Poly1305 stands in for it.
+fn stand_in() -> hpke.Suite {
+    hpke.Suite { kem: hpke.Kem.DhkemX25519, aead: hpke.AeadId.ChaCha20Poly1305 }
+}
+
+fn hpke_open(_: json.Value, test: json.Value) -> Outcome {
+    if !has_flag(test, "SmallOrderEnc") && !has_flag(test, "WrongLengthEnc") {
+        return Outcome.Skipped(hpke_suite)
+    }
+    hpke.setup_recipient(stand_in(), hex(test, "enc"), hex(test, "skRm"), hex(test, "info"), hpke.base()) or return Outcome.Refused
+    Outcome.Accepted
+}
+
+fn hpke_seal(_: json.Value, test: json.Value) -> Outcome {
+    if !has_flag(test, "ZeroSharedSecret") && !has_flag(test, "WrongLengthPublicKey") {
+        return Outcome.Skipped(hpke_suite)
+    }
+    hpke.setup_sender(stand_in(), hex(test, "pkRm"), hex(test, "info"), hpke.base()) or return Outcome.Refused
+    Outcome.Accepted
+}
+
+fn signature_algorithms() -> str[] {
+    slices.concat(jose.asymmetric_algorithms(), ["HS256", "HS384", "HS512"])
+}
+
+struct Exemption {
+    ids: i64[]
+    reason: str
+}
+
+/// Names why a vector cannot judge std, for the vectors that disagree with an RFC or need an algorithm that std leaves out.
+fn signature_exemption(group: json.Value, test: json.Value) -> str? {
+    if has(test, "jwe") {
+        return "JSON Web Encryption"
+    }
+    if has_flag(test, "MixedKeySet") || has_flag(test, "DuplicateKid") || json.text_of(group, "comment") == "jws_mixedSymmetryKeyset" {
+        return "key set that RFC 7517 allows and the vector calls ambiguous"
+    }
+    if json.text_of(test, "comment") == "rejectsKeyWithRocaVulnerability" {
+        return "detection of ROCA keys, which no RFC asks for"
+    }
+    if json.text_of(group, "type") != "JsonWebSignature" {
+        return none
+    }
+    let id = json.int_of(test, "tcId")
+    for exemption in [
+        Exemption { ids: [346, 350], reason: "PS384 token under a key whose alg is PS256, which RFC 7517 section 4.4 rules out" },
+        Exemption { ids: [347, 351], reason: "ES512, since std has no P-521" },
+        Exemption { ids: [349], reason: "key_ops is a string, which RFC 7517 section 4.3 makes an array" },
+        Exemption { ids: [367, 370], reason: "correct unpadded base64url with a correct MAC, marked invalid against RFC 7515 section 2" },
+        Exemption { ids: [372, 373], reason: "a ? inside base64url, marked valid against RFC 7515 section 2" },
+    ] {
+        if exemption.ids.contains(id) {
+            return exemption.reason
+        }
+    }
+    none
+}
+
+fn json_web_signature(group: json.Value, test: json.Value) -> Outcome {
+    match signature_exemption(group, test) {
+        some(reason) => return Outcome.Skipped(reason)
+        none => {}
+    }
+    let keys = jose.parse_jwks(bytes(json.stringify(json.field(group, "private"), 0))) or return Outcome.Refused
+    jose.verify_jws(json.text_of(test, "jws"), keys, signature_algorithms()) or return Outcome.Refused
+    Outcome.Accepted
+}
+
+struct Bls {
+    curve: *pairing.Curve
+    hasher: *bls12381.Hasher
+}
+
+fn bls() -> Bls {
+    let curve = pairing.bls12_381()
+    Bls { curve, hasher: bls12381.hasher(curve) }
+}
+
+fn bls_hash(group: json.Value, test: json.Value) -> Outcome {
+    let b = bls()
+    let point = bls12381.hash_to_g2(b.hasher, hex(test, "msg"), bytes(json.text_of(group, "dst")))
+    matches(bls12381.compress_g2(b.curve, point), hex(test, "expected"))
+}
+
+fn bls_verify(group: json.Value, test: json.Value) -> Outcome {
+    let key = hex(json.field(group, "publicKey"), "pk")
+    bls_check(json.text_of(group, "ciphersuite"), [key], [hex(test, "msg")], hex(test, "sig"))
+}
+
+fn hex_items(v: json.Value, name: str) -> u8[][] {
+    items(v, name).map(fn(item) hex(json.object_value([json.Member { name: "item", value: item }]), "item"))
+}
+
+fn bls_aggregate(group: json.Value, test: json.Value) -> Outcome {
+    bls_check(json.text_of(group, "ciphersuite"), hex_items(test, "pubkeys"), hex_items(test, "messages"), hex(test, "sig"))
+}
+
+/// Verifies one signature over a message for each key, as `CoreAggregateVerify` of draft-irtf-cfrg-bls-signature does with the points and pairings of std.
+fn bls_check(domain: str, keys: u8[][], messages: u8[][], signature: u8[]) -> Outcome {
+    if keys.len == 0 || keys.len != messages.len {
+        return Outcome.Refused
+    }
+    let b = bls()
+    let sealed = bls12381.decode_g2(b.curve, signature) or return Outcome.Refused
+    var left = [pairing.neg(b.curve, b.curve.g1)]
+    var right = [sealed]
+    for i, key in keys {
+        let point = bls12381.decode_g1(b.curve, key) or return Outcome.Refused
+        if pairing.is_infinity(point) {
+            return Outcome.Refused
+        }
+        left.push(point)
+        right.push(bls12381.hash_to_g2(b.hasher, messages[i], bytes(domain)))
+    }
+    accepts(pairing.check(b.curve, left, right))
+}

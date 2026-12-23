@@ -1,0 +1,161 @@
+import std/file
+import std/io
+import std/rand
+import std/slices
+import std/testing
+
+extern "c" {
+    fn c_strerror(code: i32) -> ptr[u8] = "strerror"
+    fn c_strlen(s: ptr[u8]) -> i64 = "strlen"
+}
+
+fn extra_name_pieces() -> str[] {
+    ["\n"]
+}
+
+fn extra_toggles() -> SocketOption[] {
+    [SocketOption.ReusePort]
+}
+
+fn reports_missing_program(path: str, name: str) -> bool {
+    let spawned = fork_exec(Launch { path, argv: [name], envp: [] }) catch { _ => return false }
+    let how = reap(spawned.pidfd.fd) catch { _ => return false }
+    close_on(spawned.pidfd)
+    spawned.failure == some(io.Error.NotFound) && how.exited && how.value == 127
+}
+
+fn child_output(path: str, argv: str[], envp: str[], dir: str) -> str {
+    let ends = pipe(false) or return "<pipe>"
+    let spawned = fork_exec(Launch { path, argv, envp, dir, stdout: ends.second }) catch {
+        _ => {
+            close_fd(ends.first)
+            close_fd(ends.second)
+            return "<spawn>"
+        }
+    }
+    close_fd(ends.second)
+    let out = read_all(ends.first)
+    close_fd(ends.first)
+    let how = reap(spawned.pidfd.fd) catch { _ => Reaped { exited: false, value: -1 } }
+    close_on(spawned.pidfd)
+    "{how.exited} {how.value} {str(out)}"
+}
+
+fn random_word(mut r: rand.Rng) -> str {
+    let pieces = ["a", "b", " ", "é", "'", "\"", "$", "x=y", "\\"]
+    var word = ""
+    for _ in 0..rand.between(mut r, 0, 5) {
+        word = "{word}{rand.pick(mut r, pieces) ?? "a"}"
+    }
+    word
+}
+
+fn test_a_child_receives_its_arguments_environment_and_directory(t: *testing.T) {
+    let dir = scratch_dir(t, "child")
+    defer file.remove_all(dir) or {}
+    let gen = fn(mut r: rand.Rng) -> str[] {
+        var words: str[] = []
+        for _ in 0..rand.between(mut r, 0, 4) {
+            words.push(random_word(mut r))
+        }
+        words
+    }
+    let _ = t.check_property(30, 57, gen, fn(words: str[]) -> bool {
+        let value = if words.len > 0 { words[0] } else { "" }
+        let script = "for a in \"$@\"; do printf '%s|' \"$a\"; done; printf '%s|' \"$V\"; pwd"
+        let got = child_output("/bin/sh", slices.concat(["sh", "-c", script, "sh"], words), ["V={value}"], dir)
+        var want = "true 0 "
+        for word in words {
+            want = "{want}{word}|"
+        }
+        got == "{want}{value}|{dir}\n"
+    })
+}
+
+fn c_message(code: i64) -> str {
+    let p = c_strerror(i32(code))
+    str(slices.clone(view(p, c_strlen(p))))
+}
+
+fn test_error_message_agrees_with_the_c_library(t: *testing.T) {
+    let _ = t.check_ints(400, 60, 1, 133, fn(code: i64) -> bool {
+        let want = c_message(code)
+        let unknown = want == "Unknown error {code}"
+        error_message(code) == want || unknown
+    })
+}
+
+fn random_settings(mut r: rand.Rng) -> u8[] {
+    var out: u8[] = []
+    for _ in 0..termios_size {
+        out.push(u8(rand.below(mut r, 256)))
+    }
+    out
+}
+
+fn test_raw_mode_is_raw_idempotent_and_keeps_other_bytes(t: *testing.T) {
+    let _ = t.check_property(500, 62, random_settings, fn(settings: u8[]) -> bool {
+        let raw = raw_mode(Termios { settings })
+        let twice = raw_mode(raw)
+        var kept = true
+        for i in 16..termios_size {
+            if i != control_chars + vmin && i != control_chars + vtime {
+                kept = kept && raw.settings[i] == settings[i]
+            }
+        }
+        let flags_only_cleared = (io.le32(raw.settings, input_flags) & ~io.le32(settings, input_flags)) == 0 && (io.le32(raw.settings, local_flags) & ~io.le32(settings, local_flags)) == 0 && (io.le32(raw.settings, output_flags) & ~io.le32(settings, output_flags)) == 0
+        let was_raw = io.le32(settings, local_flags) & 0x0A == 0
+        is_raw(raw) && slices.equal(twice.settings, raw.settings) && kept && flags_only_cleared && raw.settings[control_chars + vmin] == 1 && raw.settings[control_chars + vtime] == 0 && is_raw(Termios { settings }) == was_raw
+    })
+}
+
+fn test_a_pseudoterminal_keeps_the_size_and_mode_set_on_it(t: *testing.T) {
+    let _ = t.check_ints(30, 63, 1, 60000, fn(n: i64) -> bool {
+        let pty = open_pty() catch { _ => return true }
+        defer close_fd(pty.master)
+        defer close_fd(pty.slave)
+        let size = WindowSize { columns: 1 + n % 500, rows: 1 + n / 500 }
+        set_window_size(pty.master, size) or return false
+        let got = window_size(pty.slave) or return false
+        let before = termios(pty.slave) or return false
+        set_termios(pty.slave, raw_mode(before), n % 2 == 0) or return false
+        let after = termios(pty.slave) or return false
+        let pair = pipe(false) or return false
+        let piped = is_terminal(pair.first)
+        close_fd(pair.first)
+        close_fd(pair.second)
+        got.columns == size.columns && got.rows == size.rows && is_raw(after) && is_terminal(pty.slave) && !piped && text_index(pty.path, "/dev/pts/", 0) == 0
+    })
+}
+
+fn next_event(fd: i64) -> ChildEvent? {
+    for {
+        let event = poll_child(fd) or return none
+        if event != none {
+            return event
+        }
+        yield_thread()
+    }
+}
+
+fn test_poll_child_reports_a_stop_and_then_the_end(t: *testing.T) {
+    let _ = t.check_ints(10, 70, 0, 255, fn(code: i64) -> bool {
+        let spawned = fork_exec(Launch { path: "/bin/sh", argv: ["sh", "-c", "kill -STOP $$; exit {code}"], envp: [] }) catch { _ => return false }
+        defer close_on(spawned.pidfd)
+        let fd = spawned.pidfd.fd
+        let first = next_event(fd) ?? return false
+        let stopped = match first {
+            Stopped(signal) => signal
+            _ => -1
+        }
+        kill(spawned.pid, 18) or return false
+        for {
+            let event = next_event(fd) ?? return false
+            match event {
+                Continued => {}
+                Ended(how) => return stopped == 19 && how.exited && how.value == code
+                Stopped(_) => return false
+            }
+        }
+    })
+}

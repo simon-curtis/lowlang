@@ -93,6 +93,9 @@ rt_hex_digits:
 	MSG_BEGIN rt_msg_divzero
 	.ascii "integer divide by zero"
 	MSG_END
+	MSG_BEGIN rt_msg_unmarked
+	.ascii "the collector missed a reachable object"
+	MSG_END
 	MSG_BEGIN rt_msg_pins
 	.ascii "too many pins"
 	MSG_END
@@ -192,12 +195,6 @@ rt_gcw_ticket:
 	.zero 8
 rt_gcw_limit:
 	.zero 8
-rt_gcw_narrow:
-	.zero 8
-rt_gcw_takes:
-	.zero 8
-rt_gcw_depth:
-	.zero 8
 rt_gcw_joined:
 	.zero 8
 rt_gcw_gindex:
@@ -205,6 +202,10 @@ rt_gcw_gindex:
 rt_gcw_rindex:
 	.zero 8
 rt_gcw_sweep_next:
+	.zero 8
+rt_sweep_end:
+	.zero 8
+rt_sweep_words:
 	.zero 8
 rt_gcw_sweep_count:
 	.zero 8
@@ -370,6 +371,9 @@ rt_str_eq:
 
 	.globl rt_memmove
 rt_memmove:
+	cmp dword ptr [rip+rt_marking], 0
+	jne rt_memmove_marking
+rt_memmove_raw:
 	cmp rdx, 16
 	ja 5f
 	cmp rdx, 8
@@ -473,7 +477,7 @@ rt_memmove:
 	mov r11, rax
 	mov rsi, [rsp+16]
 	mov rdx, [rsp+8]
-	call rt_memmove
+	call rt_copy_new
 	mov rax, r11
 	add rsp, 24
 	pop r9
@@ -541,6 +545,9 @@ rt_heap_acquire:
 2:
 	cmp dword ptr [rip+rt_stop], 0
 	je 4f
+	TLS_GET rax, TLS_M
+	cmp qword ptr [rax+M_ROLE], 0
+	jne 4f
 	call rt_stop_here
 4:
 	pause
@@ -944,8 +951,8 @@ rt_clear_summaries:
 	mov rcx, [rip+rt_summary2]
 	lea rcx, [rcx+8*rdx]
 	mov r8, [rcx]
-	btr r8, rax
-	mov [rcx], r8
+	and eax, 63
+	lock btr qword ptr [rcx], rax
 1:
 	ret
 
@@ -1490,7 +1497,7 @@ rt_alloc_bump:
 	cmp qword ptr [rax+G_ALLOC_WATCH], 0
 	jne 9f
 	cmp byte ptr [rip+rt_gc_mode], GC_EVERY
-	jne 8f
+	jb 8f
 9:
 	lea rdi, [rdx-1]
 	jmp rt_alloc_large
@@ -1539,11 +1546,12 @@ rt_alloc_refill:
 11:
 	mov [rip+rt_alloc_since], rax
 10:
+	call rt_blacken_buffer
 	call rt_alloc_retire
 	mov rax, [rip+rt_alloc_since]
-	cmp rax, [rip+rt_gc_threshold]
+	cmp rax, [rip+rt_gc_trigger]
 	jb 1f
-	call rt_gc
+	call rt_gc_scheduled
 1:
 	mov rdi, REFILL_MIN
 	cmp r12, rdi
@@ -1614,6 +1622,7 @@ rt_alloc_refill:
 	add [rip+rt_alloc_since], r13
 	mov rdx, rax
 	mov [rbx+M_ALLOC_CUR], rdx
+	mov [rbx+M_ALLOC_START], rdx
 	mov qword ptr [rbx+M_ALLOC_SUMMARY], -1
 	lea rax, [rdx+8*r13]
 	mov [rbx+M_ALLOC_END], rax
@@ -1651,6 +1660,7 @@ rt_alloc_retire_all:
 	mov qword ptr [rbx+M_ALLOC_END], 0
 	mov qword ptr [rbx+M_ALLOC_HELD], 0
 	mov qword ptr [rbx+M_MEMO], 0
+	call rt_blacken_buffer
 	call rt_alloc_retire
 	jmp 1b
 2:
@@ -1667,10 +1677,10 @@ rt_alloc_body:
 	mov rax, [rip+rt_alloc_since]
 	add rax, rsi
 	mov [rip+rt_alloc_since], rax
-	cmp rax, [rip+rt_gc_threshold]
+	cmp rax, [rip+rt_gc_trigger]
 	jb 1f
 	push rsi
-	call rt_gc
+	call rt_gc_for_alloc
 	pop rsi
 1:
 	push rsi
@@ -1722,16 +1732,77 @@ rt_alloc_body:
 8:
 	mov [rax], rdx
 	shr rdx, 3
+	cmp dword ptr [rip+rt_marking], 0
+	je 9f
+	mov rcx, rax
+	sub rcx, [rip+rt_heap_start]
+	shr rcx, 3
+	mov r8, [rip+rt_mark_bits]
+	lock bts qword ptr [r8], rcx
+	add [rip+rt_black_words], rdx
+9:
 	lea rcx, [rdx-1]
 	add rax, 8
 	ret
 
 rt_zero_payload:
 	push rax
-	mov rdi, rax
-	mov rsi, rcx
+	push qword ptr [rax-8]
+	push rbx
+	push r12
+	or qword ptr [rax-8], 4
+	mov rbx, rax
+	lea r12, [rax+8*rcx]
+1:
+	mov rdi, rbx
+	add rbx, UNSTOPPED_BYTES
+	and rbx, -4096
+	cmp rbx, r12
+	cmova rbx, r12
+	mov rsi, rbx
+	sub rsi, rdi
+	shr rsi, 3
 	call rt_zero_range
+	call rt_stop_check
+	cmp rbx, r12
+	jb 1b
+	pop r12
+	pop rbx
+	pop rcx
 	pop rax
+	mov [rax-8], rcx
+	ret
+
+rt_copy_new:
+	cmp rdx, UNSTOPPED_BYTES
+	jbe rt_memmove_raw
+	push rbx
+	push r12
+	push r13
+	mov rbx, rdi
+	mov r12, rsi
+	mov r13, rdx
+1:
+	mov edx, UNSTOPPED_BYTES
+	cmp rdx, r13
+	cmova rdx, r13
+	mov rdi, rbx
+	mov rsi, r12
+	add rbx, rdx
+	add r12, rdx
+	sub r13, rdx
+	call rt_memmove_raw
+	call rt_stop_check
+	test r13, r13
+	jnz 1b
+	pop r13
+	pop r12
+	pop rbx
+	ret
+
+rt_stop_check:
+	cmp dword ptr [rip+rt_stop], 0
+	jne rt_stop_here
 	ret
 
 rt_find:
@@ -1820,6 +1891,8 @@ rt_find:
 	ret
 
 rt_mark:
+	cmp qword ptr [rip+rt_verifying], 0
+	jne rt_verify_marked
 	MARK_CANDIDATE 0
 	ret
 
@@ -1833,7 +1906,10 @@ rt_gc:
 	mov edi, TICK_ENTER
 	call rt_gc_stamp
 	TLS_GET rax, TLS_G
+	test rax, rax
+	jz 1f
 	mov [rax+G_SCANLO], rsp
+1:
 	call rt_world_stop
 	mov edi, TICK_STOPPED
 	call rt_gc_stamp
@@ -1841,13 +1917,7 @@ rt_gc:
 	call rt_region_hits_clear
 	call rt_mark_returning
 	call rt_gcw_start_mark
-	lea rdi, [rip+rt_pins]
-	mov rsi, [rip+rt_pin_count]
-	lea rsi, [rdi+8*rsi]
-	call rt_scan_range
-	lea rdi, [rip+rt_cells]
-	lea rsi, [rip+rt_cells_end]
-	call rt_scan_range
+	call rt_scan_statics
 	call rt_gcw_roots
 	cmp qword ptr [rip+rt_gcw_limit], 1
 	jbe 13f
@@ -1859,6 +1929,8 @@ rt_gc:
 	call rt_gcw_end_mark
 	mov edi, TICK_MARKED
 	call rt_gc_stamp
+	mov rax, [rip+rt_rq_count]
+	mov [rip+rt_reclaim_limit], rax
 	call rt_region_reclaim
 	call rt_region_pending_queue
 	call rt_sweep
@@ -1867,16 +1939,7 @@ rt_gc:
 	call rt_world_start
 	mov edi, TICK_RESUMED
 	call rt_gc_stamp
-	call rt_heap_trim
-	mov edi, TICK_RETURNED
-	call rt_gc_stamp
-	call rt_gcw_recruit
-	inc qword ptr [rip+rt_gc_count]
-	cmp byte ptr [rip+rt_gc_trace], 0
-	je 12f
-	call rt_gc_stats_collect
-	call rt_gc_trace_print
-12:
+	call rt_gc_report
 	pop rbp
 	pop r15
 	pop r14
@@ -1885,18 +1948,32 @@ rt_gc:
 	pop rbx
 	ret
 
-rt_gcw_start_mark:
+rt_gc_report:
+	call rt_heap_trim
+	mov edi, TICK_RETURNED
+	call rt_gc_stamp
+	inc qword ptr [rip+rt_gc_count]
+	cmp byte ptr [rip+rt_gc_trace], 0
+	je 12f
+	call rt_gc_stats_collect
+	call rt_gc_trace_print
+12:
+	ret
+
+rt_gcw_reset:
 	xor eax, eax
 	mov [rip+rt_gcw_gindex], rax
 	mov [rip+rt_gcw_rindex], rax
 	mov [rip+rt_gcw_lock], rax
 	mov [rip+rt_gcw_count], rax
-	mov [rip+rt_gcw_takes], rax
-	mov [rip+rt_gcw_depth], rax
 	mov [rip+rt_gcw_done], rax
 	mov [rip+rt_gcw_idle], rax
 	mov qword ptr [rip+rt_gcw_busy], 1
 	mov qword ptr [rip+rt_gcw_ticket], 1
+	ret
+
+rt_gcw_start_mark:
+	call rt_gcw_reset
 	mov eax, MAXW
 	mov rcx, [rip+rt_ncpu]
 	test rcx, rcx
@@ -1907,22 +1984,6 @@ rt_gcw_start_mark:
 	mov rcx, [rip+rt_nm]
 	cmp rax, rcx
 	cmova rax, rcx
-	mov rdx, [rip+rt_gcw_narrow]
-	test rdx, rdx
-	jz 2f
-	add rdx, rdx
-	cmp rdx, [rip+rt_live_words]
-	jbe 3f
-	mov ecx, 1
-	mov edx, 2
-	test byte ptr [rip+rt_gc_count], PROBE_MASK
-	cmovz rcx, rdx
-	cmp rax, rcx
-	cmova rax, rcx
-	jmp 2f
-3:
-	mov qword ptr [rip+rt_gcw_narrow], 0
-2:
 	mov ecx, 1
 	test rax, rax
 	cmovz rax, rcx
@@ -1956,42 +2017,6 @@ rt_mark_returning:
 	lock bts qword ptr [r9], rdx
 	jmp 1b
 2:
-	ret
-
-rt_gcw_recruit:
-	cmp qword ptr [rip+rt_live_words], RECRUIT_MIN
-	jb 3f
-	cmp qword ptr [rip+rt_gcw_limit], 1
-	jbe 4f
-	cmp qword ptr [rip+rt_gcw_takes], 0
-	je 3f
-	jmp 5f
-4:
-	cmp qword ptr [rip+rt_gcw_depth], RECRUIT_DEPTH
-	jb 3f
-5:
-	mov rax, [rip+rt_ncpu]
-	cmp rax, 1
-	jbe 3f
-	push rbx
-	mov ebx, MAXW
-	cmp rbx, rax
-	cmova rbx, rax
-1:
-	lea rdi, [rip+rt_sched_lock]
-	call rt_spin_lock
-	call rt_m_awake
-	cmp rdx, rbx
-	jae 2f
-	cmp rcx, MAXM
-	jae 2f
-	call rt_newm
-	jmp 1b
-2:
-	lea rdi, [rip+rt_sched_lock]
-	call rt_spin_unlock
-	pop rbx
-3:
 	ret
 
 rt_gcw_publish:
@@ -2057,17 +2082,6 @@ rt_gcw_end_mark:
 	jmp 1b
 2:
 	mov [rip+rt_live_words], rax
-	cmp qword ptr [rip+rt_gcw_limit], 1
-	jbe 4f
-	cmp qword ptr [rip+rt_gcw_takes], 0
-	jne 3f
-	cmp rax, RECRUIT_MIN
-	jb 4f
-	mov [rip+rt_gcw_narrow], rax
-	ret
-3:
-	mov qword ptr [rip+rt_gcw_narrow], 0
-4:
 	ret
 
 rt_gcw_enter:
@@ -2149,7 +2163,6 @@ rt_gcw_lock_acquire:
 	ret
 
 rt_gcw_take_locked:
-	inc qword ptr [rip+rt_gcw_takes]
 	mov rdx, [rip+rt_gcw_count]
 	mov ecx, POOL_TAKE
 	cmp rdx, rcx
@@ -2303,23 +2316,11 @@ rt_gcw_donate:
 	mov [rcx+8*rax], rdi
 	mov rdi, rdx
 	inc rbx
-.if \solo
-	test ebx, DEPTH_SAMPLE
-	jz 24f
-25:
-.endif
 	test rdi, rdi
 	jz 7b
 	MARK_CANDIDATE \solo
 	jmp 7b
 .if \solo
-24:
-	mov rax, r15
-	sub rax, [rbp+W_LO]
-	cmp rax, [rip+rt_gcw_depth]
-	jbe 25b
-	mov [rip+rt_gcw_depth], rax
-	jmp 25b
 .else
 20:
 	cmp qword ptr [rip+rt_gcw_count], 0
@@ -2635,7 +2636,7 @@ rt_world_stop:
 	lea rax, [rip+rt_allm]
 	mov rdi, [rax+8*rbx]
 	mov rax, [rdi+M_FLAG]
-	mov byte ptr [rax], 1
+	lock or byte ptr [rax], FLAG_STOP
 	inc rbx
 	jmp 1b
 2:
@@ -2686,11 +2687,13 @@ rt_world_start:
 	lea rdi, [rip+rt_stop]
 	mov esi, 0x7fffffff
 	call rt_futex_wake
-	TLS_CLEAR_FLAG
+	call rt_poll_arm
 	pop rbx
 	ret
 
 rt_scan_range:
+	cmp qword ptr [rip+rt_verifying], 0
+	jne 3f
 	push rbx
 	push r12
 	mov rbx, rdi
@@ -2710,6 +2713,7 @@ rt_scan_range:
 2:
 	pop r12
 	pop rbx
+3:
 	ret
 
 rt_lookup_map:
@@ -2743,16 +2747,29 @@ rt_lookup_map:
 	ret
 
 rt_sweep:
-	push rbx
-	push r12
+	call rt_sweep_prepare
+	cmp qword ptr [rip+rt_gcw_sweep_count], 1
+	jbe 1f
+	cmp qword ptr [rip+rt_gcw_limit], 1
+	jbe 1f
+	mov edi, GCW_SWEEP
+	call rt_gcw_publish
+1:
+	call rt_sweep_worker
+	call rt_gcw_finish
+	jmp rt_sweep_combine
+
+rt_sweep_prepare:
 	lea rdi, [rip+rt_bins]
 	mov ecx, BS_SIZE/8
 	xor eax, eax
 	rep stosq
 	mov rax, [rip+rt_heap_bump]
+	mov [rip+rt_sweep_end], rax
 	sub rax, [rip+rt_heap_start]
 	add rax, 511
 	shr rax, 9
+	mov [rip+rt_sweep_words], rax
 	add rax, SWEEP_WORDS-1
 	shr rax, SWEEP_SHIFT
 	mov [rip+rt_gcw_sweep_count], rax
@@ -2764,22 +2781,10 @@ rt_sweep:
 	mov rsi, rax
 	shl rsi, 13
 	call rt_mark_commit
-	cmp qword ptr [rip+rt_gcw_sweep_count], 1
-	jbe 1f
-	cmp qword ptr [rip+rt_gcw_limit], 1
-	jbe 1f
-	mov edi, GCW_SWEEP
-	call rt_gcw_publish
 1:
-	call rt_sweep_worker
-	call rt_gcw_finish
-	call rt_sweep_combine
-	mov rax, [rip+rt_live_words]
-	call rt_gc_set_threshold
 	mov qword ptr [rip+rt_alloc_since], 0
-	pop r12
-	pop rbx
-	ret
+	mov rax, [rip+rt_live_words]
+	jmp rt_gc_set_threshold
 
 rt_sweep_worker:
 	push rbx
@@ -2807,6 +2812,9 @@ rt_sweep_range:
 	mov r14, rdi
 	shl r14, SWEEP_SHIFT
 	lea rax, [r14+SWEEP_WORDS]
+	mov rcx, [rip+rt_sweep_words]
+	cmp rax, rcx
+	cmova rax, rcx
 	push rax
 	mov r15, rdi
 	shl r15, 13
@@ -3007,6 +3015,16 @@ rt_sweep_combine:
 	test r12, r12
 	jz 11f
 	mov rax, [rip+rt_heap_bump]
+	cmp rax, [rip+rt_sweep_end]
+	je 13f
+	mov rdi, r12
+	mov rsi, [rip+rt_sweep_end]
+	sub rsi, r12
+	shr rsi, 3
+	lea r11, [rip+rt_bins]
+	call rt_link_chunk
+	jmp 11f
+13:
 	cmp rax, [rip+rt_heap_high]
 	jbe 12f
 	mov [rip+rt_heap_high], rax

@@ -71,8 +71,7 @@ rt_write:
 	pop rbx
 	ret
 
-	.globl rt_print_str
-rt_print_str:
+rt_print_line:
 	cmp rsi, 2047
 	ja 1f
 	push rbp
@@ -360,7 +359,7 @@ rt_mstart:
 	and rsp, -16
 	mov [rbx+M_G0TOP], rsp
 	mov [rbx+M_G0SP], rsp
-	jmp rt_schedule
+	jmp rt_m_begin
 
 rt_os_init:
 	OS_ENTER

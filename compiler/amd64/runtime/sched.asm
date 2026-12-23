@@ -162,6 +162,12 @@ rt_exitc:
 	movq [rsp+8], xmm1
 	mov edi, INC
 	call rt_m_running
+	cmp byte ptr [rip+rt_gc_mode], GC_POLL
+	jne 1f
+	TLS_GET rdi, TLS_G
+	mov rdi, [rdi+G_PC]
+	call rt_gc_at_site
+1:
 	movq xmm0, [rsp]
 	movq xmm1, [rsp+8]
 	add rsp, 24
@@ -179,7 +185,10 @@ rt_exitc:
 rt_stop_here:
 	SAVE_ALL
 	TLS_GET rax, TLS_G
+	test rax, rax
+	jz 1f
 	mov [rax+G_SCANLO], rsp
+1:
 	TLS_GET rbx, TLS_M
 	mov eax, STOPPED
 	xchg [rbx+M_STATE], rax
@@ -1195,15 +1204,85 @@ rt_set_blocked:
 1:
 	call rt_queues_empty
 	test rax, rax
-	jz 2f
+	jz rt_wakep_full
+
+rt_hand_over_poll:
 	cmp qword ptr [rip+rt_poller], 0
-	jne 3f
+	jne 1f
 	mov rax, [rip+rt_ntimers]
 	or rax, [rip+rt_nfdwait]
-	jz 3f
+	jnz rt_wakep_full
+1:
+	ret
+
+	.globl rt_hand_over_in_c
+rt_hand_over_in_c:
+	cmp qword ptr [rip+rt_poller], 0
+	jne 1f
+	cmp qword ptr [rip+rt_nfdwait], 0
+	jne 2f
+	cmp qword ptr [rip+rt_ntimers], 0
+	jne 2f
+1:
+	ret
 2:
+	push rax
+	push rcx
+	push rdx
+	push rsi
+	push rdi
+	push r8
+	push r9
+	push r10
+	push r11
+	sub rsp, 128
+	movups [rsp], xmm0
+	movups [rsp+16], xmm1
+	movups [rsp+32], xmm2
+	movups [rsp+48], xmm3
+	movups [rsp+64], xmm4
+	movups [rsp+80], xmm5
+	movups [rsp+96], xmm6
+	movups [rsp+112], xmm7
+	LAST_ERROR_SAVE
 	call rt_wakep_full
-3:
+	LAST_ERROR_RESTORE
+	movups xmm0, [rsp]
+	movups xmm1, [rsp+16]
+	movups xmm2, [rsp+32]
+	movups xmm3, [rsp+48]
+	movups xmm4, [rsp+64]
+	movups xmm5, [rsp+80]
+	movups xmm6, [rsp+96]
+	movups xmm7, [rsp+112]
+	add rsp, 128
+	pop r11
+	pop r10
+	pop r9
+	pop r8
+	pop rdi
+	pop rsi
+	pop rdx
+	pop rcx
+	pop rax
+	ret
+
+	.globl rt_print_str
+rt_print_str:
+	ENTER_RT
+	SAVE_ALL
+	TLS_GET rax, TLS_G
+	mov [rax+G_SCANLO], rsp
+	TLS_GET rax, TLS_M
+	mov ecx, INC
+	xchg [rax+M_STATE], rcx
+	call rt_hand_over_poll
+	mov rdi, [rsp+72]
+	mov rsi, [rsp+80]
+	call rt_print_line
+	mov edi, INC
+	call rt_m_running
+	RESTORE_ALL
 	ret
 
 rt_resume:
@@ -1259,12 +1338,29 @@ rt_poll:
 
 rt_poll_run:
 	SAVE_ALL
-	TLS_CLEAR_FLAG
+	TLS_GET rcx, TLS_M
+	mov rcx, [rcx+M_FLAG]
+	movzx r12d, byte ptr [rcx]
+	call rt_poll_arm
+	cmp byte ptr [rip+rt_gc_mode], GC_POLL
+	jne 3f
+	TLS_GET rdi, TLS_G
+	mov rdi, [rdi+G_PC]
+	call rt_gc_at_site
+	test eax, eax
+	jnz 3f
+	cmp dword ptr [rip+rt_stop], 0
+	jne 3f
+	test ecx, SITE_YIELD
+	jnz 2f
+3:
 	cmp dword ptr [rip+rt_stop], 0
 	je 1f
 	call rt_stop_here
 	jmp 2f
 1:
+	test r12d, FLAG_YIELD
+	jz 2f
 	TLS_GET rbx, TLS_M
 	cmp qword ptr [rbx+M_LOCKS], 0
 	jne 2f
@@ -1475,11 +1571,19 @@ rt_schedule:
 11:
 	mov edi, IDLE
 	call rt_m_running
+	cmp byte ptr [rip+rt_gc_mode], GC_POLL
+	je 14f
+12:
 	mov qword ptr [r12+G_STATUS], G_RUNNING
 	TLS_SET TLS_G, r12
 	mov [rbx+M_CURG], r12
 	mov rdi, r12
 	jmp rt_resume
+14:
+	call rt_poll_arm
+	mov rdi, [r12+G_PC]
+	call rt_gc_at_site
+	jmp 12b
 
 rt_sysmon_start:
 	mov eax, 1
@@ -1505,7 +1609,7 @@ rt_sysmon:
 	cmp rax, [rdx+M_LASTTICK]
 	jne 3f
 	mov r8, [rdx+M_FLAG]
-	mov byte ptr [r8], 1
+	lock or byte ptr [r8], FLAG_YIELD
 	jmp 3f
 5:
 	cmp qword ptr [rdx+M_STATE], INC

@@ -1,0 +1,164 @@
+import siphash = std/hash
+import std/crypto/aead
+import std/crypto/cipher
+import std/crypto/hash
+import std/crypto/password
+import std/io
+import std/json
+import std/os
+import std/process
+import std/slices
+import std/text
+
+fn aead_vector(c: aead.Aead, test: json.Value) -> Outcome {
+    let nonce = hex(test, "iv")
+    let aad = hex(test, "aad")
+    let sealed = slices.concat(hex(test, "ct"), hex(test, "tag"))
+    let valid = json.text_of(test, "result") == "valid"
+    if nonce.len != c.nonce_size && valid {
+        return Outcome.Skipped("AEAD nonce that is not {c.nonce_size} bytes")
+    }
+    let opened = c.open(nonce, sealed, aad) or return Outcome.Refused
+    let message = hex(test, "msg")
+    if !hash.equal(c.seal(nonce, message, aad), sealed) {
+        return Outcome.Wrong
+    }
+    matches(opened, message)
+}
+
+fn aes_gcm(group: json.Value, test: json.Value) -> Outcome {
+    if json.int_of(group, "keySize") == 192 {
+        return Outcome.Skipped("AES-192-GCM")
+    }
+    let c = aead.aes_gcm(hex(test, "key")) or return Outcome.Refused
+    aead_vector(c, test)
+}
+
+fn chacha20_poly1305(_: json.Value, test: json.Value) -> Outcome {
+    let c = aead.chacha20_poly1305(hex(test, "key")) or return Outcome.Refused
+    aead_vector(c, test)
+}
+
+fn xchacha20_poly1305(_: json.Value, test: json.Value) -> Outcome {
+    let c = aead.xchacha20_poly1305(hex(test, "key")) or return Outcome.Refused
+    aead_vector(c, test)
+}
+
+fn chacha20_counter(group: json.Value, test: json.Value) -> Outcome {
+    if json.int_of(group, "counterSize") != 32 {
+        return Outcome.Skipped("ChaCha20 with a 64-bit counter")
+    }
+    let counter = io.u32_le(hex(test, "initialCounter"), 0)
+    let out = aead.chacha20_xor(hex(test, "key"), counter, hex(test, "iv"), hex(test, "msg")) or return Outcome.Refused
+    matches(out, hex(test, "ct"))
+}
+
+fn open_cbc(key: u8[], iv: u8[], test: json.Value) -> Outcome {
+    let block = cipher.aes(key) or return Outcome.Refused
+    let sealed = hex(test, "ct")
+    let opened = cipher.cbc_open(block, iv, sealed) or return Outcome.Refused
+    let message = hex(test, "msg")
+    let again = cipher.cbc_seal(block, iv, message) or return Outcome.Wrong
+    if !hash.equal(again, sealed) {
+        return Outcome.Wrong
+    }
+    matches(opened, message)
+}
+
+fn aes_cbc(_: json.Value, test: json.Value) -> Outcome {
+    open_cbc(hex(test, "key"), hex(test, "iv"), test)
+}
+
+fn aes_xts(group: json.Value, test: json.Value) -> Outcome {
+    if json.int_of(group, "keySize") == 384 {
+        return Outcome.Skipped("AES-192-XTS")
+    }
+    let tweak = hex(test, "iv")
+    if tweak.len > 16 {
+        return Outcome.Skipped("XTS tweak that is longer than a block")
+    }
+    let block = io.buffer(16)
+    let _ = io.copy(block, tweak)
+    let x = cipher.xts(hex(test, "key")) or return Outcome.Refused
+    let sealed = cipher.xts_encrypt(x, block, hex(test, "msg")) or return Outcome.Refused
+    let opened = cipher.xts_decrypt(x, block, sealed) or return Outcome.Wrong
+    if !hash.equal(opened, hex(test, "msg")) {
+        return Outcome.Wrong
+    }
+    matches(sealed, hex(test, "ct"))
+}
+
+fn mac(tag: u8[], group: json.Value, test: json.Value) -> Outcome {
+    accepts(hash.equal(tag[..json.int_of(group, "tagSize") / 8], hex(test, "tag")))
+}
+
+fn hmac_with(name: str) -> fn(json.Value, json.Value) -> Outcome {
+    let a = digest_named(name) ?? panic("no digest {name}")
+    fn(group, test) { mac(hash.hmac(a, hex(test, "key"), hex(test, "msg")), group, test) }
+}
+
+fn little_endian(value: u64) -> u8[] {
+    let out = io.buffer(8)
+    for i in 0..8 {
+        out[i] = u8%(value >> u64(8 * i))
+    }
+    out
+}
+
+fn siphash13(group: json.Value, test: json.Value) -> Outcome {
+    let tag = siphash.siphash13(hex(test, "key"), hex(test, "msg")) or return Outcome.Refused
+    mac(little_endian(tag), group, test)
+}
+
+fn siphash24(group: json.Value, test: json.Value) -> Outcome {
+    let tag = siphash.siphash24(hex(test, "key"), hex(test, "msg")) or return Outcome.Refused
+    mac(little_endian(tag), group, test)
+}
+
+fn siphash24_128(group: json.Value, test: json.Value) -> Outcome {
+    let tag = siphash.siphash24_128(hex(test, "key"), hex(test, "msg")) or return Outcome.Refused
+    mac(siphash.hash128_bytes(tag), group, test)
+}
+
+fn hkdf_with(name: str) -> fn(json.Value, json.Value) -> Outcome {
+    let a = digest_named(name) ?? panic("no digest {name}")
+    fn(_, test) {
+        let size = json.int_of(test, "size")
+        if size > 255 * a.size {
+            return if expand_panics(name) { Outcome.Refused } else { Outcome.Accepted }
+        }
+        let key = hash.hkdf_extract(a, hex(test, "salt"), hex(test, "ikm"))
+        matches(hash.hkdf_expand(a, key, hex(test, "info"), size), hex(test, "okm"))
+    }
+}
+
+/// Reports whether `hash.hkdf_expand` panics one byte beyond its limit, by running this program again.
+fn expand_panics(name: str) -> bool {
+    var command = process.command(os.args()[0], ["hkdf-expand", name])
+    command.stderr = process.Stdio.Piped
+    let result = process.run(command, []) or panic("cannot run the program again")
+    !process.success(result.status) && text.contains(str(result.stderr), "hkdf_expand")
+}
+
+fn expand_beyond_limit(name: str) {
+    let a = digest_named(name) ?? panic("no digest {name}")
+    let out = hash.hkdf_expand(a, io.buffer(a.size), [], 255 * a.size + 1)
+    print(out.len)
+}
+
+fn pbkdf2_with(name: str) -> fn(json.Value, json.Value) -> Outcome {
+    let a = digest_named(name) ?? panic("no digest {name}")
+    fn(_, test) {
+        let size = json.int_of(test, "dkLen")
+        matches(derive(a, test, size), hex(test, "dk"))
+    }
+}
+
+fn pbes2_with(name: str, key_size: i64) -> fn(json.Value, json.Value) -> Outcome {
+    let a = digest_named(name) ?? panic("no digest {name}")
+    fn(_, test) { open_cbc(derive(a, test, key_size), hex(test, "iv"), test) }
+}
+
+fn derive(a: hash.Algorithm, test: json.Value, size: i64) -> u8[] {
+    password.pbkdf2(a, hex(test, "password"), hex(test, "salt"), json.int_of(test, "iterationCount"), size)
+}

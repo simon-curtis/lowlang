@@ -52,8 +52,7 @@ rt_write:
 	pop r12
 	ret
 
-	.globl rt_print_str
-rt_print_str:
+rt_print_line:
 	push rbx
 	push r12
 	sub rsp, 40
@@ -239,32 +238,46 @@ rt_heap_trim:
 	ja 3f
 	ret
 3:
-	mov rdi, [rip+rt_heap_bump]
-	add rdi, 4095
-	and rdi, -4096
-	mov rsi, [rip+rt_heap_high]
-	add rsi, 4095
-	and rsi, -4096
-	mov qword ptr [rip+rt_heap_high], 0
-	sub rsi, rdi
-	jbe rt_heap_release
-	push rdi
-	push rsi
+	push rbx
+	push r12
+4:
+	mov rbx, [rip+rt_heap_bump]
+	add rbx, 4095
+	and rbx, -4096
+	mov r12, [rip+rt_heap_high]
+	add r12, 4095
+	and r12, -4096
+	lea rax, [r12-TRIM_STEP]
+	cmp rbx, rax
+	cmovb rbx, rax
+	cmp rbx, r12
+	jae 5f
+	mov [rip+rt_heap_high], rbx
+	mov rdi, rbx
+	mov rsi, r12
+	sub rsi, rbx
 	mov edx, 4
 	mov eax, 28
 	syscall
-	pop rsi
-	pop rdi
 	test rax, rax
-	jnz rt_heap_release
+	jnz 5f
 	mov rcx, [rip+rt_heap_start]
-	add rsi, rdi
+	mov rdi, rbx
 	sub rdi, rcx
 	shr rdi, PAGE_SHIFT
+	mov rsi, r12
 	sub rsi, rcx
 	shr rsi, PAGE_SHIFT
 	dec rsi
 	call rt_page_clear
+	mov qword ptr [rip+rt_heap_lock], 0
+	pause
+	call rt_heap_acquire
+	jmp 4b
+5:
+	mov qword ptr [rip+rt_heap_high], 0
+	pop r12
+	pop rbx
 	jmp rt_heap_release
 
 rt_heap_release:
@@ -321,6 +334,10 @@ rt_heap_release:
 	call rt_page_clear
 3:
 	call rt_heap_acquire
+	cmp qword ptr [rip+rt_sweeping], 0
+	je 4f
+	call rt_cycle_wait
+4:
 	mov qword ptr [r14+M_RETURNING], 0
 	lea rdx, [rbx+BIN_CLEAN]
 	lea rcx, [rip+rt_bins]
@@ -369,17 +386,18 @@ rt_sysblock:
 	mov [rcx+G_FP], rbp
 	mov [rcx+G_SCANLO], rsp
 	TLS_GET r11, TLS_M
+	mov ecx, INC
+	xchg [r11+M_STATE], rcx
 	mov rax, [r11+M_QHEAD]
 	cmp rax, [r11+M_QTAIL]
 	jne 1f
 	cmp qword ptr [r11+M_RUNNEXT], 0
-	je 2f
+	jne 1f
+	call rt_hand_over_poll
+	jmp 2f
 1:
 	call rt_wakep_full
-	TLS_GET r11, TLS_M
 2:
-	mov ecx, INC
-	xchg [r11+M_STATE], rcx
 	mov rax, [rsp]
 	mov rdi, [rsp+8]
 	mov rsi, [rsp+16]
@@ -499,7 +517,7 @@ rt_mstart_c:
 rt_mstart:
 	call rt_altstack
 	mov rsp, [rbx+M_G0TOP]
-	jmp rt_schedule
+	jmp rt_m_begin
 
 rt_altstack:
 	mov esi, 65536
