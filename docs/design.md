@@ -179,7 +179,14 @@ Builds each named program and places its executable in `LOW_BIN`, or in `bin` in
 
 `low install` and `low upgrade` end with one line that counts the programs in each state, such as `1 upgraded, 6 up to date`, and `low install` adds ` in <directory>` to name where the executables are. `low upgrade` counts each program that failed as `failed`. The rows are coloured when standard output is a terminal, by the rules of `term.colour_enabled`.
 
-**Status line.** While `low install` and `low upgrade` work, they show one animated line on standard error that names the step and the seconds it has taken: `checking <source>` while the commit of a repository is read, `fetching <source> <commit>`, `resolving <root>` while the dependencies of a project are fetched, `<project directory>: <stage> <command>` while a build hook runs, and `building <name>` for each program. A build adds a bar of 20 cells and the name of the stage the compiler is in. The bar fills as the stages pass, each by a fixed share and by the part of its parallel jobs that have ended, and never moves back. A terminal too narrow for the step and the bar shows the step alone. The line is erased before a row, a warning or an error is written. While the line shows, a build hook runs with its input closed and its output held, and the output is written to standard error only when the hook fails. The line is shown only when standard error is a terminal that interprets ANSI escape sequences and `TERM` is not `dumb`, so redirected output never holds it.
+**Status line.** While `low install` and `low upgrade` work, they show one animated line on standard error that names the step and the seconds it has taken: `checking <source>` while the commit of a repository is read, `fetching <source> <commit>`, `resolving <root>` while the dependencies of a project are fetched, `<project directory>: <stage> <command>` while a build hook runs, and `building <name>` for each program. A build adds a bar of 20 cells and the name of the stage the compiler is in. The bar fills as the stages pass, each by a fixed share and by the part of its parallel jobs that have ended, and never moves back. A terminal too narrow for the step and the bar shows the step alone. The line is erased before a row or an error is written. The line is shown only when standard error is a terminal that interprets ANSI escape sequences and `TERM` is not `dumb`, so redirected output never holds it.
+
+**Build output.** The warnings of a build and each line that a build hook writes are build output. `low install` and `low upgrade` show it above the status line as it arrives, one dimmed line starting with `| ` for each, cut to the width of the terminal. The newest 10 lines show, or fewer in a short terminal, and all of them are erased before the row of the program. Without a status line they are not shown.
+
+- `--verbose`, or `-v`, writes every line in full to standard error, with its `| `, and keeps it. `low upgrade` passes it to the new executable that carries on the upgrade.
+- A build hook that fails has its whole output written the same way, without `--verbose` too, and the error follows it.
+- An error that stops a build is always written in full, without the `| `.
+- A build hook runs with its input closed. Escape sequences and control characters are removed from its output, and a tab becomes 4 spaces.
 
 - `--target` names the host. `-c` picks the configuration as for `low build`, and defaults to `release`. `--subsystem` is a usage error.
 - With no program named, it builds `.` when that directory holds `.low` files. Otherwise it builds every program the project declares (see [Projects](#projects)), each named as `low build` names it.
@@ -213,7 +220,7 @@ An operand names a repository when it starts with `https://`. An operand without
 ### low upgrade
 
 ```
-$ low upgrade [name]...
+$ low upgrade [--verbose] [name]...
 ```
 
 Rebuilds each named program that `installed.json` records, with the configuration it records, and replaces its executable where it is. With no name it upgrades every recorded program.

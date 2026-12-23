@@ -1,5 +1,6 @@
 import native
 import std/atomic
+import std/builder
 import std/io
 import std/math
 import std/os
@@ -13,11 +14,21 @@ const frame_millis = 80
 const timing_room = 8
 const bar_cells = 20
 const least_message = 16
+const most_notes = 10
+const tab_width = 4
+
+enum Order {
+    Say(message: str)
+    Note(line: str)
+    Keep(line: str)
+}
 
 struct Status {
     live: bool
+    folds: bool = false
+    verbose: bool = false
     busy: bool = false
-    words: chan[str]
+    orders: chan[Order]
     drawn: chan[bool]
     meter: Meter
 }
@@ -32,12 +43,20 @@ struct Spinner {
     frames: str[]
     styled: bool
     columns: i64
+    room: i64
     meter: Meter
+    message: str = ""
+    task: str = ""
+    frame: i64 = 0
+    reached: i64 = 0
+    began: i64 = 0
+    notes: str[] = []
+    above: i64 = 0
 }
 
 fn quiet_status() -> *Status {
     let meter = Meter { stage: atomic.value(""), total: atomic.int(0), done: atomic.int(0) }
-    new(Status { live: false, words: chan[str](1), drawn: chan[bool](1), meter })
+    new(Status { live: false, orders: chan[Order](1), drawn: chan[bool](1), meter })
 }
 
 fn restart(meter: Meter, stage: str) {
@@ -69,15 +88,18 @@ fn watching(status: *Status, run: native.Run) -> native.Run {
     })
 }
 
-fn new_status() -> *Status {
+fn new_status(verbose: bool) -> *Status {
     let status = quiet_status()
+    status.folds = true
+    status.verbose = verbose
     if (os.env("TERM") ?? "") == "dumb" || !sys.enable_ansi(2) {
         return status
     }
     status.live = true
     let size = term.size(2) or term.Size { columns: 80, rows: 24 }
-    let spinner = Spinner { frames: spinner_frames(), styled: term.colour_enabled(2), columns: size.columns, meter: status.meter }
-    spawn animate(status.words, status.drawn, spinner)
+    let room = math.max(math.min(most_notes, size.rows - 2), 0)
+    let spinner = new(Spinner { frames: spinner_frames(), styled: term.colour_enabled(2), columns: size.columns, room, meter: status.meter })
+    spawn animate(status.orders, status.drawn, spinner)
     status
 }
 
@@ -91,7 +113,11 @@ fn say(status: *Status, message: str) {
     }
     status.busy = message != ""
     status.meter.restart("")
-    status.words <- message
+    status.send(Order.Say(message))
+}
+
+fn send(status: *Status, order: Order) {
+    status.orders <- order
     let _ = <-status.drawn
 }
 
@@ -101,71 +127,178 @@ fn clear(status: *Status) {
     }
 }
 
+fn note(status: *Status, line: str) {
+    if !status.folds {
+        note_stderr(line)
+        return
+    }
+    if status.verbose {
+        status.keep(line)
+        return
+    }
+    if status.live {
+        status.busy = true
+        status.send(Order.Note(plain_line(line)))
+    }
+}
+
+fn keep(status: *Status, line: str) {
+    let barred = "| {plain_line(line)}"
+    if status.live {
+        status.send(Order.Keep(barred))
+        return
+    }
+    note_stderr(muted(barred) when term.colour_enabled(2) else barred)
+}
+
+fn plain_line(line: str) -> str {
+    let whole = text.trim_suffix(term.strip(line), "\r")
+    let shown = whole[text.last_index_byte(whole, '\r') + 1..]
+    var out: u8[] = []
+    for byte in bytes(shown) {
+        if byte == '\t' {
+            io.append(mut out, bytes(text.repeat(" ", tab_width)))
+        } else if byte >= ' ' && byte != 127 {
+            out.push(byte)
+        }
+    }
+    str(out)
+}
+
 fn exit_of(status: *Status, command: process.Command, message: str) -> process.Exit ! io.Error {
-    if !status.live {
+    if !status.folds {
         using child = process.start(command)?
         return process.wait(child)?
     }
     status.say(message)
-    let output = process.run(command, [])?
-    status.clear()
-    if !process.success(output.status) {
-        write_all(2, output.stdout)
-        write_all(2, output.stderr)
+    var piped = command
+    piped.stdin = Null
+    piped.stdout = Piped
+    piped.stderr = Piped
+    using child = process.start(piped)?
+    let lines = chan[str](64)
+    let ended = chan[bool](2)
+    spawn pass_lines(child.handle.stdout, lines, ended)
+    spawn pass_lines(child.handle.stderr, lines, ended)
+    spawn close_after(lines, ended, 2)
+    var held: str[] = []
+    for line in lines {
+        held.push(line)
+        status.note(line)
     }
-    output.status
+    let exit = process.wait(child)?
+    if !status.verbose && !process.success(exit) {
+        status.clear()
+        for line in held {
+            status.keep(line)
+        }
+    }
+    exit
 }
 
-fn animate(words: chan[str], drawn: chan[bool], spinner: Spinner) {
-    var message = ""
-    var task = ""
-    var frame = 0
-    var reached = 0
-    var began = time.monotonic_millis()
+fn pass_lines(output: io.Stream?, lines: chan[str], ended: chan[bool]) {
+    defer ended <- true
+    let reader = io.reader(output ?? return)
+    for {
+        lines <- io.read_line(reader) or break
+    }
+    let rest = io.buffered(reader)
+    if rest > 0 {
+        lines <- str(io.read_exact(reader, rest) or return)
+    }
+}
+
+fn close_after(lines: chan[str], ended: chan[bool], count: i64) {
+    for _ in 0..count {
+        let _ = <-ended
+    }
+    close(lines)
+}
+
+fn animate(orders: chan[Order], drawn: chan[bool], spinner: *Spinner) {
     for {
         select {
-            said = <-words => {
-                message = said ?? return
-                if message != "" && message != task {
-                    task = message
-                    reached = 0
-                    began = time.monotonic_millis()
-                }
-                spinner.draw(message, frame, reached, time.monotonic_millis() - began)
+            order = <-orders => {
+                spinner.obey(order ?? return)
                 drawn <- true
             }
             after(frame_millis) => {
-                if message != "" {
-                    frame += 1
-                    reached = math.max(reached, spinner.meter.cells())
-                    spinner.draw(message, frame, reached, time.monotonic_millis() - began)
+                if spinner.message != "" {
+                    spinner.frame += 1
+                    spinner.reached = math.max(spinner.reached, spinner.meter.cells())
+                    write_all(2, bytes("\r{spinner.line()}{term.clear_to_end_of_line()}"))
                 }
             }
         }
     }
 }
 
-fn draw(spinner: Spinner, message: str, frame: i64, reached: i64, elapsed_millis: i64) {
-    let rest = term.clear_to_end_of_line()
+fn obey(spinner: *Spinner, order: Order) {
+    var kept = ""
+    match order {
+        Say(message) => spinner.begin(message)
+        Note(line) => {
+            spinner.notes.push(line)
+            if spinner.notes.len > spinner.room {
+                spinner.notes = spinner.notes[spinner.notes.len - spinner.room..]
+            }
+        }
+        Keep(line) => {
+            kept = "{spinner.styled_as(muted(line))}\n"
+        }
+    }
+    spinner.repaint(kept)
+}
+
+fn begin(spinner: *Spinner, message: str) {
+    spinner.message = message
     if message == "" {
-        write_all(2, bytes("\r{rest}"))
+        spinner.notes = []
         return
     }
+    if message != spinner.task {
+        spinner.task = message
+        spinner.reached = 0
+        spinner.began = time.monotonic_millis()
+    }
+}
+
+fn repaint(spinner: *Spinner, kept: str) {
+    let up = term.cursor_up(spinner.above) when spinner.above > 0 else ""
+    var region = builder.builder()
+    region.write("{up}\r{clear_below()}{kept}")
+    for shown in spinner.notes {
+        region.write("{spinner.styled_as(muted("| {clipped(shown, spinner.columns - 3)}"))}\n")
+    }
+    region.write(spinner.line())
+    spinner.above = spinner.notes.len
+    write_all(2, region.to_bytes())
+}
+
+fn clear_below() -> str {
+    "{text.from_char(27)}[J"
+}
+
+fn line(spinner: *Spinner) -> str {
+    if spinner.message == "" {
+        return ""
+    }
+    let elapsed_millis = time.monotonic_millis() - spinner.began
     var timing = ""
     if elapsed_millis >= 1000 {
         timing = " {elapsed_millis / 1000}.{elapsed_millis % 1000 / 100}s"
     }
-    var progress = spinner.meter.bar(reached)
+    var progress = spinner.meter.bar(spinner.reached)
     var room = spinner.columns - 2 - timing_room - term.visible_width(progress)
     if room < least_message {
         progress = ""
         room = spinner.columns - 2 - timing_room
     }
-    var line = "{accent(spinner.frames[frame % spinner.frames.len])} {clipped(message, room)}{progress}{muted(timing)}"
-    if !spinner.styled {
-        line = term.strip(line)
-    }
-    write_all(2, bytes("\r{line}{rest}"))
+    spinner.styled_as("{accent(spinner.frames[spinner.frame % spinner.frames.len])} {clipped(spinner.message, room)}{progress}{muted(timing)}")
+}
+
+fn styled_as(spinner: *Spinner, painted: str) -> str {
+    painted when spinner.styled else term.strip(painted)
 }
 
 struct Stage {
