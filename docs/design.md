@@ -287,6 +287,7 @@ Type-checks a program or a library module and prints its warnings. `--json` writ
 | `unused-label` | Removes the label. |
 | `missing-mut` | Writes `mut` before a local passed to a `mut` parameter. |
 | `method-call` | Calls a slice or map builtin as a method. |
+| `prefix-slice` | Writes the brackets after the element type, with parentheses where the type needs them. |
 | `no-error-type` | None. The language server offers `Add ! E to f`, `Catch the error` and `Ignore the error with or`. |
 | `unused-import` | Removes the import line. |
 | `unused-local` | Binds the value with `let _`, when nothing assigns the local afterwards. |
@@ -945,8 +946,6 @@ print(xs.len + middle.len + squares.len)
 | `*Node[]` | A slice of pointers. |
 | `u8[][]` | A slice of slices. |
 | `fn() -> i64[]` | A function returning a slice. |
-
-`[]T` is the prefix spelling of `T[]`. The compiler's own source uses it.
 
 Elements of `u8`, `u16`, `u32`, `i32` and `f32` are packed at their natural width; other elements take a word each.
 
@@ -3545,6 +3544,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `prefer-let` | warning | A `var` is never assigned or passed as `mut`. | `var n = 1` then `print(n)` |
 | `prefer-loop-label` | warning | A flag relays a `break` to an enclosing loop. | `done = true` then `break`, tested by the outer loop |
 | `prefer-match` | warning | An `if` chain compares one subject against several values. | `let c = 1` then `if c == 1 { print(1) } else if c == 2 { print(2) } else { print(3) }` |
+| `prefix-slice` | error | A slice type has its brackets before the element type. | `let xs: []i64 = [1]` |
 | `private` | error | A private name of another module is used. | `import std/text` then `text.first_in_range("a", 0, 1)` |
 | `propagate-type` | error | `?` passes an error of one enum from a function whose error type is another. | `parse(s)?` in a function declared `! ReadError` |
 | `pub-extern` | error | An `extern` block is marked `pub`. | `pub extern "c" {}` |

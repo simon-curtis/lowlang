@@ -193,6 +193,7 @@ module.exports = grammar({
       $.map_type,
       $.function_type,
       $.optional_type,
+      $.parenthesized_type,
     ),
 
     _type_name: $ => alias($.identifier, $.type_identifier),
@@ -212,10 +213,9 @@ module.exports = grammar({
 
     pointer_type: $ => prec(2, seq('*', field('type', $._type))),
 
-    slice_type: $ => choice(
-      prec(2, seq('[', ']', field('element', $._type))),
-      prec(1, seq(field('element', $._type), '[', ']')),
-    ),
+    slice_type: $ => prec(1, seq(field('element', $._type), '[', ']')),
+
+    parenthesized_type: $ => seq('(', $._type, ')'),
 
     map_type: $ => seq('[', field('key', $._type), ':', field('value', $._type), ']'),
 
