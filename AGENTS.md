@@ -10,10 +10,11 @@ $ ./bootstrap.sh /tmp/low
 $ /tmp/low build -c release compiler/low -o /tmp/low2
 $ /tmp/low2 build -c release compiler/low -o /tmp/low3
 $ /tmp/low build -c release compiler/lowtest -o /tmp/lowtest
-$ /tmp/lowtest /tmp/low2 run fail lint examples test browser
+$ ./test.sh /tmp/low2
+$ /tmp/lowtest /tmp/low2 examples browser
 $ /tmp/low2 run compiler/tests/check
 $ /tmp/low2 test testdata/test/skip_quiet testdata/test/reads_file -v
-$ /tmp/low2 test std/...
+$ /tmp/low2 test std/text
 $ /tmp/low2 build -c release compiler/spockgen -o /tmp/spockgen
 $ /tmp/spockgen check
 $ /tmp/low2 doc std "hex digit"
@@ -21,6 +22,8 @@ $ /tmp/low2 doc std "u8 -> bool"
 ```
 
 `bootstrap.sh` builds the compiler with the release in `bootstrap.txt` and writes the result to its first argument, `./low` by default. `low version` carries the commit and the build time, which is `SOURCE_DATE_EPOCH` when it is set, so a rebuilt compiler builds itself to the same bytes only under one `SOURCE_DATE_EPOCH`; `bootstrap.sh` sets it for all three stages unless it is already set, and with it exported `low2` and `low3` are identical. `lowtest <low binary> [run|race|checked|collect|verify|examples|fail|lint|test|windows|browser]... [-filter text]` checks any `low` binary against the sidecar files, using only its command line; `windows` runs only on a Windows host, with a `low.exe` and `lowtest.exe` built by `--target windows/amd64`. A `compiler/tests/<name>` program runs from the repository root. `low test <path>...` builds the `_test.low` files of each named module and runs every test in its own process; `std/...` tests every standard library module with a test file, using the standard library embedded in `low`, so rebuild `low` after editing `std/`. `low test` replays a passing result whose test program and recorded inputs are unchanged, and `--nocache` runs every test. `spockgen check` proves again that the functions in `proofs/safe` never panic, and needs `spock` and `z3`; after a change to `std/`, rebuild `low` and then `spockgen`, and when a proof breaks, `spockgen search <module>` finds new ones. Run `low ir` and `low asm` on a program to read its SSA and assembly. Before writing a helper, search the standard library for it: `low doc std <query>` prints one line for each public item that holds every word of the query, or for each function with the parameter types and result around a `->`, with the most widely imported modules first. `low doc std/text` prints one module.
+
+`./test.sh <low binary> [fixtures|programs|std]...` is what the `tests` workflow runs: the `run`, `fail`, `lint` and `test` fixture suites, every `compiler/tests` program and `low test std/...`. With no suite named it runs all three, one after the other. Three processes, one for each suite, take about 3 minutes on 12 CPUs. While working, run the one program or module you are changing. Before you push or say the tests pass, run `./test.sh` with a compiler built from the commit you push, merged with the current `origin/main`. A program in `compiler/tests` checks more than the module it is named after: `compiler` checks the docs of every public `std` item, `tablegen` checks generated files. In a pull request, name the suites you ran.
 
 Sweeps, snapshots and test runs write gigabytes. Where `/tmp` is a `tmpfs` it is held in memory, so keep that work on disk and point temporary files there: `TMPDIR=<disk dir>`. Run sweeps with at most 8 jobs at once.
 
