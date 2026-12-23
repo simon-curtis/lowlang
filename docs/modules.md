@@ -167,7 +167,7 @@ The fields come from these values on Windows:
 
 ### Terminals and inotify
 
-The terminal functions are `termios`, `raw_mode`, window size and `open_pty`. The inotify functions are `inotify_init`, `inotify_add` and `inotify_remove`.
+The terminal functions are `termios`, `raw_mode`, `with_modes`, window size and `open_pty`. The inotify functions are `inotify_init`, `inotify_add` and `inotify_remove`.
 
 ### Input log
 
