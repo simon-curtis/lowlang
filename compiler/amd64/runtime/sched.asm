@@ -1338,6 +1338,9 @@ rt_poll:
 
 rt_poll_run:
 	SAVE_ALL
+	TLS_GET rcx, TLS_M
+	mov rcx, [rcx+M_FLAG]
+	movzx r12d, byte ptr [rcx]
 	call rt_poll_arm
 	cmp byte ptr [rip+rt_gc_mode], GC_POLL
 	jne 3f
@@ -1356,6 +1359,8 @@ rt_poll_run:
 	call rt_stop_here
 	jmp 2f
 1:
+	test r12d, FLAG_YIELD
+	jz 2f
 	TLS_GET rbx, TLS_M
 	cmp qword ptr [rbx+M_LOCKS], 0
 	jne 2f
@@ -1604,7 +1609,7 @@ rt_sysmon:
 	cmp rax, [rdx+M_LASTTICK]
 	jne 3f
 	mov r8, [rdx+M_FLAG]
-	mov byte ptr [r8], 1
+	lock or byte ptr [r8], FLAG_YIELD
 	jmp 3f
 5:
 	cmp qword ptr [rdx+M_STATE], INC

@@ -359,7 +359,7 @@ rt_mstart:
 	and rsp, -16
 	mov [rbx+M_G0TOP], rsp
 	mov [rbx+M_G0SP], rsp
-	jmp rt_schedule
+	jmp rt_m_begin
 
 rt_os_init:
 	OS_ENTER

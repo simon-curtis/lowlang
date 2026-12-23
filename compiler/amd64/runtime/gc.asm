@@ -27,7 +27,7 @@ rt_gc_sites:
 rt_gc_count:
 	.zero 8
 rt_gc_ticks:
-	.zero 8*6
+	.zero 8*8
 rt_trace_values:
 	.zero 8*9
 rt_stat_slow:
@@ -84,6 +84,9 @@ rt_gc_env:
 	cmp eax, 101
 	mov edx, GC_EVERY
 	cmove ecx, edx
+	cmp eax, 118
+	mov edx, GC_VERIFY
+	cmove ecx, edx
 	cmp eax, 112
 	mov edx, GC_POLL
 	cmove ecx, edx
@@ -119,12 +122,19 @@ rt_gc_set_threshold:
 	mov eax, STRESS_WORDS
 	jmp 2f
 3:
+	cmp ecx, GC_VERIFY
+	jne 6f
+	mov rax, [rip+rt_live_words]
+	shr rax, 2
+	add rax, STRESS_WORDS
+	jmp 2f
+6:
 	cmp ecx, GC_EVERY
 	jb 2f
 	xor eax, eax
 2:
 	mov [rip+rt_gc_threshold], rax
-	ret
+	jmp rt_set_trigger
 
 rt_gc_stamp:
 	cmp byte ptr [rip+rt_gc_trace], 0
@@ -197,7 +207,7 @@ rt_gc_at_site:
 
 rt_gc_for_alloc:
 	cmp byte ptr [rip+rt_gc_mode], GC_POLL
-	jne rt_gc
+	jne rt_gc_scheduled
 	cmp qword ptr [rip+rt_alloc_since], MIN_THRESHOLD
 	jae rt_gc
 	call rt_site_due
@@ -315,6 +325,8 @@ rt_region_reclaim:
 	jae 5f
 	mov rax, [r13+8*rbx]
 	inc rbx
+	cmp rbx, [rip+rt_reclaim_limit]
+	ja 3f
 	mov edi, eax
 	mov rsi, rax
 	shr rsi, 32
@@ -510,7 +522,7 @@ rt_region_chunk:
 	test r13d, r13d
 	jnz 9f
 	inc r13d
-	call rt_gc
+	call rt_gc_alone
 	jmp 1b
 9:
 	lea rdi, [rip+rt_msg_region_full]
@@ -1114,6 +1126,7 @@ rt_gc_trace_print:
 	lea rdx, [rip+rt_trace_values]
 	mov rax, [rcx+8*TICK_RESUMED]
 	sub rax, [rcx+8*TICK_ENTER]
+	sub rax, [rip+rt_mark_nanos]
 	mov [rdx], rax
 	mov rax, [rcx+8*TICK_MARKED]
 	sub rax, [rcx+8*TICK_STOPPED]
@@ -1121,8 +1134,13 @@ rt_gc_trace_print:
 	mov rax, [rcx+8*TICK_SWEPT]
 	sub rax, [rcx+8*TICK_MARKED]
 	mov [rdx+16], rax
-	mov rax, [rcx+8*TICK_RETURNED]
-	sub rax, [rcx+8*TICK_RESUMED]
+	mov rax, [rcx+8*TICK_RESUMED]
+	mov r8, [rcx+8*TICK_SWEPT]
+	cmp rax, r8
+	cmovb rax, r8
+	mov r8, [rcx+8*TICK_RETURNED]
+	sub r8, rax
+	mov rax, r8
 	mov [rdx+64], rax
 	mov ecx, 1000
 	xor r8d, r8d
