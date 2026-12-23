@@ -1,0 +1,391 @@
+import std/crypto/aead
+import std/io
+import std/slices
+import std/tls
+
+const record_change_cipher = 20
+const record_alert = 21
+const record_handshake = 22
+const record_data = 23
+
+const client_hello_kind = 1
+const server_hello_kind = 2
+const ticket_kind = 4
+const encrypted_extensions_kind = 8
+const certificate_kind = 11
+const server_exchange_kind = 12
+const certificate_request_kind = 13
+const server_done_kind = 14
+const certificate_verify_kind = 15
+const client_exchange_kind = 16
+const finished_kind = 20
+const certificate_status_kind = 22
+const key_update_kind = 24
+
+struct Sealer {
+    cipher: aead.Aead
+    iv: u8[]
+    seq: u64
+    secret: u8[]
+    suite: tls.Suite
+    version: i64
+}
+
+fn sealer13(suite: tls.Suite, secret: u8[]) -> *Sealer {
+    let h = tls.suite_hash(suite)
+    let key = tls.expand_label(h, secret, "key", [], tls.key_size(suite))
+    let iv = tls.expand_label(h, secret, "iv", [], 12)
+    new(Sealer { cipher: suite_cipher(suite, key), iv, seq: 0, secret, suite, version: tls.tls13 })
+}
+
+fn sealer12(suite: tls.Suite, key: u8[], iv: u8[]) -> *Sealer {
+    new(Sealer { cipher: suite_cipher(suite, key), iv, seq: 0, secret: [], suite, version: tls.tls12 })
+}
+
+fn suite_cipher(suite: tls.Suite, key: u8[]) -> aead.Aead {
+    tls.cipher(suite, key) catch { _ => panic("tls: a derived key has the wrong size") }
+}
+
+fn next_sealer(s: *Sealer) -> *Sealer {
+    let h = tls.suite_hash(s.suite)
+    sealer13(s.suite, tls.expand_label(h, s.secret, "traffic upd", [], h.size))
+}
+
+fn next_nonce(s: *Sealer) -> u8[] {
+    var count: u8[] = []
+    io.put_be64(mut count, i64%(s.seq))
+    s.seq += 1
+    if s.iv.len == 4 {
+        return slices.concat(s.iv, count)
+    }
+    let out = slices.clone(s.iv)
+    for i in 0..8 {
+        out[4 + i] ^= count[i]
+    }
+    out
+}
+
+fn additional(seq: u64, kind: i64, size: i64) -> u8[] {
+    var out: u8[] = []
+    io.put_be64(mut out, i64%(seq))
+    out.push(u8(kind))
+    io.put_be16(mut out, tls.tls12)
+    io.put_be16(mut out, size)
+    out
+}
+
+fn sealed_record(s: *Sealer, kind: i64, data: u8[], padding: i64) -> u8[] {
+    if s.version == tls.tls12 {
+        return sealed_record12(s, kind, data)
+    }
+    var inner = slices.concat(data, [u8(kind)])
+    for _ in 0..padding {
+        inner.push(0)
+    }
+    var out: u8[] = [23, 3, 3]
+    io.put_be16(mut out, inner.len + s.cipher.tag_size)
+    let sealed = s.cipher.seal(next_nonce(s), inner, slices.clone(out))
+    io.append(mut out, sealed)
+    out
+}
+
+fn sealed_record12(s: *Sealer, kind: i64, data: u8[]) -> u8[] {
+    let seq = s.seq
+    let nonce = next_nonce(s)
+    let explicit: u8[] = if s.iv.len == 4 { nonce[4..] } else { [] }
+    let sealed = s.cipher.seal(nonce, data, additional(seq, kind, data.len))
+    plain_record(kind, slices.concat(explicit, sealed))
+}
+
+fn plain_record(kind: i64, data: u8[]) -> u8[] {
+    var out: u8[] = [u8(kind), 3, 3]
+    io.put_be16(mut out, data.len)
+    io.append(mut out, data)
+    out
+}
+
+struct Opened {
+    kind: i64
+    data: u8[]
+}
+
+fn opened_record(s: *Sealer, header: u8[], body: u8[]) -> Opened? {
+    if s.version == tls.tls12 {
+        return opened_record12(s, header, body)
+    }
+    if i64(header[0]) != record_data {
+        return none
+    }
+    let inner = s.cipher.open(next_nonce(s), body, header) or return none
+    if inner.len == 0 {
+        return none
+    }
+    Opened { kind: i64(inner[inner.len - 1]), data: inner[..inner.len - 1] }
+}
+
+fn opened_record12(s: *Sealer, header: u8[], body: u8[]) -> Opened? {
+    let explicit = if s.iv.len == 4 { 8 } else { 0 }
+    let size = body.len - explicit - s.cipher.tag_size
+    if size < 0 {
+        return none
+    }
+    let kind = i64(header[0])
+    let seq = s.seq
+    var nonce = next_nonce(s)
+    if explicit > 0 {
+        nonce = slices.concat(s.iv, body[..8])
+    }
+    let data = s.cipher.open(nonce, body[explicit..], additional(seq, kind, size)) or return none
+    Opened { kind, data }
+}
+
+struct Wire {
+    from_subject: u8[]
+    to_subject: u8[]
+    chunk: i64
+    respond: fn()
+    reading: *Sealer?
+    writing: *Sealer?
+    handshake: u8[]
+    data: u8[]
+    changes: i64
+    alerted: bool
+    warnings: i64
+    undecryptable: bool
+}
+
+fn wire(chunk: i64) -> *Wire {
+    new(Wire {
+        from_subject: []
+        to_subject: []
+        chunk
+        respond: fn() {}
+        reading: none
+        writing: none
+        handshake: []
+        data: []
+        changes: 0
+        alerted: false
+        warnings: 0
+        undecryptable: false
+    })
+}
+
+fn wire_stream(w: *Wire) -> io.Stream {
+    io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            if w.to_subject.len == 0 {
+                w.respond()
+            }
+            let most = if w.chunk > 0 && w.chunk < w.to_subject.len { w.chunk } else { w.to_subject.len }
+            let n = io.copy(buf, w.to_subject[..most])
+            w.to_subject = w.to_subject[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            io.append(mut w.from_subject, data)
+            data.len
+        }
+        close: fn() {}
+    }
+}
+
+fn send(w: *Wire, kind: i64, data: u8[], padding: i64) {
+    let record = match w.writing {
+        some(s) => sealed_record(s, kind, data, padding)
+        none => plain_record(kind, data)
+    }
+    io.append(mut w.to_subject, record)
+}
+
+fn send_flight(w: *Wire, flight: u8[], fragment: i64) {
+    var at = 0
+    for at < flight.len {
+        let end = if at + fragment < flight.len { at + fragment } else { flight.len }
+        send(w, record_handshake, flight[at..end], 0)
+        at = end
+    }
+}
+
+fn receive_record(w: *Wire) -> bool {
+    if w.from_subject.len < 5 || w.alerted || w.undecryptable {
+        return false
+    }
+    let header = w.from_subject[..5]
+    let end = 5 + io.be16(header, 3)
+    if w.from_subject.len < end {
+        panic("tls: the session wrote part of a record")
+    }
+    let body = w.from_subject[5..end]
+    w.from_subject = w.from_subject[end..]
+    let plain = Opened { kind: i64(header[0]), data: body }
+    let opened: Opened? = match w.reading {
+        some(s) => if s.version == tls.tls13 && i64(header[0]) == record_change_cipher { plain } else { opened_record(s, header, body) }
+        none => plain
+    }
+    let r = opened ?? {
+        w.undecryptable = true
+        return false
+    }
+    if r.data.len > 16384 {
+        panic("tls: the session wrote a record over 16384 bytes")
+    }
+    match r.kind {
+        20 => { w.changes += 1 }
+        21 => {
+            if r.data.len == 2 && r.data[0] == 1 && r.data[1] != 0 {
+                w.warnings += 1
+            } else {
+                w.alerted = true
+            }
+        }
+        22 => { io.append(mut w.handshake, r.data) }
+        23 => { io.append(mut w.data, r.data) }
+        _ => panic("tls: the session wrote a record of an unknown type")
+    }
+    true
+}
+
+fn holds_whole_message(bytes: u8[]) -> bool {
+    bytes.len >= 4 && bytes.len >= 4 + io.be24(bytes, 1)
+}
+
+fn next_message(w: *Wire) -> u8[]? {
+    for !holds_whole_message(w.handshake) {
+        if !receive_record(w) {
+            return none
+        }
+    }
+    let size = 4 + io.be24(w.handshake, 1)
+    let raw = slices.clone(w.handshake[..size])
+    w.handshake = w.handshake[size..]
+    raw
+}
+
+fn message(kind: i64, body: u8[]) -> u8[] {
+    var out: u8[] = [u8(kind)]
+    io.put_be24(mut out, body.len)
+    io.append(mut out, body)
+    out
+}
+
+struct Edit {
+    message: i64
+    operation: i64
+    at: i64
+    data: u8[]
+}
+
+fn read_edits(data: u8[]) -> Edit[] {
+    var out: Edit[] = []
+    var at = 0
+    for at + 4 <= data.len && out.len < 16 {
+        let ends = at + 4 + i64(data[at + 3])
+        let end = if ends < data.len { ends } else { data.len }
+        out.push(Edit {
+            message: i64(data[at] & 15)
+            operation: i64(data[at] >> 4)
+            at: io.be16(data, at + 1)
+            data: data[at + 4..end]
+        })
+        at = end
+    }
+    out
+}
+
+fn edit_bytes(message_index: i64, operation: i64, at: i64, data: u8[]) -> u8[] {
+    var out: u8[] = [u8(message_index | operation << 4)]
+    io.put_be16(mut out, at)
+    io.put_prefixed(mut out, data, 1)
+    out
+}
+
+fn first_byte(data: u8[], fallback: u8) -> u8 {
+    if data.len > 0 { data[0] } else { fallback }
+}
+
+fn edited_body(e: Edit, body: u8[]) -> u8[] {
+    let at = e.at % (body.len + 1)
+    match e.operation {
+        0 => {
+            let out = slices.clone(body)
+            for i, b in e.data {
+                if at + i < out.len {
+                    out[at + i] ^= b
+                }
+            }
+            out
+        }
+        1 => slices.concat(body[..at], slices.concat(e.data, body[at..]))
+        2 => {
+            let end = at + i64(first_byte(e.data, 1))
+            slices.concat(body[..at], if end < body.len { body[end..] } else { [] })
+        }
+        3 => body[..at]
+        7 => e.data
+        _ => body
+    }
+}
+
+fn edited_extensions(e: Edit, exts: tls.Extension[]) -> tls.Extension[] {
+    if e.operation == 10 {
+        return slices.concat(exts, [tls.Extension { kind: e.at, body: e.data }])
+    }
+    if exts.len == 0 {
+        return exts
+    }
+    let at = e.at % exts.len
+    var out = slices.clone(exts)
+    match e.operation {
+        9 => { out[at].body = e.data }
+        11 => { out = slices.concat(exts[..at], exts[at + 1..]) }
+        12 => {
+            if e.data.len > 1 && out[at].body.len > 0 {
+                let changed = slices.clone(out[at].body)
+                changed[i64(e.data[0]) % changed.len] ^= e.data[1]
+                out[at].body = changed
+            }
+        }
+        13 => {
+            let other = (at + 1) % exts.len
+            out[at] = exts[other]
+            out[other] = exts[at]
+        }
+        _ => {}
+    }
+    out
+}
+
+fn extension_block(exts: tls.Extension[]) -> u8[] {
+    var list: u8[] = []
+    for e in exts {
+        tls.put_extension(mut list, e.kind, e.body)
+    }
+    var out: u8[] = []
+    io.put_prefixed(mut out, list, 2)
+    out
+}
+
+fn u16s(values: i64[]) -> u8[] {
+    var out: u8[] = []
+    tls.put_u16_list(mut out, values)
+    out
+}
+
+fn name_list(names: str[]) -> u8[] {
+    var list: u8[] = []
+    for name in names {
+        io.put_prefixed(mut list, bytes(name), 1)
+    }
+    var out: u8[] = []
+    io.put_prefixed(mut out, list, 2)
+    out
+}
+
+fn server_name_body(name: str) -> u8[] {
+    var entry: u8[] = [0]
+    io.put_prefixed(mut entry, bytes(name), 2)
+    var out: u8[] = []
+    io.put_prefixed(mut out, entry, 2)
+    out
+}

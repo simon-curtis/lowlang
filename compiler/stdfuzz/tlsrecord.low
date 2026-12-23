@@ -1,0 +1,330 @@
+import std/io
+import std/slices
+import std/tls
+
+const longest_message = 131396
+const user_canceled = 90
+const longest_fragment = 16384
+
+enum Outcome {
+    Open
+    Closed
+    Failed
+}
+
+struct RecordModel {
+    wire: *Wire
+    version: i64
+    serving: bool
+    data: u8[] = []
+    pending: u8[] = []
+    outcome: Outcome = Outcome.Open
+    refused: bool = false
+    answers: i64 = 0
+    warnings: i64 = 0
+    last: u8[] = []
+}
+
+struct Step {
+    kind: i64
+    parameter: i64
+    data: u8[]
+}
+
+fn read_steps(data: u8[]) -> Step[] {
+    var out: Step[] = []
+    var at = 0
+    for at + 3 <= data.len && out.len < 64 {
+        let ends = at + 3 + i64(data[at + 2])
+        let end = if ends < data.len { ends } else { data.len }
+        out.push(Step { kind: i64(data[at] & 15), parameter: i64(data[at + 1]), data: data[at + 3..end] })
+        at = end
+    }
+    out
+}
+
+fn step_bytes(kind: i64, parameter: i64, data: u8[]) -> u8[] {
+    slices.concat([u8(kind), u8(parameter), u8(data.len)], data)
+}
+
+fn refuse_record(m: *RecordModel) {
+    m.outcome = Outcome.Failed
+}
+
+fn expect_handshake(m: *RecordModel, data: u8[]) {
+    if data.len == 0 {
+        refuse_record(m)
+        return
+    }
+    io.append(mut m.pending, data)
+    for m.outcome == Outcome.Open && holds_whole_message(m.pending) {
+        let size = 4 + io.be24(m.pending, 1)
+        let raw = m.pending[..size]
+        m.pending = m.pending[size..]
+        expect_message_of(m, i64(raw[0]), raw[4..])
+    }
+    if m.pending.len >= 4 && io.be24(m.pending, 1) > longest_message {
+        refuse_record(m)
+    }
+}
+
+fn expect_message_of(m: *RecordModel, kind: i64, body: u8[]) {
+    if body.len > longest_message {
+        refuse_record(m)
+        return
+    }
+    if m.version == tls.tls12 {
+        if kind != (if m.serving { 1 } else { 0 }) {
+            refuse_record(m)
+        } else {
+            m.warnings += 1
+        }
+        return
+    }
+    if kind == ticket_kind && !m.serving {
+        return
+    }
+    if kind != key_update_kind || body.len != 1 || body[0] > 1 || m.pending.len > 0 {
+        refuse_record(m)
+        return
+    }
+    match m.wire.writing {
+        some(s) => { m.wire.writing = next_sealer(s) }
+        none => {}
+    }
+    m.answers += i64(body[0])
+}
+
+fn expect_alert(m: *RecordModel, data: u8[]) {
+    if data.len != 2 {
+        refuse_record(m)
+        return
+    }
+    if data[1] == 0 {
+        m.outcome = Outcome.Closed
+        return
+    }
+    let warning = if m.version == tls.tls12 { data[0] == 1 } else { i64(data[1]) == user_canceled }
+    if warning {
+        return
+    }
+    m.refused = true
+    refuse_record(m)
+}
+
+fn expect_record(m: *RecordModel, kind: i64, data: u8[]) {
+    if data.len > longest_fragment || m.version == tls.tls13 && kind == record_data && m.pending.len > 0 {
+        refuse_record(m)
+        return
+    }
+    match kind {
+        21 => expect_alert(m, data)
+        22 => expect_handshake(m, data)
+        23 => io.append(mut m.data, data)
+        _ => refuse_record(m)
+    }
+}
+
+fn seal_step(m: *RecordModel, kind: i64, data: u8[], padding: i64) {
+    let sealer = m.wire.writing ?? return
+    m.last = sealed_record(sealer, kind, data, padding)
+    io.append(mut m.wire.to_subject, m.last)
+    if m.version == tls.tls12 {
+        expect_record(m, kind, data)
+        return
+    }
+    let inner = slices.concat(data, [u8(kind)])
+    var end = inner.len
+    for end > 0 && inner[end - 1] == 0 {
+        end -= 1
+    }
+    if end == 0 {
+        refuse_record(m)
+        return
+    }
+    expect_record(m, i64(inner[end - 1]), inner[..end - 1])
+}
+
+fn raw_step(m: *RecordModel, record: u8[]) {
+    io.append(mut m.wire.to_subject, record)
+    refuse_record(m)
+}
+
+fn edge_size(which: i64) -> i64 {
+    match which % 6 {
+        0 => 0
+        1 => 1
+        2 => 16383
+        3 => 16384
+        4 => 16385
+        _ => 5000
+    }
+}
+
+fn corrupted(m: *RecordModel, step: Step) -> u8[] {
+    let sealer = m.wire.writing ?? return []
+    let record = sealed_record(sealer, record_data, step.data, 0)
+    record[5 + step.parameter % (record.len - 5)] ^= 0x20
+    record
+}
+
+fn take_step(m: *RecordModel, step: Step) {
+    let update = message(key_update_kind, [u8(step.parameter & 1)])
+    match step.kind {
+        0 => seal_step(m, record_data, step.data, step.parameter)
+        1 => seal_step(m, record_data, io.buffer(edge_size(step.parameter)), 0)
+        2 => seal_step(m, record_handshake, message(ticket_kind, step.data), 0)
+        3 => seal_step(m, record_handshake, update, 0)
+        4 => seal_step(m, record_handshake, step.data, 0)
+        5 => seal_step(m, record_alert, step.data, 0)
+        6 => raw_step(m, plain_record(step.parameter, step.data))
+        7 => raw_step(m, corrupted(m, step))
+        8 => seal_step(m, step.parameter, step.data, 0)
+        9 => raw_step(m, plain_record(record_change_cipher, [1]))
+        10 => split_step(m, message(ticket_kind, step.data), step.parameter)
+        11 => seal_step(m, record_handshake, message(step.parameter & 1, step.data), 0)
+        12 => seal_step(m, record_handshake, [u8(step.parameter & 7), 1, 0, u8(step.parameter >> 7)], 0)
+        13 => seal_step(m, record_handshake, slices.concat(update, step.data), 0)
+        14 => {
+            if m.last.len > 0 {
+                raw_step(m, m.last)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn split_step(m: *RecordModel, raw: u8[], parameter: i64) {
+    let at = 1 + parameter % (raw.len - 1)
+    seal_step(m, record_handshake, raw[..at], 0)
+    if m.outcome == Outcome.Open {
+        seal_step(m, record_handshake, raw[at..], 0)
+    }
+}
+
+fn check_reading(m: *RecordModel, h: *tls.SessionHandle, size: i64) {
+    var got: u8[] = []
+    let buf = io.buffer(size)
+    var ended = false
+    for {
+        let n = tls.read_on(h, buf) or break
+        if n == 0 {
+            ended = true
+            break
+        }
+        io.append(mut got, buf[..n])
+    }
+    if !slices.equal(got, m.data) {
+        panic("tls: the session read other data than was sent")
+    }
+    if ended != (m.outcome == Outcome.Closed) {
+        panic(if ended { "tls: the session read a clean end that was not sent" } else { "tls: the session did not read the end of the data" })
+    }
+    let again = tls.read_on(h, buf) or -1
+    if again != (if ended { 0 } else { -1 }) {
+        panic("tls: the session read on after its end")
+    }
+}
+
+fn check_writing(m: *RecordModel, h: *tls.SessionHandle) {
+    let w = m.wire
+    w.data = []
+    let text = bytes("written after the last record")
+    let written = tls.write_on(h, text) or -1
+    if (written < 0) != (m.outcome == Outcome.Failed) {
+        panic("tls: the session writes after a failure or refuses to write without one")
+    }
+    var answers = 0
+    for receive_record(w) {
+        for holds_whole_message(w.handshake) {
+            let raw = next_message(w) ?? break
+            if !slices.equal(raw, message(key_update_kind, [0])) {
+                panic("tls: the session answered with another message")
+            }
+            answers += 1
+            match w.reading {
+                some(s) => { w.reading = next_sealer(s) }
+                none => {}
+            }
+        }
+    }
+    if w.undecryptable || answers != m.answers || w.warnings != m.warnings {
+        panic("tls: the session sent other records than expected")
+    }
+    if written > 0 && !slices.equal(w.data, text) {
+        panic("tls: the session wrote other data")
+    }
+    if w.alerted != (m.outcome == Outcome.Failed && !m.refused) {
+        panic("tls: the session sent an alert without a fault or none for a fault")
+    }
+}
+
+fn record_choice(first: u8) -> Choice {
+    let old = first & 1 == 1
+    var choice = read_choice([if old { 1 } else { 0 }, 0, 0, 0, u8((first >> 4 & 3) << 2)])
+    let suite = i64(first >> 2 & 3) % 3
+    choice.suite = if first & 2 != 0 && old { 3 + suite } else { suite }
+    choice
+}
+
+fn tls_record_target() -> Case {
+    let ring = new(Keyring { made: [:] })
+    Case {
+        name: "tls_record"
+        accepts: fn(data: u8[]) -> bool {
+            if data.len < 2 {
+                return false
+            }
+            let p = new_peer(ring, record_choice(data[0]), [])
+            let h = (if data[0] & 2 == 0 { client_handshake(p) } else { server_handshake(p) }) ?? panic("tls: the honest handshake failed")
+            let m = new(RecordModel { wire: p.wire, version: h.version, serving: data[0] & 2 != 0 })
+            for step in read_steps(data[2..]) {
+                if m.outcome != Outcome.Open || step.kind == 15 {
+                    break
+                }
+                take_step(m, step)
+            }
+            check_reading(m, h, 1 + i64(data[1]) * 100)
+            check_writing(m, h)
+            m.outcome != Outcome.Failed
+        }
+        seeds: record_seeds
+        tokens: record_tokens()
+    }
+}
+
+fn joined_steps(parts: u8[][]) -> u8[] {
+    var out: u8[] = []
+    for p in parts {
+        io.append(mut out, p)
+    }
+    out
+}
+
+fn record_seeds() -> u8[][] {
+    let hello = step_bytes(0, 5, bytes("hello"))
+    let update = step_bytes(3, 1, [])
+    let again = step_bytes(0, 0, bytes("again"))
+    let close = step_bytes(5, 0, [1, 0])
+    var out: u8[][] = []
+    for side in 0..2 {
+        let ticket = if side == 0 { step_bytes(10, 6, bytes("ticket")) } else { [] }
+        let steps = joined_steps([hello, update, ticket, again])
+        let renegotiation = step_bytes(11, side, [])
+        out.push(joined_steps([[u8(side * 2), 3], steps, close]))
+        out.push(joined_steps([[u8(side * 2 + 1), 0], hello, renegotiation, step_bytes(5, 0, [1, 90]), close]))
+        out.push(joined_steps([[u8(side * 2 + 4), 200], step_bytes(1, 3, []), steps]))
+    }
+    out
+}
+
+fn record_tokens() -> str[] {
+    var out: str[] = []
+    for kind in 0..16 {
+        out.push(str(step_bytes(kind, 1, [1])))
+        out.push(str(step_bytes(kind, 0, [])))
+    }
+    out.push(str(message(key_update_kind, [1])))
+    out.push(str(message(ticket_kind, [])))
+    out
+}
