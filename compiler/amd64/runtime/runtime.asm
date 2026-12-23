@@ -72,6 +72,8 @@ rt_vsign64:
 	.quad 0x8000000000000000
 rt_simd_sse2:
 	.asciz "LOW_SIMD=sse2"
+rt_simd_ssse3:
+	.asciz "LOW_SIMD=ssse3"
 rt_simd_avx512:
 	.asciz "LOW_SIMD=avx512"
 rt_nl:
@@ -3223,6 +3225,9 @@ rt_seed_fallback:
 	.globl rt_simd_tier
 rt_simd_tier:
 	.byte 0
+	.globl rt_ssse3
+rt_ssse3:
+	.byte 0
 rt_avx512_capable:
 	.byte 0
 
@@ -3238,6 +3243,10 @@ rt_cpu_init:
 	mov eax, 1
 	xor ecx, ecx
 	cpuid
+	mov r8d, ecx
+	shr r8d, 9
+	and r8d, 1
+	mov byte ptr [rip+rt_ssse3], r8b
 	mov r8d, ecx
 	and r8d, 0x18000000
 	cmp r8d, 0x18000000
@@ -3279,8 +3288,17 @@ rt_cpu_init:
 	repe cmpsb
 	jne 5f
 	mov byte ptr [rip+rt_simd_tier], 0
+	mov byte ptr [rip+rt_ssse3], 0
 	jmp 9f
 5:
+	mov rsi, [r12]
+	lea rdi, [rip+rt_simd_ssse3]
+	mov ecx, 15
+	repe cmpsb
+	jne 7f
+	mov byte ptr [rip+rt_simd_tier], 0
+	jmp 9f
+7:
 	mov rsi, [r12]
 	lea rdi, [rip+rt_simd_avx512]
 	mov ecx, 16
