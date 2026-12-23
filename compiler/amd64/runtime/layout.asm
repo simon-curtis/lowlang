@@ -92,6 +92,10 @@
 	.set GC_OFF, 1
 	.set GC_STRESS, 2
 	.set GC_EVERY, 3
+	.set GC_POLL, 4
+	.set SITE_SHIFT, 16
+	.set SITE_SURE, 16
+	.set SITE_YIELD, 1023
 	.set TICK_ENTER, 0
 	.set TICK_STOPPED, 1
 	.set TICK_MARKED, 2
@@ -100,6 +104,7 @@
 	.set TICK_RETURNED, 5
 	.set STRESS_WORDS, 8192
 	.set GROWTH_LIMIT, 8388608
+	.set MIN_THRESHOLD, 524288
 
 	.set GCW_MARK, 1
 	.set GCW_SWEEP, 2

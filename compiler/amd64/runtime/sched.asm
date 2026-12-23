@@ -162,6 +162,12 @@ rt_exitc:
 	movq [rsp+8], xmm1
 	mov edi, INC
 	call rt_m_running
+	cmp byte ptr [rip+rt_gc_mode], GC_POLL
+	jne 1f
+	TLS_GET rdi, TLS_G
+	mov rdi, [rdi+G_PC]
+	call rt_gc_at_site
+1:
 	movq xmm0, [rsp]
 	movq xmm1, [rsp+8]
 	add rsp, 24
@@ -179,7 +185,10 @@ rt_exitc:
 rt_stop_here:
 	SAVE_ALL
 	TLS_GET rax, TLS_G
+	test rax, rax
+	jz 1f
 	mov [rax+G_SCANLO], rsp
+1:
 	TLS_GET rbx, TLS_M
 	mov eax, STOPPED
 	xchg [rbx+M_STATE], rax
@@ -1259,7 +1268,19 @@ rt_poll:
 
 rt_poll_run:
 	SAVE_ALL
-	TLS_CLEAR_FLAG
+	call rt_poll_arm
+	cmp byte ptr [rip+rt_gc_mode], GC_POLL
+	jne 3f
+	TLS_GET rdi, TLS_G
+	mov rdi, [rdi+G_PC]
+	call rt_gc_at_site
+	test eax, eax
+	jnz 3f
+	cmp dword ptr [rip+rt_stop], 0
+	jne 3f
+	test ecx, SITE_YIELD
+	jnz 2f
+3:
 	cmp dword ptr [rip+rt_stop], 0
 	je 1f
 	call rt_stop_here
@@ -1475,11 +1496,19 @@ rt_schedule:
 11:
 	mov edi, IDLE
 	call rt_m_running
+	cmp byte ptr [rip+rt_gc_mode], GC_POLL
+	je 14f
+12:
 	mov qword ptr [r12+G_STATUS], G_RUNNING
 	TLS_SET TLS_G, r12
 	mov [rbx+M_CURG], r12
 	mov rdi, r12
 	jmp rt_resume
+14:
+	call rt_poll_arm
+	mov rdi, [r12+G_PC]
+	call rt_gc_at_site
+	jmp 12b
 
 rt_sysmon_start:
 	mov eax, 1

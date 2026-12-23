@@ -1490,7 +1490,7 @@ rt_alloc_bump:
 	cmp qword ptr [rax+G_ALLOC_WATCH], 0
 	jne 9f
 	cmp byte ptr [rip+rt_gc_mode], GC_EVERY
-	jne 8f
+	jb 8f
 9:
 	lea rdi, [rdx-1]
 	jmp rt_alloc_large
@@ -1670,7 +1670,7 @@ rt_alloc_body:
 	cmp rax, [rip+rt_gc_threshold]
 	jb 1f
 	push rsi
-	call rt_gc
+	call rt_gc_for_alloc
 	pop rsi
 1:
 	push rsi
@@ -1833,7 +1833,10 @@ rt_gc:
 	mov edi, TICK_ENTER
 	call rt_gc_stamp
 	TLS_GET rax, TLS_G
+	test rax, rax
+	jz 1f
 	mov [rax+G_SCANLO], rsp
+1:
 	call rt_world_stop
 	mov edi, TICK_STOPPED
 	call rt_gc_stamp
@@ -2686,7 +2689,7 @@ rt_world_start:
 	lea rdi, [rip+rt_stop]
 	mov esi, 0x7fffffff
 	call rt_futex_wake
-	TLS_CLEAR_FLAG
+	call rt_poll_arm
 	pop rbx
 	ret
 
