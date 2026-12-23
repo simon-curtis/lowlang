@@ -392,6 +392,11 @@ rt_os_tls:
 	call rt_tcb_init
 	mov rcx, [rip+rt_tls_slot]
 	mov qword ptr gs:[rcx], rax
+	OS_ENTER
+	lea rcx, [rsp+48]
+	mov dword ptr [rcx], FAULT_STACK
+	WIN SetThreadStackGuarantee
+	OS_LEAVE
 	mov rax, qword ptr gs:[TEB_STACK_BASE]
 	mov [rbx+M_OSBASE], rax
 	mov rax, qword ptr gs:[TEB_STACK_LIMIT]
