@@ -1595,6 +1595,24 @@ An arm body is an expression, or `break`, `continue`, `return` or `fail`.
 
 A capitalized name that is not a variant is an error, so a mistyped variant is never taken for a binding.
 
+**Alternatives.** `|` between the patterns of an arm means "either": `346 | 350 => ...` matches both numbers. It joins variant, test and operator arms in any mix, as in `Circle | Square`, `"y" | "yes"` and `< 0 | > 100`. The patterns are tried from left to right.
+
+- An arm with `|` binds no names. `Circle(_) | Square(_)` is allowed and `Circle(r) | Square(r)` is an error.
+- `_` or a binding cannot stand beside `|`.
+- A bitwise OR in an arm goes in parentheses: `(read | write) => ...` and `& (read | write) != 0 => ...`.
+- A line may end with `|`, and the arm goes on in the next line.
+
+```low
+fn status(code: i64) -> str {
+    match code {
+        200 | 201 | 204 => "done",
+        301 | 302 => "moved",
+        < 100 | >= 600 => "invalid",
+        _ => "other"
+    }
+}
+```
+
 **Test arms.** A test arm is an expression compared with `==`. `4 => ...` means `== 4 => ...` and `(base + 1) => ...` means `== base + 1 => ...`. A `match` with a test arm must end with `_`. A bare name is a variant or a binding, so write `(limit) => ...` to compare against a variable.
 
 **Operator arms.** An arm that starts with a binary operator tests the subject. `% 3 == 0 => ...` means `subject % 3 == 0`. The subject is on the left, and ordinary precedence applies after it.
@@ -1652,11 +1670,11 @@ An enum whose variants all have no payload is a single word. Otherwise an enum i
 
 `e.index` compiles to the tag plus a constant when every variant's index is its tag plus that constant. Otherwise it compiles to a switch on the tag, as for a `match`. The default of that switch is the index shared by the most variants.
 
-Code generation for a `match` depends on its arms. The rules below apply when the arms before the last are all distinct variants of one enum, or all distinct integer or character literals of one type.
+Code generation for a `match` depends on its arms. The rules below count the patterns of the arms before the last, so `1 | 2 => ...` counts as two. They apply when those patterns are all distinct variants of one enum, or all distinct integer or character literals of one type.
 
-| Arms | Compiles to |
+| Patterns | Compiles to |
 | --- | --- |
-| At least 12, with values that span at most 4096 and at most three times the arm count | A `switch` block. The backend emits a bounds check and an indirect jump through a table of 32-bit offsets. |
+| At least 12, with values that span at most 4096 and at most three times the pattern count | A `switch` block. The backend emits a bounds check and an indirect jump through a table of 32-bit offsets. |
 | 48 or more, without that density | A binary search over the values. |
 | Fewer | The chain of comparisons. |
 
@@ -3508,6 +3526,7 @@ Every compile error and warning carries a code, printed after the message in bra
 | `main-use` | error | A function, drop or field default uses what the statements outside a function produce. | `fn f() { main() }` beside top-level statements |
 | `manifest` | error | A `build.low` holds something its reader does not accept. | `version("one")` in `build.low` |
 | `map-key` | error | A map key type is not an integer, bool, str or pointer. | `let m: [f64: i64] = [:]` |
+| `match-alternative` | error | One side of `\|` in a match arm binds a name or matches everything. | `Circle(r) \| Square(r) => r` |
 | `match-pattern` | error | A match arm's pattern does not fit the subject. | `enum E { A }` then `match E.A { _(x) => 1 }` |
 | `match-subject` | error | The match subject is used outside a match arm. | a value arm written outside `match` |
 | `match-type` | error | A `match` subject has no value. | `match print("a") { _ => 1 }` |
