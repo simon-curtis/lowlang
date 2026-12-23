@@ -190,7 +190,7 @@ Builds each named program and places its executable in `LOW_BIN`, or in `bin` in
 An operand names a repository when it starts with `https://`. An operand without it names one when it is a repository path whose first segment holds a `.`, such as `github.com/acme/tool`, does not end in `.low`, and names no file or directory. A final `.git` is dropped.
 
 - The commit of the branch or tag is fetched from `https://<source>` without its history, as `git clone --depth 1` fetches it, into the mirror of the repository in [the module cache](#the-module-cache). A mirror that lacks the commit fetches only the objects it is missing. A mirror that holds more than 16 packs after a fetch is repacked to hold that commit alone.
-- `LOW_HOME/repos/<source>` is made to hold the tree of the commit. A file whose bytes already match is left alone, the others are written, and a path the commit lacks is removed. The tree is updated in place, and an install that stops part way leaves a mixed tree, which the next `low install` or `low upgrade` of the repository completes.
+- `LOW_HOME/repos/<source>` is made to hold the tree of the commit. A file whose bytes already match is left alone, the others are written in parallel, and a path the commit lacks is removed. `LOW_HOME/repos/<source>@files` records the blob, size and modification time of each file, and a file that still has all three is not read again. The tree is updated in place, and an install that stops part way leaves a mixed tree, which the next `low install` or `low upgrade` of the repository completes.
 - The commit is the tip of the branch the repository's `HEAD` points to. `<source>@<ref>` takes the tip of the branch `<ref>`, or without such a branch the commit of the tag `<ref>`.
 - The repository holds a `build.low` at its root. `low install` builds every program it declares, or the root when it declares none and holds `.low` files. Its `pre_build` and `post_build` hooks run.
 - A program that an earlier install of the repository placed and the new commit does not declare is removed, with a `removed` row.
@@ -230,7 +230,7 @@ Rebuilds each named program that `installed.json` records, with the configuratio
 $ low uninstall <name>...
 ```
 
-Removes the executable of each named program, its `<name>.old<n>` files and its member of `installed.json`, and prints a `removed` row. It removes `LOW_HOME/repos/<source>` with the last program of a repository. A name that is not recorded is an error.
+Removes the executable of each named program, its `<name>.old<n>` files and its member of `installed.json`, and prints a `removed` row. It removes `LOW_HOME/repos/<source>` and `LOW_HOME/repos/<source>@files` with the last program of a repository. A name that is not recorded is an error.
 
 ### low list
 

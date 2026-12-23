@@ -1,6 +1,27 @@
 import std/archive
+import std/builder
 import std/file
 import std/git
+import std/math
+import std/parallel
+import std/slices
+import std/text
+
+const write_batch = 256
+
+struct Stamp {
+    id: str
+    size: i64
+    modified: i64
+}
+
+struct TreeUpdate {
+    repo: *git.Repository
+    dir: str
+    known: [str: Stamp]
+    files: git.ExportEntry[]
+    stamps: Stamp?[]
+}
 
 fn update_tree(repo: *git.Repository, source: str, commit: str, dir: str) ! Error {
     let entries = git.export_entries(repo, commit) catch {
@@ -12,16 +33,161 @@ fn update_tree(repo: *git.Repository, source: str, commit: str, dir: str) ! Erro
         wanted[entry.path] = entry.mode
     }
     remove_strays(dir, "", wanted)?
+    var files: git.ExportEntry[] = []
     var links: git.ExportEntry[] = []
     for entry in entries {
         match entry.mode {
             Symlink => links.push(entry)
-            _ => repo.place_entry(entry, file.child_path(dir, entry.path))?
+            File => files.push(entry)
+            Executable => files.push(entry)
+            _ => place_dir(file.child_path(dir, entry.path))?
         }
     }
+    let up = new(TreeUpdate { repo, dir, known: read_stamps(dir), files, stamps: [] })
+    up.keep_files()?
+    up.write_files()?
     for entry in links {
         repo.place_link(entry, file.child_path(dir, entry.path))?
     }
+    up.save_stamps()?
+}
+
+/// Removes the tree that `checkout` placed at `dir` and its record of the files.
+pub fn discard(dir: str) ! Error {
+    for location in [stamps_file(dir), dir] {
+        if !file.exists(location) {
+            continue
+        }
+        file.remove_all(location) catch {
+            e => fail Failed("remove {location}: {e}")
+        }
+    }
+}
+
+fn stamps_file(dir: str) -> str {
+    "{dir}@files"
+}
+
+fn read_stamps(dir: str) -> [str: Stamp] {
+    let known: [str: Stamp] = [:]
+    let content = file.read_text(stamps_file(dir)) or return known
+    for line in text.split(content, 0) {
+        let fields = text.split_n(line, " ", 4)
+        if fields.len != 4 {
+            continue
+        }
+        let size = text.parse_int(fields[1]) or continue
+        let modified = text.parse_int(fields[2]) or continue
+        known[fields[3]] = Stamp { id: fields[0], size, modified }
+    }
+    known
+}
+
+fn save_stamps(up: *TreeUpdate) ! Error {
+    var content = builder.builder()
+    for i, entry in up.files {
+        let stamp = up.stamps[i] ?? continue
+        builder.write(mut content, "{stamp.id} {stamp.size} {stamp.modified} {entry.path}\0")
+    }
+    let location = stamps_file(up.dir)
+    file.write_file(location, builder.to_bytes(content)) catch {
+        e => fail Failed("write {location}: {e}")
+    }
+}
+
+fn stamp_of(id: str, info: file.Info) -> Stamp {
+    Stamp { id, size: info.size, modified: info.modified * 1_000_000_000 + info.modified_subsec_nanos }
+}
+
+fn target_of(up: *TreeUpdate, entry: git.ExportEntry) -> str {
+    file.child_path(up.dir, entry.path)
+}
+
+fn keep_files(up: *TreeUpdate) ! Error {
+    let unknown: Stamp?[] = [none]
+    up.stamps = slices.repeat(unknown, up.files.len)
+    let failed = parallel.try_each(up.files.len, fn(i: i64) -> Error? {
+        up.keep_file(i) catch {
+            e => return some(e)
+        }
+        none
+    })
+    match failed {
+        some(e) => fail e
+        none => {}
+    }
+}
+
+fn keep_file(up: *TreeUpdate, i: i64) ! Error {
+    let entry = up.files[i]
+    let target = up.target_of(entry)
+    let info = file.stat(target) or return
+    let stamp = stamp_of(entry.id, info)
+    if !up.recorded(entry.path, stamp) && !holds_blob(target, entry.id) {
+        return
+    }
+    match_mode(target, info, entry.mode)?
+    up.stamps[i] = some(stamp)
+}
+
+fn recorded(up: *TreeUpdate, path: str, stamp: Stamp) -> bool {
+    let known = up.known[path] ?? return false
+    known.id == stamp.id && known.size == stamp.size && known.modified == stamp.modified
+}
+
+fn write_files(up: *TreeUpdate) ! Error {
+    var missing: i64[] = []
+    for i in 0..up.files.len {
+        if up.stamps[i] == none {
+            missing.push(i)
+        }
+    }
+    var start = 0
+    for start < missing.len {
+        let end = math.min(start + write_batch, missing.len)
+        up.write_batch_of(missing[start..end])?
+        start = end
+    }
+}
+
+fn write_batch_of(up: *TreeUpdate, batch: i64[]) ! Error {
+    var blobs: u8[][] = []
+    for i in batch {
+        blobs.push(up.repo.blob_of(up.files[i])?)
+    }
+    let failed = parallel.try_each(batch.len, fn(n: i64) -> Error? {
+        up.write_file_at(batch[n], blobs[n]) catch {
+            e => return some(e)
+        }
+        none
+    })
+    match failed {
+        some(e) => fail e
+        none => {}
+    }
+}
+
+fn write_file_at(up: *TreeUpdate, i: i64, data: u8[]) ! Error {
+    let entry = up.files[i]
+    let target = up.target_of(entry)
+    let mode = if entry.mode == git.Mode.Executable { 0o755 } else { 0o644 }
+    archive.write_file(target, data, mode) catch {
+        e => fail Failed("write {target}: {e}")
+    }
+    up.stamps[i] = some(stamp_of(entry.id, stat_of(target)?))
+}
+
+fn stat_of(target: str) -> file.Info ! Error {
+    file.stat(target) catch {
+        e => fail Failed("read {target}: {e}")
+    }
+}
+
+fn blob_of(repo: *git.Repository, entry: git.ExportEntry) -> u8[] ! Error {
+    let blob = git.read(repo, entry.id) catch {
+        e => fail Failed("read {entry.path}: {git.message(e)}")
+    }
+    blob.data
 }
 
 fn remove_strays(root: str, inside: str, wanted: [str: git.Mode]) ! Error {
@@ -55,24 +221,9 @@ fn stays(found: file.Entry, wanted: git.Mode?) -> bool {
     }
 }
 
-fn place_entry(repo: *git.Repository, entry: git.ExportEntry, target: str) ! Error {
-    if entry.mode == git.Mode.Dir || entry.mode == git.Mode.Submodule {
-        archive.make_dir(target, 0o755) catch {
-            e => fail Failed("create {target}: {e}")
-        }
-        return
-    }
-    let executable = entry.mode == git.Mode.Executable
-    let mode = if executable { 0o755 } else { 0o644 }
-    if holds_blob(target, entry.id) {
-        match_mode(target, executable, mode)?
-        return
-    }
-    let blob = git.read(repo, entry.id) catch {
-        e => fail Failed("read {entry.path}: {git.message(e)}")
-    }
-    archive.write_file(target, blob.data, mode) catch {
-        e => fail Failed("write {target}: {e}")
+fn place_dir(target: str) ! Error {
+    archive.make_dir(target, 0o755) catch {
+        e => fail Failed("create {target}: {e}")
     }
 }
 
@@ -81,23 +232,18 @@ fn holds_blob(target: str, id: str) -> bool {
     git.hash_object(git.Kind.Blob, data) == id
 }
 
-fn match_mode(target: str, executable: bool, mode: i64) ! Error {
-    let info = file.stat(target) catch {
-        e => fail Failed("read {target}: {e}")
-    }
+fn match_mode(target: str, info: file.Info, mode: git.Mode) ! Error {
+    let executable = mode == git.Mode.Executable
     if (info.mode & 0o100 != 0) == executable {
         return
     }
-    file.chmod(target, mode) catch {
+    file.chmod(target, if executable { 0o755 } else { 0o644 }) catch {
         e => fail Failed("change the mode of {target}: {e}")
     }
 }
 
 fn place_link(repo: *git.Repository, entry: git.ExportEntry, target: str) ! Error {
-    let blob = git.read(repo, entry.id) catch {
-        e => fail Failed("read {entry.path}: {git.message(e)}")
-    }
-    archive.symlink(target, str(blob.data)) catch {
+    archive.symlink(target, str(repo.blob_of(entry)?)) catch {
         e => fail Failed("link {target}: {e}")
     }
 }
