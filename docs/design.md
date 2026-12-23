@@ -8764,7 +8764,7 @@ Authentication is the SASL exchange of the specification. A client:
 | --- | --- |
 | `connect_session`, `connect_system` and `connect_addresses` | Open a `Connection`. |
 | `connect_over` | Takes an open `net.ConnHandle` and says whether to send `Hello`. |
-| `accept_over` | The server side. |
+| `accept_over` | The server side. It holds the incoming messages until `begin` or the first `add_filter`. |
 
 `Connection` is the owner of a `ConnectionHandle`. The handle shares one reader green thread, which matches replies to calls by serial. That thread offers every other message to the filters added with `add_filter`, and it ends when the socket closes.
 
@@ -8795,7 +8795,7 @@ A method return carries the descriptors that came with its message. Descriptors 
 
 | Function | Behaviour |
 | --- | --- |
-| `serve` | Makes a `Service`, a filter that answers every method call that arrives. It answers with `UnknownObject` for a path nothing is exported at. |
+| `serve` | Makes a `Service`, a filter that answers every method call that arrives. It answers with `UnknownObject` for a path nothing is exported at. It does not start an accepted connection, so a server exports its objects and then calls `begin`. |
 | `export` | Takes an `InterfaceSpec`, which holds methods, properties and signals. |
 | `emit_changed` | Sends `PropertiesChanged`. |
 
