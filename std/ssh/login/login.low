@@ -1,3 +1,4 @@
+import std/atomic
 import std/io
 import std/net
 import std/os
@@ -10,6 +11,8 @@ import std/sys
 import std/term
 import std/text
 import std/time
+
+const terminal_backlog = 262144
 
 /// The account a login session runs as.
 pub struct Account {
@@ -296,7 +299,7 @@ fn start_local(config: Config, account: Account, r: Request, record: fn(Record))
 ///
 /// With a `pty-req`, a session runs on a new pseudoterminal that is its controlling terminal. `window-change` resizes the terminal and `signal` signals its process group. Without a `pty-req`, its standard streams are pipes, and standard error is the channel's extended data.
 ///
-/// When the child ends, the channel gets `exit-status` or `exit-signal`, then EOF and close. If the channel closes first, the handler hangs up the child's process group.
+/// When the child ends, the client gets everything the child wrote, however slowly it reads. Then the channel gets `exit-status` or `exit-signal`, then EOF and close. If the channel closes first, the handler hangs up the child's process group.
 pub fn handler(config: Config) -> fn(ssh.Incoming) {
     fn(inc) { open(inc, config) }
 }
@@ -559,17 +562,63 @@ fn run_pipes(s: *Session, child: Started) {
     s.finish(status)
 }
 
+struct TerminalCopy {
+    master: sys.FdHandle
+    parked: atomic.Bool
+    relayed: atomic.Int
+    done: chan[bool]
+}
+
 fn run_terminal(s: *Session, child: Started, master: sys.FdHandle) {
-    let done = chan[bool](1)
-    let stream = sys.stream_on(master)
-    spawn copy_from_channel(s.ch, stream, false)
-    spawn copy_to_channel(s.ch, stream, false, done)
+    let copy = new(TerminalCopy { master, parked: atomic.boolean(false), relayed: atomic.int(0), done: chan[bool](1) })
+    spawn copy_from_channel(s.ch, sys.stream_on(master), false)
+    spawn copy_terminal(s.ch, copy)
     let status = child.wait()
-    select {
-        finished = <-done => {}
-        after(200) => {}
-    }
+    copy.drain()
     s.finish(status)
+}
+
+fn copy_terminal(h: *ssh.ChannelHandle, copy: *TerminalCopy) {
+    let buf = io.buffer(32768)
+    for {
+        let n = copy.read_parked(buf) or 0
+        if n == 0 {
+            break
+        }
+        ssh.write_on(h, buf[..n]) or break
+        atomic.add_int(copy.relayed, n)
+    }
+    copy.done <- true
+}
+
+fn read_parked(copy: *TerminalCopy, buf: u8[]) -> i64 ! io.Error {
+    using lease = sys.enter(copy.master)?
+    for {
+        let n = sys.try_read(copy.master.fd, buf) catch {
+            WouldBlock => -1
+            e => fail e
+        }
+        if n >= 0 {
+            return n
+        }
+        atomic.store_bool(copy.parked, true)
+        sys.wait_input(copy.master.fd)
+        atomic.store_bool(copy.parked, false)
+    }
+}
+
+fn drain(copy: *TerminalCopy) {
+    let before = atomic.load_int(copy.relayed)
+    for !copy.is_drained() && atomic.load_int(copy.relayed) - before < terminal_backlog {
+        select {
+            finished = <-copy.done => return
+            after(10) => {}
+        }
+    }
+}
+
+fn is_drained(copy: *TerminalCopy) -> bool {
+    atomic.load_bool(copy.parked) && !sys.readable_now(copy.master.fd)
 }
 
 fn finish(s: *Session, status: process.Exit) {
