@@ -1,3 +1,4 @@
+import std/crypto/x509
 import std/io
 import std/testing
 
@@ -169,4 +170,117 @@ fn test_a_new_read_key_refuses_a_message_begun_under_the_old_one(t: *testing.T) 
     let f = fed([])
     f.channel.pending = [8]
     t.is_true(failure(fn() { set_read_key(f.channel, Suite.Aes128Gcm, secret())? }) == some(io.Error.Malformed))
+}
+
+fn test_a_key_update_changes_the_read_key(t: *testing.T) {
+    let old = traffic_key()
+    let next = fed([])
+    next.channel.version = tls13
+    next.channel.write_key = some(updated(old) or return t.error("the key did not update"))
+    var after: u8[] = []
+    seal_into(next.channel, mut after, 23, bytes("after"))
+    let f = reading(joined([sealed([handshake([24, 0, 0, 1, 0])]), after]), false)
+    let buf = io.buffer(64)
+    let n = read_on(established(f), buf) catch { e => return t.error("read failed: {e}") }
+    t.equal(str(buf[..n]), "after")
+}
+
+fn test_a_message_over_the_limit_is_refused_at_its_header(t: *testing.T) {
+    let f = reading(sealed([handshake([4, 0xFF, 0xFF, 0xFF])]), false)
+    t.is_true(failure(fn() { let _ = read_on(established(f), io.buffer(64))? }) == some(io.Error.TooLarge))
+}
+
+fn test_a_failed_session_does_not_write(t: *testing.T) {
+    let f = reading(sealed([handshake([99, 0, 0, 0])]), false)
+    let s = established(f)
+    t.is_true(failure(fn() { let _ = read_on(s, io.buffer(64))? }) == some(io.Error.Malformed))
+    t.is_true(failure(fn() { let _ = write_on(s, bytes("more"))? }) != none)
+}
+
+fn hello_of(suites: i64[], shares: Share[]) -> u8[] {
+    let config = Config { server_name: "localhost", min_version: tls13 }
+    client_hello(config, Offer { random: io.buffer(32), session_id: io.buffer(32), suites, groups: [group_x25519], parameters: none }, shares, [])
+}
+
+fn accepts_hello(kind: i64, body: u8[]) -> bool {
+    var hello: u8[] = [3, 3]
+    io.append(mut hello, io.buffer(32))
+    io.append(mut hello, [0, 0, 2, 0x13, 0x01, 1, 0])
+    var exts: u8[] = []
+    put_extension(mut exts, kind, body)
+    io.put_prefixed(mut hello, exts, 2)
+    let _ = parse_client_hello(hello) or return false
+    true
+}
+
+fn test_an_extension_with_bytes_after_its_list_is_malformed(t: *testing.T) {
+    t.equal(accepts_hello(51, [0, 5, 0, 0x1D, 0, 1, 7]), true)
+    t.equal(accepts_hello(51, [0, 5, 0, 0x1D, 0, 1, 7, 9]), false)
+    t.equal(accepts_hello(16, [0, 3, 2, 'h', '2']), true)
+    t.equal(accepts_hello(16, [0, 3, 2, 'h', '2', 9]), false)
+}
+
+fn last_alert(sent: u8[]) -> i64 {
+    if sent.len < 7 || sent[sent.len - 7] != 21 {
+        return -1
+    }
+    i64(sent[sent.len - 1])
+}
+
+fn test_a_server_that_changes_the_suite_after_a_retry_is_refused(t: *testing.T) {
+    let tape = new(Buffered { bytes: [] })
+    let sent = new(Buffered { bytes: [] })
+    let id = io.buffer(32)
+    var stage = 0
+    let answers = io.Stream {
+        read: fn(buf) -> i64 ! io.Error {
+            if tape.bytes.len == 0 && stage < 2 {
+                io.copy(id, sent.bytes[5 + 4 + 2 + 32 + 1..])
+                let retry = stage == 0
+                let suite = if retry { Suite.Aes128Gcm } else { Suite.Aes256Gcm }
+                let random = if retry { retry_random() } else { io.buffer(32) }
+                let hello = server_hello(random, id, suite, group_p256, io.buffer(65), retry)
+                append_records(fed([]).channel, mut tape.bytes, 22, hello)
+                stage += 1
+            }
+            let n = io.copy(buf, tape.bytes)
+            tape.bytes = tape.bytes[n..]
+            n
+        }
+        write: fn(data) -> i64 ! io.Error {
+            io.append(mut sent.bytes, data)
+            data.len
+        }
+        close: fn() {}
+    }
+    let config = Config { verify: false, groups: [group_x25519, group_p256], min_version: tls13 }
+    let refused = client_refused(answers, config)
+    t.equal(refused, true)
+    t.equal(stage, 2)
+    t.equal(last_alert(sent.bytes), 47)
+}
+
+fn client_refused(s: io.Stream, config: Config) -> bool {
+    let _ = client_handle(s, config) catch {
+        Malformed => return true
+        _ => return false
+    }
+    false
+}
+
+fn test_a_client_that_changes_its_suite_after_a_retry_is_refused(t: *testing.T) {
+    let share = ephemeral_share(group_x25519) or return
+    let f = fed(joined([plain(22, hello_of([0x1301], [])), plain(22, hello_of([0x1302], [share]))]))
+    let config = Config { certificates: [[0]], key: x509.PrivateKey.Ed25519(io.buffer(32)) }
+    let kind = server_failure(f.stream, config)
+    t.equal(kind, "unsupported")
+    t.equal(last_alert(f.sent.bytes), 47)
+}
+
+fn server_failure(s: io.Stream, config: Config) -> str {
+    let _ = server_handle(s, config) catch {
+        Unsupported => return "unsupported"
+        _ => return "another error"
+    }
+    "accepted"
 }
