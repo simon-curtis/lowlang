@@ -1,0 +1,614 @@
+import ast
+import diag
+import lexer
+import std/text
+import types
+
+struct Out {
+    local: *ast.Local
+    name: str
+}
+
+/// The steps of one function while they are built.
+struct Body {
+    g: *Generator
+    entry: *Entry
+    ret: *types.Type
+    outs: []Out = []
+    steps: []Step = []
+    temps: i64 = 0
+    loops: i64 = 0
+    names: [*ast.Local: str] = [:]
+    taken: [str: bool] = [:]
+    settled: [str: bool] = [:]
+    subjects: []str = []
+}
+
+/// The steps that must run before a value is known, and the value.
+struct Captured {
+    steps: []Step
+    text: str
+    never: bool
+}
+
+enum Place {
+    Var(name: str)
+    Field(base: *Place, name: str, type: str)
+    Element(base: *Place, index: str)
+    Span(base: *Place, lo: str, hi: str)
+}
+
+fn write_function(g: *Generator, entry: *Entry) ! Refusal {
+    let f = entry.func
+    if f.external != none || f.kernel || f.variadic {
+        fail unsupported("a C function or a kernel", f.pos)
+    }
+    let body = f.body ?? fail unsupported("no body", f.pos)
+    let ret = f.ret_type ?? fail unsupported("no result type", f.pos)
+    let effects = g.effects_of(f)?
+    let b = new(Body { g, entry, ret })
+    for i, l in f.param_locals {
+        let t = f.param_types[i]
+        let type = g.type_text(t, f.pos)?
+        let name = b.declare(l)
+        entry.params.push(Var { name, type, valid: g.valid(t, name, 0) })
+        if f.changes_param(effects, i) {
+            b.outs.push(Out { local: l, name })
+        } else if !l.assigned {
+            b.settled[name] = true
+        }
+    }
+    entry.result = b.result_type(f.pos)?
+    b.function_body(body)?
+    entry.steps = b.steps
+}
+
+fn result_type(b: *Body, pos: diag.Pos) -> str ! Refusal {
+    var parts: []str = []
+    if !b.ret.is_void() {
+        parts.push(b.g.type_text(b.ret, pos)?)
+    }
+    for o in b.outs {
+        parts.push(b.g.type_text(local_type(o.local), pos)?)
+    }
+    b.entry.parts = parts
+    if b.ret.kind == ResultKind {
+        b.entry.success = b.g.type_text(b.ret.ok_of(), pos)?
+    }
+    match parts.len {
+        0 => "Bool"
+        1 => parts[0]
+        _ => "({text.join(parts, ", ")})"
+    }
+}
+
+fn unique(b: *Body, base: str) -> str {
+    var name = base
+    var n = 1
+    for b.taken[name] != none {
+        n += 1
+        name = "{base}_{n}"
+    }
+    b.taken[name] = true
+    name
+}
+
+fn declare(b: *Body, l: *ast.Local) -> str {
+    let base = flattened(l.name)
+    let name = b.unique(if text.starts_with(base, "_") { "v{base}" } else { quoted(base) })
+    b.names[l] = name
+    if !l.mutable && !l.assigned && !local_type(l).shares_memory() {
+        b.settled[name] = true
+    }
+    name
+}
+
+fn name_of(b: *Body, l: *ast.Local) -> str {
+    b.names[l] ?? panic("the local {l.name} is used before its declaration")
+}
+
+fn loop_id(b: *Body) -> i64 {
+    b.loops += 1
+    b.loops
+}
+
+fn put(b: *Body, s: Step) {
+    b.steps.push(s)
+}
+
+fn put_all(b: *Body, steps: []Step) {
+    for s in steps {
+        b.put(s)
+    }
+}
+
+fn var_of(b: *Body, name: str, t: *types.Type, pos: diag.Pos) -> Var ! Refusal {
+    Var { name, type: b.g.type_text(t, pos)?, valid: b.g.valid(t, name, 0) }
+}
+
+fn temporary(b: *Body, t: *types.Type, pos: diag.Pos) -> Var ! Refusal {
+    b.temps += 1
+    let name = b.unique("t{b.temps}")
+    b.settled[name] = true
+    b.var_of(name, t, pos)?
+}
+
+/// Gives `value` a name, so that a later change does not reach it.
+fn kept(b: *Body, value: str, t: *types.Type, pos: diag.Pos) -> str ! Refusal {
+    if literal_text(value) || b.settled[value] != none {
+        return value
+    }
+    let v = b.temporary(t, pos)?
+    b.put(Step.Let(v, value))
+    v.name
+}
+
+/// Returns a value of which only `valid` is known, where `valid` names it `it`.
+fn unknown(b: *Body, t: *types.Type, more: str, pos: diag.Pos) -> str ! Refusal {
+    let v = b.temporary(t, pos)?
+    let own = if more == "" { v.valid } else if v.valid == "true" { more } else { "{v.valid} && {more}" }
+    b.put(Step.Unknown(v, renamed_to(own, "it", v.name)))
+    v.name
+}
+
+fn literal_text(s: str) -> bool {
+    s == "true" || s == "false" || atom(s) && s[0] >= '0' && s[0] <= '9'
+}
+
+fn function_body(b: *Body, body: *ast.Block) ! Refusal {
+    if b.block(body, true)? {
+        return
+    }
+    if b.ret.is_void() {
+        b.finish("")
+    } else if b.ret.kind == ResultKind && b.ret.ok_of().is_void() {
+        b.finish(b.okay("true"))
+    } else {
+        b.put(Step.Panic)
+    }
+}
+
+fn result_name(b: *Body) -> str {
+    let entry = b.g.types[b.ret] ?? panic("the result type has no name")
+    entry.name
+}
+
+fn okay(b: *Body, value: str) -> str {
+    "{b.result_name()}::Ok({value})"
+}
+
+fn finish(b: *Body, value: str) {
+    var parts: []str = []
+    if value != "" {
+        parts.push(value)
+    }
+    for o in b.outs {
+        parts.push(o.name)
+    }
+    b.put(Step.Return(match parts.len {
+        0 => "true"
+        1 => parts[0]
+        _ => "({text.join(parts, ", ")})"
+    }))
+}
+
+/// Writes the statements of a block and reports whether control never leaves its end. The tail of a block that is `last` is the function's result.
+fn block(b: *Body, body: *ast.Block, last: bool) -> bool ! Refusal {
+    for s in body.stmts {
+        if b.statement(s)? {
+            return true
+        }
+    }
+    let tail = body.tail ?? return false
+    if last {
+        return b.leave(tail)?
+    }
+    b.effect(tail)?
+}
+
+/// Runs `write` on an empty list of steps and returns what it wrote.
+fn captured(b: *Body, write: fn() -> Captured ! Refusal) -> Captured ! Refusal {
+    let outer = b.steps
+    b.steps = []
+    let made = write()?
+    let steps = b.steps
+    b.steps = outer
+    Captured { steps, text: made.text, never: made.never }
+}
+
+fn captured_block(b: *Body, body: *ast.Block, last: bool) -> Captured ! Refusal {
+    b.captured(fn() -> Captured ! Refusal { Captured { steps: [], text: "", never: b.block(body, last)? } })?
+}
+
+fn captured_effect(b: *Body, e: ast.Expr, last: bool) -> Captured ! Refusal {
+    b.captured(fn() -> Captured ! Refusal {
+        let never = if last { b.leave(e)? } else { b.effect(e)? }
+        Captured { steps: [], text: "", never }
+    })?
+}
+
+fn captured_value(b: *Body, e: ast.Expr, want: *types.Type) -> Captured ! Refusal {
+    b.captured(fn() -> Captured ! Refusal {
+        if typed(e).is_never() {
+            let _ = b.effect(e)?
+            return Captured { steps: [], text: "", never: true }
+        }
+        Captured { steps: [], text: b.value(e, want)?, never: false }
+    })?
+}
+
+/// Writes `e` as the result of the function and reports whether control never passes it.
+fn leave(b: *Body, e: ast.Expr) -> bool ! Refusal {
+    let t = typed(e)
+    let empty = b.ret.is_void() || b.ret.kind == ResultKind && b.ret.ok_of().is_void() && t.kind != ResultKind
+    if t.is_never() || t.is_void() || empty {
+        return b.effect(e)?
+    }
+    match e {
+        Block(n) => b.block(n, true)?
+        If(n) => {
+            let cond = b.value(n.cond, typed(n.cond))?
+            let then = b.captured_block(n.then, true)?
+            let other = n.otherwise ?? fail unsupported("an if without else that has a value", n.pos)
+            let otherwise = b.captured_effect(other, true)?
+            b.put(Step.If(cond, then.steps, otherwise.steps, none))
+            true
+        }
+        Match(n) => {
+            b.dispatch(n, true)?
+            true
+        }
+        _ => {
+            b.finish_value(e)?
+            true
+        }
+    }
+}
+
+fn finish_value(b: *Body, e: ast.Expr) ! Refusal {
+    let t = typed(e)
+    if b.ret.kind == ResultKind && t.kind != ResultKind {
+        let value = b.value(e, b.ret.ok_of())?
+        b.finish(b.okay(value))
+        return
+    }
+    b.finish(b.value(e, b.ret)?)
+}
+
+/// Writes `e` for what it does and reports whether control never passes it.
+fn effect(b: *Body, e: ast.Expr) -> bool ! Refusal {
+    let t = typed(e)
+    match e {
+        Block(n) => return b.block(n, false)?
+        If(n) => {
+            let cond = b.value(n.cond, typed(n.cond))?
+            let then = b.captured_block(n.then, false)?
+            let otherwise = match n.otherwise {
+                some(other) => b.captured_effect(other, false)?
+                none => Captured { steps: [], text: "", never: false }
+            }
+            b.put(Step.If(cond, then.steps, otherwise.steps, none))
+        }
+        Match(n) => b.dispatch(n, false)?
+        _ => {
+            let value = b.own(e, t)?
+            if t.is_never() {
+                b.put(Step.Panic)
+            } else if !literal_text(value) && b.settled[value] == none {
+                b.put(Step.Let(b.temporary(t, ast.position(e))?, value))
+            }
+        }
+    }
+    t.is_never()
+}
+
+fn statement(b: *Body, s: ast.Stmt) -> bool ! Refusal {
+    match s {
+        Let(n) => b.let_statement(n)?
+        Assign(n) => {
+            b.assign(n)?
+            false
+        }
+        ExprStmt(n) => b.effect(n.x)?
+        For(n) => {
+            let turn = b.captured(fn() -> Captured ! Refusal {
+                let cond = n.cond ?? {
+                    let _ = b.block(n.body, false)?
+                    return Captured { steps: [], text: "", never: false }
+                }
+                let test = b.value(cond, typed(cond))?
+                let body = b.captured_block(n.body, false)?
+                b.put(Step.If(test, body.steps, [Step.Break], none))
+                Captured { steps: [], text: "", never: false }
+            })?
+            b.put(Step.Loop(b.loop_id(), turn.steps, [], []))
+            false
+        }
+        ForIn(n) => {
+            b.for_in(n)?
+            false
+        }
+        Break(n) => {
+            if n.depth > 0 {
+                fail unsupported("a break out of an outer loop", n.pos)
+            }
+            b.put(Step.Break)
+            true
+        }
+        Continue(n) => {
+            if n.depth > 0 {
+                fail unsupported("a continue of an outer loop", n.pos)
+            }
+            b.put(Step.Continue)
+            true
+        }
+        Return(n) => {
+            match n.value {
+                some(v) => {
+                    if !b.leave(v)? {
+                        b.finish_empty()
+                    }
+                }
+                none => b.finish_empty()
+            }
+            true
+        }
+        Fail(n) => {
+            let value = b.value(n.value, b.ret.err_of())?
+            b.finish("{b.result_name()}::Err({value})")
+            true
+        }
+        _ => fail unsupported("concurrency or a deferred statement", ast.stmt_position(s))
+    }
+}
+
+fn let_statement(b: *Body, n: *ast.Let) -> bool ! Refusal {
+    match n.pattern {
+        some(p) => {
+            let value = b.value(n.value, types.must(p.type))?
+            b.destructure(p, value)?
+            return false
+        }
+        none => {}
+    }
+    if n.release != none || n.is_using {
+        fail unsupported("a value with a drop", n.pos)
+    }
+    let local = n.local ?? fail unsupported("a let without a local", n.pos)
+    if local.captured && local.assigned {
+        fail unsupported("a closure captures a variable that changes", n.pos)
+    }
+    if b.g.stands_for[local] != none {
+        return false
+    }
+    if typed(n.value).is_never() {
+        return b.effect(n.value)?
+    }
+    let t = local_type(local)
+    let value = b.value(n.value, t)?
+    let name = b.declare(local)
+    b.put(Step.Let(b.var_of(name, t, n.pos)?, value))
+    false
+}
+
+fn finish_empty(b: *Body) {
+    b.finish(if b.ret.kind == ResultKind { b.okay("true") } else { "" })
+}
+
+fn destructure(b: *Body, p: *ast.StructPattern, value: str) ! Refusal {
+    let temp = p.temp ?? fail unsupported("a pattern without a value", p.pos)
+    b.names[temp] = b.kept(value, types.must(p.type), p.pos)?
+    b.bind_fields(p)?
+}
+
+fn bind_fields(b: *Body, p: *ast.StructPattern) ! Refusal {
+    for f in p.fields {
+        match f.nested {
+            some(nested) => {
+                b.bind_fields(nested)?
+                continue
+            }
+            none => {}
+        }
+        let binding = f.bind ?? continue
+        let local = binding.local ?? continue
+        let source = f.source ?? continue
+        let value = b.value(source, local_type(local))?
+        b.put(Step.Let(b.var_of(b.declare(local), local_type(local), p.pos)?, value))
+    }
+}
+
+/// Writes a loop over a range, a slice or a str as a loop over an index that grows before the body runs.
+fn for_in(b: *Body, n: *ast.ForIn) ! Refusal {
+    let t = typed(n.iter)
+    var counted = t
+    var lo = "0"
+    var hi = ""
+    var over = ""
+    match n.end {
+        some(end) => {
+            let bounds = b.operands([n.iter, end], [t, typed(end)])?
+            lo = b.kept(bounds[0], t, n.pos)?
+            hi = b.kept(bounds[1], t, n.pos)?
+        }
+        none => {
+            if t.kind == MapKind {
+                b.for_in_map(n, t)?
+                return
+            }
+            if t.kind != StrKind && t.kind != SliceKind && t.kind != ArrayKind || n.position_local != none {
+                fail unsupported("a loop over a channel", n.pos)
+            }
+            over = b.kept(b.value(n.iter, t)?, t, n.pos)?
+            hi = "{over}.len()"
+            counted = b.g.whole
+        }
+    }
+    let index = b.var_of(b.unique("at"), counted, n.pos)?
+    b.put(Step.Let(index, lo))
+    let one = if counted.signed { "1" } else { "1{unsigned_name(counted)}" }
+    let turn = b.captured(fn() -> Captured ! Refusal {
+        var width = one
+        let current = if n.end != none { index.name } else if t.kind == StrKind { "" } else { "{over}[{index.name}]" }
+        match n.pattern {
+            some(p) => b.destructure(p, current)?
+            none => {
+                let local = n.value_local ?? fail unsupported("a loop without a value", n.pos)
+                if local.captured && local.assigned {
+                    fail unsupported("a closure captures a variable that changes", n.pos)
+                }
+                let name = b.declare(local)
+                let v = b.var_of(name, local_type(local), n.pos)?
+                if t.kind == StrKind {
+                    let byte = "{over}[{index.name}]"
+                    b.put(Step.Unknown(v, "(if {byte} < 128u8 {{ {name} == {byte}.to_u32() }} else {{ {name} >= 128u32 && {name} <= 1114111u32 }})"))
+                    width = b.unknown(b.g.whole, "(if {byte} < 128u8 {{ it == 1 }} else {{ 1 <= it && it <= 4 && {index.name} + it <= {over}.len() }})", n.pos)?
+                } else {
+                    b.put(Step.Let(v, current))
+                }
+            }
+        }
+        match n.key_local {
+            some(key) => b.put(Step.Let(b.var_of(b.declare(key), b.g.whole, n.pos)?, index.name))
+            none => {}
+        }
+        b.put(Step.Set(index.name, "({index.name} + {width})"))
+        Captured { steps: [], text: "", never: b.block(n.body, false)? }
+    })?
+    let falls = if counted.signed { "{hi} - {index.name}" } else { "{hi}.to_int() - {index.name}.to_int()" }
+    let split = Step.If("({index.name} < {hi})", turn.steps, [Step.Break], none)
+    b.put(Step.Loop(b.loop_id(), [split], [falls], ["({lo} <= {index.name})", "({index.name} <= {hi} || {hi} < {lo})"]))
+}
+
+/// Writes a loop over a map as a number of turns that see any key and value.
+fn for_in_map(b: *Body, n: *ast.ForIn, t: *types.Type) ! Refusal {
+    if n.position_local != none || n.pattern != none {
+        fail unsupported("a loop over a map with a position", n.pos)
+    }
+    let _ = b.kept(b.value(n.iter, t)?, t, n.pos)?
+    let size = b.unknown(b.g.whole, "0 <= it && it <= MAX", n.pos)?
+    let index = b.var_of(b.unique("at"), b.g.whole, n.pos)?
+    b.put(Step.Let(index, "0"))
+    let turn = b.captured(fn() -> Captured ! Refusal {
+        for local in [n.key_local, n.value_local] {
+            let l = local ?? continue
+            let v = b.var_of(b.declare(l), local_type(l), n.pos)?
+            b.put(Step.Unknown(v, v.valid))
+        }
+        b.put(Step.Set(index.name, "({index.name} + 1)"))
+        Captured { steps: [], text: "", never: b.block(n.body, false)? }
+    })?
+    let split = Step.If("({index.name} < {size})", turn.steps, [Step.Break], none)
+    b.put(Step.Loop(b.loop_id(), [split], ["{size} - {index.name}"], ["(0 <= {index.name})", "({index.name} <= {size})"]))
+}
+
+/// Returns the place `e` names, after it writes what finding the place needs.
+fn place(b: *Body, e: ast.Expr) -> *Place ! Refusal {
+    match b.g.stripped(e) {
+        Ident(n) => {
+            let local = n.ident_local() ?? fail unsupported("a place that is not a variable", n.pos)
+            new(Place.Var(b.name_of(local)))
+        }
+        Selector(n) => {
+            if n.selector_field() == none {
+                fail unsupported("a place that is not a variable", n.pos)
+            }
+            new(Place.Field(b.place(n.x)?, quoted(n.name), b.g.type_text(typed(n.x), n.pos)?))
+        }
+        Index(n) => {
+            if typed(n.x).kind == MapKind {
+                fail unsupported("a place inside a map", n.pos)
+            }
+            let base = b.place(n.x)?
+            new(Place.Element(base, b.kept(b.integer(n.index)?, b.g.whole, n.pos)?))
+        }
+        Slicing(n) => {
+            let base = b.place(n.x)?
+            let lo = match n.lo {
+                some(bound) => b.kept(b.integer(bound)?, b.g.whole, n.pos)?
+                none => "0"
+            }
+            let hi = match n.hi {
+                some(bound) => b.kept(b.integer(bound)?, b.g.whole, n.pos)?
+                none => b.kept("{b.read(base)}.len()", b.g.whole, n.pos)?
+            }
+            new(Place.Span(base, lo, hi))
+        }
+        Unary(n) => b.place(n.x)?
+        _ => fail unsupported("a place that is not a variable", ast.position(e))
+    }
+}
+
+fn read(b: *Body, p: *Place) -> str {
+    match *p {
+        Var(name) => name
+        Field(base, name, _) => "{b.read(base)}.{name}"
+        Element(base, index) => "{b.read(base)}[{index}]"
+        Span(base, lo, hi) => "{b.read(base)}.slice({lo}, {hi})"
+    }
+}
+
+fn write(b: *Body, p: *Place, value: str) {
+    match *p {
+        Var(name) => b.put(Step.Set(name, value))
+        Field(base, name, type) => b.write(base, "({type} {{ ..{b.read(base)}, {name}: {value} }})")
+        Element(base, index) => b.write(base, "{b.read(base)}.update({index}, {value})")
+        Span(base, lo, hi) => {
+            let whole = b.read(base)
+            b.write(base, "({whole}.slice(0, {lo}) ++ {value} ++ {whole}.slice({hi}, {whole}.len()))")
+        }
+    }
+}
+
+/// Writes a change of a map entry, of which a later read knows nothing.
+fn assign_entry(b: *Body, n: *ast.Assign, target: *ast.Index, op: lexer.Kind) ! Refusal {
+    let m = typed(target.x)
+    let elem = m.elem_of()
+    let _ = b.kept(b.value(target.index, m.key_of())?, m.key_of(), n.pos)?
+    let want = if op == Shl || op == Shr { typed(n.value) } else { elem }
+    var value = b.value(n.value, want)?
+    if op != Assign {
+        let old = b.unknown(elem, "", n.pos)?
+        value = b.arithmetic(op, n.wraps, elem, old, value, n.value, n.pos)?
+    }
+    let _ = b.kept(value, elem, n.pos)?
+}
+
+fn assign(b: *Body, n: *ast.Assign) ! Refusal {
+    if n.release != none || n.flag != none {
+        fail unsupported("a value with a drop", n.pos)
+    }
+    let t = typed(n.target)
+    let op = lexer.operator(n.op)
+    match n.target {
+        Index(target) => {
+            if typed(target.x).kind == MapKind {
+                b.assign_entry(n, target, op)?
+                return
+            }
+        }
+        _ => {}
+    }
+    if op == Assign {
+        let value = b.value(n.value, t)?
+        match n.target {
+            Ident(target) => {
+                if target.ident_local() == none {
+                    if !literal_text(value) {
+                        b.put(Step.Let(b.temporary(typed(n.value), n.pos)?, value))
+                    }
+                    return
+                }
+            }
+            _ => {}
+        }
+        let to = b.place(n.target)?
+        b.write(to, value)
+        return
+    }
+    let want = if op == Shl || op == Shr { typed(n.value) } else { t }
+    let value = b.value(n.value, want)?
+    let to = b.place(n.target)?
+    let result = b.arithmetic(op, n.wraps, t, b.read(to), value, n.value, n.pos)?
+    b.write(to, result)
+}

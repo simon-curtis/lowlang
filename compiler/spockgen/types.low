@@ -1,0 +1,197 @@
+import diag
+import std/maps
+import std/slices
+import std/text
+import types
+
+struct TypeEntry {
+    name: str
+    lines: []str = []
+    valid: str = ""
+    uses: []*types.Type = []
+    done: bool = false
+    refused: Refusal? = none
+}
+
+fn unsigned_name(t: *types.Type) -> str {
+    "u{t.bits}"
+}
+
+/// Returns the Spock type of `t` and declares the types it needs.
+fn type_text(g: *Generator, t: *types.Type, pos: diag.Pos) -> str ! Refusal {
+    match t.kind {
+        VoidKind => "Bool"
+        NeverKind => "Bool"
+        IntKind => if t.signed { "Int" } else { unsigned_name(t) }
+        BoolKind => "Bool"
+        StrKind => "Seq<u8>"
+        SliceKind => "Seq<{g.type_text(t.elem_of(), pos)?}>"
+        ArrayKind => "Seq<{g.type_text(t.elem_of(), pos)?}>"
+        PointerKind => g.type_text(t.elem_of(), pos)?
+        ResultKind => g.declared_type(t, pos)?
+        StructKind => g.declared_type(t, pos)?
+        EnumKind => {
+            if t.optional {
+                return "Option<{g.type_text(t.elem_of(), pos)?}>"
+            }
+            g.declared_type(t, pos)?
+        }
+        FloatKind => "Int"
+        FuncKind => {
+            if t.params.any(shares_memory) {
+                fail unsupported("a function value that may change its argument", pos)
+            }
+            "Int"
+        }
+        MapKind => {
+            if t.key_of().shares_memory() || t.elem_of().shares_memory() {
+                fail unsupported("a map of values that share memory", pos)
+            }
+            "Int"
+        }
+        ChanKind => fail unsupported("a channel", pos)
+        RawKind => fail unsupported("a raw pointer", pos)
+        VectorKind => fail unsupported("a vector", pos)
+        ParamKind => fail unsupported("a type parameter", pos)
+    }
+}
+
+fn type_name(t: *types.Type) -> str {
+    let base = flattened(text.trim_prefix(t.name, "std/"))
+    let own = if t.kind == ResultKind { "Result_{t.id}" } else { "T_{base}" }
+    if t.kind != ResultKind && t.module != "" { "{own}_{module_name(t.module)}" } else { own }
+}
+
+fn declared_type(g: *Generator, t: *types.Type, pos: diag.Pos) -> str ! Refusal {
+    if !g.used_types.contains(t) {
+        g.used_types.push(t)
+    }
+    match g.types[t] {
+        some(known) => {
+            match known.refused {
+                some(why) => fail why
+                none => {}
+            }
+            if !known.done {
+                fail unsupported("a type that holds itself", pos)
+            }
+            return known.name
+        }
+        none => {}
+    }
+    let entry = new(TypeEntry { name: type_name(t) })
+    if g.types.values().any(fn(e) e.name == entry.name) {
+        entry.name = "{entry.name}_{t.id}"
+    }
+    g.types[t] = entry
+    let outer = g.used_types
+    g.used_types = []
+    g.declare_type(entry, t, pos) catch {
+        e => {
+            entry.refused = e
+            g.used_types = outer
+            fail e
+        }
+    }
+    entry.done = true
+    g.type_order.push(entry)
+    entry.uses = g.used_types
+    g.used_types = outer
+    entry.name
+}
+
+struct Shape {
+    name: str
+    fields: []*types.Type
+}
+
+/// Returns the variants of an enum or a result.
+fn shapes(t: *types.Type) -> []Shape {
+    if t.kind == ResultKind {
+        return [Shape { name: "Ok", fields: [t.ok_of()] }, Shape { name: "Err", fields: [t.err_of()] }]
+    }
+    t.variants.map(fn(v) Shape { name: v.name, fields: v.fields })
+}
+
+fn declare_type(g: *Generator, entry: *TypeEntry, t: *types.Type, pos: diag.Pos) ! Refusal {
+    let name = entry.name
+    if t.kind == StructKind {
+        if t.c {
+            fail unsupported("a C struct", pos)
+        }
+        var fields: []str = []
+        var checks: []str = []
+        for f in t.fields {
+            fields.push("{quoted(f.name)}: {g.type_text(f.type, pos)?}")
+            let check = g.valid(f.type, "x.{quoted(f.name)}", 0)
+            if check != "true" {
+                checks.push(check)
+            }
+        }
+        if fields.len == 0 {
+            fields.push("nothing: Bool")
+        }
+        entry.lines.push("struct {name} {{ {text.join(fields, ", ")} }}")
+        entry.valid = if checks.len == 0 { "true" } else { text.join(checks, " && ") }
+        return
+    }
+    var line = "type {name} ="
+    var arms: []str = []
+    var checked = false
+    for s in shapes(t) {
+        line += " | {quoted(s.name)}"
+        var parts: []str = []
+        var binds: []str = []
+        var checks: []str = []
+        for i, f in s.fields {
+            parts.push(g.type_text(f, pos)?)
+            let check = g.valid(f, "a{i}", 0)
+            binds.push(if check == "true" { "_" } else { "a{i}" })
+            if check != "true" {
+                checks.push(check)
+                checked = true
+            }
+        }
+        if parts.len > 0 {
+            line += "({text.join(parts, ", ")})"
+        }
+        let bound = if parts.len > 0 { "({text.join(binds, ", ")})" } else { "" }
+        arms.push("{name}::{quoted(s.name)}{bound} => {if checks.len == 0 { "true" } else { text.join(checks, " && ") }}")
+    }
+    entry.lines.push(line)
+    entry.valid = if checked { "match x {{ {text.join(arms, ", ")} }}" } else { "true" }
+    if t.kind == EnumKind && t.indexed {
+        var cases: []str = []
+        for v in t.variants {
+            let holes = if v.fields.len == 0 { "" } else { "(_{text.repeat(", _", v.fields.len - 1)})" }
+            cases.push("{name}::{quoted(v.name)}{holes} => {v.index}")
+        }
+        entry.lines.push("fn index_{name}(x: {name}) -> Int {{ match x {{ {text.join(cases, ", ")} }} }}")
+    }
+}
+
+/// Returns the condition that `x` is a value a `t` can hold. It leaves out the elements of a slice, which `Step.Let` bounds as they are read.
+fn valid(g: *Generator, t: *types.Type, x: str, depth: i64) -> str {
+    match t.kind {
+        IntKind => if t.signed { "whole{t.bits}({x})" } else { "true" }
+        PointerKind => g.valid(t.elem_of(), x, depth)
+        StrKind => "{x}.len() <= MAX"
+        SliceKind => "{x}.len() <= MAX"
+        ArrayKind => "{x}.len() == {t.length}"
+        EnumKind => {
+            if t.optional {
+                let check = g.valid(t.elem_of(), "o{depth}", depth + 1)
+                return if check == "true" { "true" } else { "(match {x} {{ None => true, Some(o{depth}) => {check} }})" }
+            }
+            g.valid_declared(t, x)
+        }
+        StructKind => g.valid_declared(t, x)
+        ResultKind => g.valid_declared(t, x)
+        _ => "true"
+    }
+}
+
+fn valid_declared(g: *Generator, t: *types.Type, x: str) -> str {
+    let entry = g.types[t] ?? return "true"
+    if entry.valid == "true" { "true" } else { "valid_{entry.name}({x})" }
+}

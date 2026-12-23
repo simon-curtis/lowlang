@@ -1,0 +1,902 @@
+import ast
+import diag
+import std/math
+import std/slices
+import types
+
+const shared = 0
+const own_capacity = 1
+const own_elements = 2
+
+/// Changes further than this many pointers and slices below a parameter count as this many.
+const deepest = 8
+
+struct Change {
+    local: *ast.Local
+    at: i64
+    need: i64
+    layer: i64
+    path: str
+    pos: diag.Pos
+}
+
+struct Leak {
+    local: *ast.Local
+    at: i64
+    block: i64
+    loops: []i64
+    path: str
+}
+
+struct Reset {
+    local: *ast.Local
+    at: i64
+    block: i64
+}
+
+struct Source {
+    local: *ast.Local
+    level: i64
+    layer: i64
+    path: str
+}
+
+/// One way a value of `from` ends up in `to`, or anywhere when `to` is none.
+struct Flow {
+    from: *ast.Local
+    to: *ast.Local?
+}
+
+/// A local bound to a place that holds a slice or a pointer. It can stand for the place.
+struct Nickname {
+    local: *ast.Local
+    place: ast.Expr
+    root: *ast.Local
+    path: str
+    at: i64
+}
+
+/// A change to which memory a place holds.
+struct Rebinding {
+    root: *ast.Local
+    path: str
+    at: i64
+}
+
+struct Birth {
+    loops: []i64
+    closure: i64
+}
+
+struct Range {
+    from: i64
+    to: i64
+}
+
+/// The slices a function shares, changes and returns. Values in a spec never alias, so a function is translated only when no change through one name can show through another.
+struct Aliases {
+    g: *Generator
+    func: *ast.Func
+    clock: i64 = 0
+    block: i64 = 0
+    blocks: i64 = 0
+    loops: []i64 = []
+    closure: i64 = 0
+    ranges: [i64: Range] = [:]
+    births: [*ast.Local: Birth] = [:]
+    changes: []Change = []
+    leaks: []Leak = []
+    resets: []Reset = []
+    sources: []Source = []
+    results: []ast.Expr = []
+    flows: []Flow = []
+    into: *ast.Local? = none
+    returning: bool = false
+    nicknames: []Nickname = []
+    rebindings: []Rebinding = []
+}
+
+/// What a caller must know of a function: how far it changes each parameter and whether its result is its own.
+struct Effects {
+    needs: []i64
+    depths: []i64
+    kept: []bool
+    result: i64
+}
+
+/// Reports whether parameter `i` of `f` comes back changed.
+fn changes_param(f: *ast.Func, e: Effects, i: i64) -> bool {
+    f.params[i].mutable || e.needs[i] > shared && f.param_types[i].shares_memory()
+}
+
+fn effects_of(g: *Generator, f: *ast.Func) -> Effects ! Refusal {
+    if f.trusted() {
+        return Effects { needs: f.params.map(fn(_) shared), depths: f.params.map(fn(_) 0), kept: f.params.map(fn(_) false), result: own_elements }
+    }
+    match g.unsafe[f] {
+        some(why) => fail why
+        none => {}
+    }
+    match g.effects[f] {
+        some(found) => { return found }
+        none => {}
+    }
+    var assumed = Effects { needs: [], depths: [], kept: [], result: own_elements }
+    for p in f.params {
+        assumed.needs.push(if p.mutable { own_capacity } else { shared })
+        assumed.depths.push(0)
+        assumed.kept.push(false)
+    }
+    for {
+        g.effects[f] = assumed
+        let found = g.analysed(f) catch {
+            e => {
+                if g.renamed {
+                    g.renamed = false
+                    continue
+                }
+                g.unsafe[f] = e
+                fail e
+            }
+        }
+        if same(found, assumed) {
+            return found
+        }
+        assumed = found
+    }
+    assumed
+}
+
+fn same(a: Effects, b: Effects) -> bool {
+    a.result == b.result && slices.equal(a.needs, b.needs) && slices.equal(a.depths, b.depths) && slices.equal(a.kept, b.kept)
+}
+
+/// Returns the effects of `f` when its recursive calls have the ones `g` holds now.
+fn analysed(g: *Generator, f: *ast.Func) -> Effects ! Refusal {
+    let body = f.body ?? fail unsupported("no body", f.pos)
+    let a = new(Aliases { g, func: f })
+    a.block_flow(body, true)?
+    var found = Effects { needs: [], depths: [], kept: [], result: own_elements }
+    for i, l in f.param_locals {
+        var need = if f.params[i].mutable { own_capacity } else { shared }
+        var depth = 0
+        for c in a.changes {
+            if c.local == l {
+                need = math.max(need, c.need)
+                depth = math.max(depth, math.min(c.layer, deepest))
+            }
+        }
+        found.needs.push(need)
+        found.depths.push(depth)
+        found.kept.push(a.escapes(l))
+    }
+    for e in a.results {
+        found.result = math.min(found.result, a.level(e, true)?)
+    }
+    a.judge()?
+    found
+}
+
+/// Reports whether a value of the parameter `l` outlives the call in another parameter.
+fn escapes(a: *Aliases, l: *ast.Local) -> bool {
+    var reached: []*ast.Local = [l]
+    var i = 0
+    for i < reached.len {
+        for f in a.flows {
+            if f.from != reached[i] {
+                continue
+            }
+            let to = f.to ?? return true
+            if a.is_param(to) && to != l {
+                return true
+            }
+            if !reached.contains(to) {
+                reached.push(to)
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Lets the local of `c` stand for the place it was bound to, if it can, so that the analysis starts again.
+fn rename(a: *Aliases, c: Change) {
+    for n in a.nicknames {
+        if n.local == c.local && a.g.stands_for[n.local] == none {
+            a.g.stands_for[n.local] = n.place
+            a.g.renamed = true
+        }
+    }
+}
+
+fn judge(a: *Aliases) ! Refusal {
+    for n in a.nicknames {
+        if a.g.stands_for[n.local] == none {
+            continue
+        }
+        for b in a.rebindings {
+            if b.root == n.root && b.at > n.at && paths_meet(b.path, n.path) {
+                fail unsupported("{n.local.name} names a place that gets other memory", ast.position(n.place))
+            }
+        }
+    }
+    for c in a.changes {
+        for s in a.sources {
+            if s.local == c.local && s.level < c.need && s.layer < c.layer && paths_meet(s.path, c.path) {
+                a.rename(c)
+                fail unsupported("{c.local.name} shares its elements when it is changed", c.pos)
+            }
+        }
+        for l in a.leaks {
+            if l.local == c.local && paths_meet(l.path, c.path) && a.meets(l, c) {
+                fail unsupported("{c.local.name} is changed after its elements are shared", c.pos)
+            }
+        }
+    }
+}
+
+fn is_param(a: *Aliases, l: *ast.Local) -> bool {
+    a.func.param_locals.contains(l)
+}
+
+fn meets(a: *Aliases, l: Leak, c: Change) -> bool {
+    let again = a.resets.any(fn(r) r.local == l.local && r.block == l.block && r.at > l.at && (c.at < l.at || r.at <= c.at))
+    if again {
+        return false
+    }
+    if c.at > l.at {
+        return true
+    }
+    let born = a.births[c.local] ?? Birth { loops: [], closure: 0 }
+    for loop in l.loops {
+        if born.loops.contains(loop) {
+            continue
+        }
+        let range = a.ranges[loop] ?? continue
+        if c.at >= range.from && c.at <= range.to {
+            return true
+        }
+    }
+    false
+}
+
+fn tick(a: *Aliases) -> i64 {
+    a.clock += 1
+    a.clock
+}
+
+fn leak(a: *Aliases, e: ast.Expr) {
+    let t = typed(e)
+    let local = a.g.root(e) ?? return
+    if !t.shares_memory() {
+        return
+    }
+    if !a.returning {
+        a.flows.push(Flow { from: local, to: a.into })
+    }
+    a.leaks.push(Leak { local, at: a.tick(), block: a.block, loops: a.loops[..], path: a.g.path_of(e).fields })
+}
+
+/// Records that the value `e` is put `below` pointers and slices under the place `target`.
+fn filled_with(a: *Aliases, target: ast.Expr, e: ast.Expr, below: i64) ! Refusal {
+    let local = a.g.root(target) ?? return
+    if !typed(e).shares_memory() {
+        return
+    }
+    a.sources.push(Source { local, level: a.level(e, false)?, layer: a.g.crossings(target) + below, path: a.g.path_of(target).fields })
+}
+
+/// Records a change to memory `below` pointers and slices under the place `target`.
+fn change(a: *Aliases, target: ast.Expr, need: i64, below: i64) ! Refusal {
+    let pos = ast.position(target)
+    let local = a.g.root(target) ?? fail unsupported("a change to a temporary value", pos)
+    let home = a.births[local] ?? Birth { loops: [], closure: 0 }
+    if home.closure != a.closure {
+        fail unsupported("a closure changes {local.name}", pos)
+    }
+    a.changes.push(Change { local, at: a.tick(), need, layer: math.min(a.g.crossings(target) + below, deepest + 1), path: a.g.path_of(target).fields, pos })
+}
+
+fn born(a: *Aliases, l: *ast.Local?) {
+    let local = l ?? return
+    a.births[local] = Birth { loops: a.loops[..], closure: a.closure }
+}
+
+/// Returns how far the value of `e` is free of other names. `leaving` is set for a value the function returns, after which its locals are gone.
+fn level(a: *Aliases, e: ast.Expr, leaving: bool) -> i64 ! Refusal {
+    let t = typed(e)
+    if !t.shares_memory() || t.is_never() {
+        return own_elements
+    }
+    match e {
+        Receiver(n) => a.level(n.x, leaving)?
+        Ident(n) => {
+            let local = n.ident_local() ?? return own_elements
+            if !leaving || a.is_param(local) {
+                return shared
+            }
+            var found = own_elements
+            for s in a.sources {
+                if s.local == local {
+                    found = math.min(found, s.level)
+                }
+            }
+            found
+        }
+        Selector(n) => {
+            if n.selector_field() == none || !leaving {
+                return shared
+            }
+            a.level(n.x, leaving)?
+        }
+        Slicing(n) => math.max(own_capacity, a.level(n.x, leaving)?)
+        StructLit(n) => {
+            var found = own_elements
+            for f in n.fields {
+                found = math.min(found, a.level(f.value, leaving)?)
+            }
+            found
+        }
+        SliceLit(_) => own_elements
+        Block(n) => {
+            let tail = n.tail ?? return own_elements
+            a.level(tail, leaving)?
+        }
+        If(n) => {
+            let other = n.otherwise ?? return own_elements
+            math.min(a.level(ast.Expr.Block(n.then), leaving)?, a.level(other, leaving)?)
+        }
+        Match(n) => {
+            var found = shared
+            if !typed(n.x).shares_memory() {
+                found = own_elements
+            }
+            for arm in n.arms {
+                found = math.min(found, a.level(arm.body, leaving)?)
+            }
+            found
+        }
+        Or(n) => math.min(a.level(n.x, leaving)?, a.level(n.fallback, leaving)?)
+        Try(n) => a.level(n.x, leaving)?
+        When(n) => a.level(n.x, leaving)?
+        Binary(n) => math.min(a.level(n.x, leaving)?, a.level(n.y, leaving)?)
+        Catch(n) => {
+            var found = a.level(n.x, leaving)?
+            for arm in n.arms {
+                found = math.min(found, a.level(arm.body, leaving)?)
+            }
+            found
+        }
+        Call(n) => {
+            if n.builtin == New {
+                return a.level(n.args[0], leaving)?
+            }
+            if n.builtin == Bytes || n.builtin == Make {
+                return own_elements
+            }
+            if n.call_variant() != none {
+                var found = own_elements
+                for arg in n.args {
+                    found = math.min(found, a.level(arg, leaving)?)
+                }
+                return found
+            }
+            let target = n.target ?? return shared
+            a.g.effects_of(target)?.result
+        }
+        _ => shared
+    }
+}
+
+fn block_flow(a: *Aliases, b: *ast.Block, leaving: bool) ! Refusal {
+    let outer = a.block
+    a.blocks += 1
+    a.block = a.blocks
+    for s in b.stmts {
+        a.stmt_flow(s)?
+    }
+    match b.tail {
+        some(tail) => {
+            if leaving {
+                a.leave_flow(tail)?
+            } else {
+                a.held(tail)?
+            }
+        }
+        none => {}
+    }
+    a.block = outer
+}
+
+fn leave_flow(a: *Aliases, e: ast.Expr) ! Refusal {
+    match e {
+        Block(n) => a.block_flow(n, true)?
+        If(n) => {
+            a.flow(n.cond)?
+            a.block_flow(n.then, true)?
+            match n.otherwise {
+                some(other) => a.leave_flow(other)?
+                none => {}
+            }
+        }
+        Match(n) => {
+            a.taken_apart(n)?
+            a.arms_flow(n.arms, true)?
+        }
+        _ => {
+            let outer = a.returning
+            a.returning = true
+            a.flow(e)?
+            a.returning = outer
+            a.results.push(e)
+        }
+    }
+}
+
+/// Walks the subject of a match, which flows into every name its arms bind.
+fn taken_apart(a: *Aliases, n: *ast.Match) ! Refusal {
+    let from = a.g.root(n.x)
+    let outer = a.returning
+    a.returning = from != none
+    a.held(n.x)?
+    a.returning = outer
+    let local = from ?? return
+    for arm in n.arms {
+        for b in arm.pattern.bindings {
+            let to = b.local ?? continue
+            a.flows.push(Flow { from: local, to })
+        }
+        let to = arm.pattern.local ?? continue
+        a.flows.push(Flow { from: local, to })
+    }
+}
+
+fn arms_flow(a: *Aliases, arms: []*ast.Arm, leaving: bool) ! Refusal {
+    for arm in arms {
+        for b in arm.pattern.bindings {
+            a.taken(b.local)
+        }
+        a.taken(arm.pattern.local)
+        match arm.pattern.test {
+            some(test) => a.flow(test)?
+            none => {}
+        }
+        if leaving {
+            a.leave_flow(arm.body)?
+        } else {
+            a.held(arm.body)?
+        }
+    }
+}
+
+fn taken(a: *Aliases, l: *ast.Local?) {
+    let local = l ?? return
+    a.born(local)
+    a.sources.push(Source { local, level: shared, layer: 0, path: "" })
+}
+
+fn pattern_flow(a: *Aliases, p: *ast.StructPattern) {
+    a.taken(p.temp)
+    for f in p.fields {
+        match f.nested {
+            some(nested) => a.pattern_flow(nested)
+            none => {
+                let binding = f.bind ?? continue
+                a.taken(binding.local)
+            }
+        }
+    }
+}
+
+fn pattern_home(p: *ast.StructPattern?) -> *ast.Local? {
+    let pattern = p ?? return none
+    pattern.temp
+}
+
+/// Records a let that names a place and reports whether its local stands for that place.
+fn nickname(a: *Aliases, n: *ast.Let) -> bool {
+    let local = n.local ?? return false
+    if n.mutable || !local_type(local).shares_memory() || typed(n.value) != local_type(local) {
+        return false
+    }
+    match a.g.stripped(n.value) {
+        Selector(s) => {
+            let place = a.g.stripped(n.value)
+            let base = a.g.root(place) ?? return false
+            let path = a.g.path_of(place)
+            if !path.whole || a.g.crossings(place) != a.g.crossings(ast.Expr.Selector(s)) {
+                return false
+            }
+            a.nicknames.push(Nickname { local, place, root: base, path: path.fields, at: a.tick() })
+            a.g.stands_for[local] != none
+        }
+        _ => false
+    }
+}
+
+fn rebound(a: *Aliases, target: ast.Expr) {
+    let base = a.g.root(target) ?? return
+    let path = a.g.path_of(target)
+    if path.whole {
+        a.rebindings.push(Rebinding { root: base, path: path.fields, at: a.tick() })
+    }
+}
+
+fn stmt_flow(a: *Aliases, s: ast.Stmt) ! Refusal {
+    match s {
+        Let(n) => {
+            if a.nickname(n) {
+                return
+            }
+            let into = a.into
+            a.into = n.local
+            if n.pattern != none {
+                a.into = pattern_home(n.pattern)
+            }
+            a.held(n.value)?
+            a.into = into
+            match n.pattern {
+                some(p) => {
+                    a.pattern_flow(p)
+                    return
+                }
+                none => {}
+            }
+            let local = n.local ?? return
+            a.born(local)
+            a.sources.push(Source { local, level: a.level(n.value, false)?, layer: 0, path: "" })
+        }
+        Assign(n) => {
+            match n.target {
+                Index(target) => {
+                    if typed(target.x).kind == MapKind {
+                        a.flow(n.target)?
+                        a.flow(n.value)?
+                        return
+                    }
+                }
+                _ => {}
+            }
+            let into = a.into
+            a.into = a.g.root(n.target)
+            a.held(n.value)?
+            a.into = into
+            match n.target {
+                Ident(target) => {
+                    let local = target.ident_local() ?? return
+                    let level = a.level(n.value, false)?
+                    a.sources.push(Source { local, level, layer: 0, path: "" })
+                    a.rebound(n.target)
+                    a.resets.push(Reset { local, at: a.tick(), block: a.block })
+                }
+                _ => {
+                    a.flow(n.target)?
+                    a.rebound(n.target)
+                    a.filled_with(n.target, n.value, 0)?
+                    if a.g.crossings(n.target) > 0 {
+                        a.change(n.target, own_elements, 0)?
+                    }
+                }
+            }
+        }
+        ExprStmt(n) => a.flow(n.x)?
+        For(n) => {
+            let loop = a.enter_loop()
+            match n.cond {
+                some(cond) => a.flow(cond)?
+                none => {}
+            }
+            a.block_flow(n.body, false)?
+            a.leave_loop(loop)
+        }
+        ForIn(n) => {
+            a.flow(n.iter)?
+            match n.end {
+                some(end) => a.flow(end)?
+                none => {}
+            }
+            let walked = a.g.root(n.iter)
+            let before = a.changes.len
+            let loop = a.enter_loop()
+            match n.pattern {
+                some(p) => a.pattern_flow(p)
+                none => a.taken(n.value_local)
+            }
+            a.block_flow(n.body, false)?
+            a.leave_loop(loop)
+            if n.end == none {
+                let read = walked ?? return
+                for c in a.changes[before..] {
+                    if c.local == read {
+                        fail unsupported("{c.local.name} is changed while a loop reads it", c.pos)
+                    }
+                }
+            }
+        }
+        Return(n) => {
+            let v = n.value ?? return
+            a.leave_flow(v)?
+        }
+        Fail(n) => {
+            let outer = a.returning
+            a.returning = true
+            a.held(n.value)?
+            a.returning = outer
+            a.results.push(n.value)
+        }
+        Break(_) => {}
+        Continue(_) => {}
+        _ => fail unsupported("concurrency or a deferred statement", ast.stmt_position(s))
+    }
+}
+
+fn enter_loop(a: *Aliases) -> i64 {
+    let id = a.tick()
+    a.ranges[id] = Range { from: id, to: id }
+    a.loops.push(id)
+    id
+}
+
+fn leave_loop(a: *Aliases, id: i64) {
+    a.ranges[id] = Range { from: id, to: a.tick() }
+    a.loops.truncate(a.loops.len - 1)
+}
+
+/// Walks an expression whose value is kept.
+fn held(a: *Aliases, e: ast.Expr) ! Refusal {
+    match e {
+        Receiver(n) => a.held(n.x)?
+        Ident(_) => a.leak(e)
+        Selector(n) => {
+            a.flow(e)?
+            a.leak(e)
+        }
+        Index(n) => {
+            a.flow(e)?
+            a.leak(e)
+        }
+        Slicing(n) => {
+            a.flow(e)?
+            a.leak(e)
+        }
+        StructLit(n) => {
+            for f in n.fields {
+                a.held(f.value)?
+            }
+        }
+        SliceLit(n) => {
+            for x in n.elems {
+                a.held(x)?
+            }
+        }
+        Block(n) => a.block_flow(n, false)?
+        If(n) => {
+            a.flow(n.cond)?
+            a.block_flow(n.then, false)?
+            match n.otherwise {
+                some(other) => a.held(other)?
+                none => {}
+            }
+        }
+        Match(n) => {
+            a.taken_apart(n)?
+            a.arms_flow(n.arms, false)?
+        }
+        When(n) => {
+            a.flow(n.cond)?
+            a.held(n.x)?
+        }
+        _ => a.flow(e)?
+    }
+}
+
+/// Walks an expression whose value is read and dropped.
+fn flow(a: *Aliases, e: ast.Expr) ! Refusal {
+    match e {
+        Receiver(n) => a.flow(n.x)?
+        Ref(n) => a.flow(n.x)?
+        Selector(n) => {
+            if n.selector_func() != none || n.selector_constant() != none || n.selector_variant() != none {
+                return
+            }
+            a.flow(n.x)?
+        }
+        Index(n) => {
+            a.flow(n.x)?
+            a.flow(n.index)?
+        }
+        Slicing(n) => {
+            a.flow(n.x)?
+            for bound in [n.lo, n.hi] {
+                a.flow(bound ?? continue)?
+            }
+        }
+        Unary(n) => a.flow(n.x)?
+        Binary(n) => {
+            var spine = ast.left_spine(n)
+            slices.reverse(mut spine)
+            for link in spine {
+                match link.x {
+                    Binary(_) => {}
+                    _ => a.flow(link.x)?
+                }
+                a.flow(link.y)?
+            }
+        }
+        Interp(n) => {
+            for part in n.parts {
+                a.flow(part.x)?
+            }
+        }
+        Try(n) => a.flow(n.x)?
+        Or(n) => {
+            a.held(n.x)?
+            a.held(n.fallback)?
+        }
+        Catch(n) => {
+            a.held(n.x)?
+            a.arms_flow(n.arms, false)?
+        }
+        Call(n) => a.call_flow(n)?
+        Closure(n) => {
+            for l in n.captures {
+                if local_type(l).shares_memory() {
+                    if a.g.stands_for[l] != none {
+                        fail unsupported("a closure captures {l.name}, which stands for a place", n.pos)
+                    }
+                    a.flows.push(Flow { from: l, to: none })
+                    a.leaks.push(Leak { local: l, at: a.tick(), block: a.block, loops: a.loops[..], path: "" })
+                }
+            }
+            let outer = a.closure
+            a.closure = a.tick()
+            let results = a.results
+            let f = n.func ?? fail unsupported("a closure without a function", n.pos)
+            for l in f.param_locals {
+                a.taken(l)
+            }
+            a.block_flow(n.body, true)?
+            a.results = results
+            a.closure = outer
+        }
+        Ident(_) => {}
+        IntLit(_) => {}
+        FloatLit(_) => {}
+        MapLit(n) => {
+            for x in slices.concat(n.keys, n.values) {
+                a.flow(x)?
+            }
+        }
+        StrLit(_) => {}
+        BoolLit(_) => {}
+        Subject(_) => {}
+        StructLit(_) => a.held(e)?
+        SliceLit(_) => a.held(e)?
+        Block(_) => a.held(e)?
+        If(_) => a.held(e)?
+        Match(_) => a.held(e)?
+        When(_) => a.held(e)?
+        _ => fail unsupported("an expression that uses the heap or a thread", ast.position(e))
+    }
+}
+
+/// Returns the bytes under a string view that is read at once.
+fn viewed(e: ast.Expr) -> ast.Expr {
+    match e {
+        Call(n) => if n.builtin == StrView { n.args[0] } else { e }
+        _ => e
+    }
+}
+
+fn call_flow(a: *Aliases, n: *ast.Call) ! Refusal {
+    match n.builtin {
+        None => {}
+        Push => {
+            a.flow(n.args[0])?
+            let into = a.into
+            a.into = a.g.root(n.args[0])
+            a.held(n.args[1])?
+            a.into = into
+            a.rebound(n.args[0])
+            a.filled_with(n.args[0], n.args[1], 1)?
+            a.change(n.args[0], own_capacity, 1)?
+            return
+        }
+        Pop => {
+            a.rebound(n.args[0])
+            a.change(n.args[0], own_capacity, 1)?
+            return
+        }
+        Truncate => {
+            a.rebound(n.args[0])
+            a.flow(n.args[1])?
+            a.change(n.args[0], own_capacity, 1)?
+            return
+        }
+        Extend => {
+            a.rebound(n.args[0])
+            a.flow(viewed(n.args[1]))?
+            a.change(n.args[0], own_capacity, 1)?
+            return
+        }
+        Memmove => {
+            a.flow(n.args[1])?
+            a.change(n.args[0], own_elements, 1)?
+            return
+        }
+        New => {
+            a.held(n.args[0])?
+            return
+        }
+        StrView => {
+            a.flow(n.args[0])?
+            if !a.returning {
+                a.leak(n.args[0])
+            }
+            return
+        }
+        _ => {
+            for arg in n.args {
+                a.flow(arg)?
+            }
+            return
+        }
+    }
+    if n.call_variant() != none {
+        for arg in n.args {
+            a.held(arg)?
+        }
+        return
+    }
+    let target = n.target
+    if target == none {
+        a.flow(n.callee)?
+        for arg in n.args {
+            a.held(arg)?
+        }
+        return
+    }
+    let callee = target ?? return
+    let effects = a.g.effects_of(callee)?
+    let result = types.must(n.type)
+    let keeps = result.shares_memory() && effects.result < own_elements
+    for i, arg in n.args {
+        if !typed(arg).shares_memory() {
+            a.flow(arg)?
+            continue
+        }
+        if effects.needs[i] == shared {
+            if effects.kept[i] {
+                let into = a.into
+                a.into = none
+                a.held(arg)?
+                a.into = into
+            } else if keeps {
+                a.held(arg)?
+            } else {
+                a.flow(arg)?
+            }
+            continue
+        }
+        a.flow(arg)?
+        let local = a.g.root(arg) ?? continue
+        for j, other in n.args {
+            if j == i || !typed(other).shares_memory() {
+                continue
+            }
+            if a.g.reaches(other, local) && paths_meet(a.g.path_of(other).fields, a.g.path_of(arg).fields) {
+                fail unsupported("a call changes {local.name} and reads it through another argument", ast.position(arg))
+            }
+            if effects.kept[j] {
+                a.filled_with(arg, other, 0)?
+            }
+        }
+        a.change(arg, effects.needs[i], effects.depths[i])?
+        if callee.params[i].mutable || typed(arg).kind != SliceKind {
+            a.rebound(arg)
+        }
+        if keeps {
+            a.leak(a.g.stripped(arg))
+        }
+    }
+}

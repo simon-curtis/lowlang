@@ -1,0 +1,165 @@
+import ast
+import compiler
+import emit
+import native
+import std/file
+import std/maps
+import std/parallel
+import std/path
+import std/slices
+import std/sync
+import std/text
+import target
+
+pub enum Error {
+    Front(compiler.Error)
+    Failed(message: str)
+    Usage
+}
+
+/// The most Spock processes that run at once.
+const most_jobs = 8
+
+const record_ext = ".txt"
+const claims_ext = ".spock"
+
+/// The directory that holds the records and the claims, and what the records say.
+pub struct Suite {
+    pub proofs: str
+    pub prover: Prover
+    pub records: [str: Record] = [:]
+    pub slots: sync.Semaphore
+}
+
+pub fn suite(proofs: str, prover: Prover) -> *Suite ! Error {
+    let s = new(Suite { proofs, prover, slots: sync.semaphore(most_jobs) })
+    for module in s.modules_with("safe", record_ext)? {
+        s.records[module] = record_of(content_of(s.record_path(module))?)
+    }
+    s
+}
+
+fn record_path(s: *Suite, module: str) -> str {
+    path.join([s.proofs, "safe", "{module}{record_ext}"])
+}
+
+fn content_of(from: str) -> str ! Error {
+    file.read_text(from) catch {
+        e => fail Failed("read {from}: {emit.io_message(e)}")
+    }
+}
+
+fn write_out(to: str, content: str) ! Error {
+    file.mkdir_all(path.dir(to)) catch {
+        e => fail Failed("create {path.dir(to)}: {emit.io_message(e)}")
+    }
+    file.write_text_mode(to, content, 0o644) catch {
+        e => fail Failed("write {to}: {emit.io_message(e)}")
+    }
+}
+
+/// Returns the paths below `root` of the regular files `wanted` accepts, sorted.
+fn files_below(root: str, wanted: fn(file.Visit) -> bool) -> []str ! Error {
+    var out: []str = []
+    if !file.is_dir(root) {
+        return out
+    }
+    file.walk(root, fn(v: file.Visit) -> file.Step {
+        if v.regular && wanted(v) {
+            out.push(v.path)
+        }
+        if v.dir && v.name == "examples" { file.Step.Skip } else { file.Step.Continue }
+    }) catch {
+        e => fail Failed("read {root}: {emit.io_message(e)}")
+    }
+    slices.sort(mut out)
+    out
+}
+
+/// Returns the names of the files with the extension `ext` in the part `kind` of the proofs.
+fn modules_with(s: *Suite, kind: str, ext: str) -> []str ! Error {
+    let root = path.join([s.proofs, kind])
+    let found = files_below(root, fn(v) text.ends_with(v.name, ext))?
+    slices.map(found, fn(p) text.trim_suffix(text.trim_prefix(p, "{root}/"), ext))
+}
+
+/// Returns the modules that have a record or a claim.
+fn proved_modules(s: *Suite) -> []str ! Error {
+    let claimed = slices.map(s.modules_with("claims", claims_ext)?, fn(m) if text.starts_with(path.base(m), "f_") { path.dir(m) } else { m })
+    distinct(slices.concat(s.records.keys(), claimed))
+}
+
+/// Returns `names` in order, each once.
+fn distinct(names: []str) -> []str {
+    var sorted = slices.clone(names)
+    slices.sort(mut sorted)
+    slices.unique(sorted)
+}
+
+/// Returns the modules of the standard library that have source files.
+fn standard_modules() -> []str ! Error {
+    let sources = files_below("std", fn(v) text.ends_with(v.name, ".low") && !text.contains(v.name, "_test"))?
+    distinct(slices.map(sources, path.dir))
+}
+
+/// The names that the records give to the generator.
+pub struct Known {
+    inlined: [str: bool] = [:]
+    promised: [str: bool] = [:]
+}
+
+fn known(s: *Suite) -> Known {
+    let out = Known {}
+    for r in s.records.values() {
+        for f in r.inlined {
+            out.inlined[f] = true
+        }
+        for p in r.proofs {
+            for name in p.promises_kept() {
+                out.promised[name] = true
+            }
+        }
+    }
+    out
+}
+
+pub fn generated(modules: []str, k: Known) -> []Module ! Error {
+    let made: []*Module = slices.map(modules, fn(m) new(Module { name: m, library: "", specs: [], refused: [] }))
+    let failed = parallel.try_each(modules.len, fn(i: i64) -> Error? {
+        *made[i] = module_of_dir(modules[i], k) catch {
+            e => return some(e)
+        }
+        none
+    })
+    match failed {
+        some(e) => fail e
+        none => {}
+    }
+    slices.map(made, fn(m) *m)
+}
+
+fn module_of_dir(dir: str, k: Known) -> Module ! Error {
+    let docs = native.overlay()
+    let unit = compiler.accepted(compiler.check(compiler.Request { subject: compiler.Subject.Imports(compiler.Survey { dir: ".", module: dir, importers: false }), platform: target.OS.Linux, docs, generated: true })) catch Front
+    var funcs: []*ast.Func = []
+    for f in unit.files {
+        if f.module != dir {
+            continue
+        }
+        for func in f.funcs {
+            if func.template == none && func.type_params.len == 0 && func.closure == none && !func.top_level {
+                funcs.push(func)
+            }
+        }
+    }
+    generate(dir, unit.universe, funcs, k.inlined, k.promised)
+}
+
+/// Calls `job` for each index below `count`, on at most `most_jobs` green threads at once.
+fn each(s: *Suite, count: i64, job: fn(i64)) {
+    parallel.chunks(count, 1, fn(i, _) {
+        s.slots.acquire()
+        job(i)
+        s.slots.release()
+    })
+}
