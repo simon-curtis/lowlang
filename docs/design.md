@@ -10881,6 +10881,6 @@ A proof rests on these assumptions:
 - Two arguments of one call share no memory.
 - A slice holds at most 2^48 elements, which is more than an address space holds.
 - A function value that the caller passes does not panic.
-- `find_byte` and `find_byte_str` of `std/simd` do what their documentation says.
+- `find_byte` and `find_byte_str` of `std/simd`, and `u32_le`, `u64_le`, `u32_le_str` and `u64_le_str` of `std/io`, do what their documentation says.
 - Memory and stack do not run out.
 - Spock and its solvers are right. `spockgen` does not ask Spock whether the assumptions of a spec can hold together.
