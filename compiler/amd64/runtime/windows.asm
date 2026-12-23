@@ -71,8 +71,7 @@ rt_write:
 	pop rbx
 	ret
 
-	.globl rt_print_str
-rt_print_str:
+rt_print_line:
 	cmp rsi, 2047
 	ja 1f
 	push rbp

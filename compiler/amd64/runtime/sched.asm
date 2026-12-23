@@ -1195,15 +1195,85 @@ rt_set_blocked:
 1:
 	call rt_queues_empty
 	test rax, rax
-	jz 2f
+	jz rt_wakep_full
+
+rt_hand_over_poll:
 	cmp qword ptr [rip+rt_poller], 0
-	jne 3f
+	jne 1f
 	mov rax, [rip+rt_ntimers]
 	or rax, [rip+rt_nfdwait]
-	jz 3f
+	jnz rt_wakep_full
+1:
+	ret
+
+	.globl rt_hand_over_in_c
+rt_hand_over_in_c:
+	cmp qword ptr [rip+rt_poller], 0
+	jne 1f
+	cmp qword ptr [rip+rt_nfdwait], 0
+	jne 2f
+	cmp qword ptr [rip+rt_ntimers], 0
+	jne 2f
+1:
+	ret
 2:
+	push rax
+	push rcx
+	push rdx
+	push rsi
+	push rdi
+	push r8
+	push r9
+	push r10
+	push r11
+	sub rsp, 128
+	movups [rsp], xmm0
+	movups [rsp+16], xmm1
+	movups [rsp+32], xmm2
+	movups [rsp+48], xmm3
+	movups [rsp+64], xmm4
+	movups [rsp+80], xmm5
+	movups [rsp+96], xmm6
+	movups [rsp+112], xmm7
+	LAST_ERROR_SAVE
 	call rt_wakep_full
-3:
+	LAST_ERROR_RESTORE
+	movups xmm0, [rsp]
+	movups xmm1, [rsp+16]
+	movups xmm2, [rsp+32]
+	movups xmm3, [rsp+48]
+	movups xmm4, [rsp+64]
+	movups xmm5, [rsp+80]
+	movups xmm6, [rsp+96]
+	movups xmm7, [rsp+112]
+	add rsp, 128
+	pop r11
+	pop r10
+	pop r9
+	pop r8
+	pop rdi
+	pop rsi
+	pop rdx
+	pop rcx
+	pop rax
+	ret
+
+	.globl rt_print_str
+rt_print_str:
+	ENTER_RT
+	SAVE_ALL
+	TLS_GET rax, TLS_G
+	mov [rax+G_SCANLO], rsp
+	TLS_GET rax, TLS_M
+	mov ecx, INC
+	xchg [rax+M_STATE], rcx
+	call rt_hand_over_poll
+	mov rdi, [rsp+72]
+	mov rsi, [rsp+80]
+	call rt_print_line
+	mov edi, INC
+	call rt_m_running
+	RESTORE_ALL
 	ret
 
 rt_resume:

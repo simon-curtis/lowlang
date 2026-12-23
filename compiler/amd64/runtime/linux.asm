@@ -52,8 +52,7 @@ rt_write:
 	pop r12
 	ret
 
-	.globl rt_print_str
-rt_print_str:
+rt_print_line:
 	push rbx
 	push r12
 	sub rsp, 40
@@ -369,17 +368,18 @@ rt_sysblock:
 	mov [rcx+G_FP], rbp
 	mov [rcx+G_SCANLO], rsp
 	TLS_GET r11, TLS_M
+	mov ecx, INC
+	xchg [r11+M_STATE], rcx
 	mov rax, [r11+M_QHEAD]
 	cmp rax, [r11+M_QTAIL]
 	jne 1f
 	cmp qword ptr [r11+M_RUNNEXT], 0
-	je 2f
+	jne 1f
+	call rt_hand_over_poll
+	jmp 2f
 1:
 	call rt_wakep_full
-	TLS_GET r11, TLS_M
 2:
-	mov ecx, INC
-	xchg [r11+M_STATE], rcx
 	mov rax, [rsp]
 	mov rdi, [rsp+8]
 	mov rsi, [rsp+16]
