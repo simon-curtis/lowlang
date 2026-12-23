@@ -216,7 +216,7 @@ def rows_lines():
 
 
 def fixtures_source(groups):
-    lines = ["struct Fixture {", "    name: str", "    group: str", "    data: []u8", "}", "", "fn fixtures() -> []Fixture {", "    ["]
+    lines = ["struct Fixture {", "    name: str", "    group: str", "    data: u8[]", "}", "", "fn fixtures() -> Fixture[] {", "    ["]
     for group, folder, names in groups:
         for name in names:
             lines.append(f'        Fixture {{ name: "{name}", group: "{group}", data: bytes(embed("{folder}/{name}")) }}')
