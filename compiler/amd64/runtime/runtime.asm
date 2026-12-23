@@ -3256,8 +3256,8 @@ rt_cpu_init:
 	xor ecx, ecx
 	cpuid
 	mov eax, ebx
-	and eax, 40
-	cmp eax, 40
+	and eax, 296
+	cmp eax, 296
 	jne 3f
 	mov byte ptr [rip+rt_simd_tier], 1
 	and r9d, 0xE6
