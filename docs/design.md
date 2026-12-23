@@ -3866,6 +3866,7 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/http/sse` | Server-sent events. |
 | `std/http/files` | `serve_file` and `serve_file_with` answer a request from a file. |
 | `std/http/huffman` | The static Huffman code (RFC 7541 appendix B) and prefix integer (section 5.1) of HPACK and QPACK: `decode`, `encode`, `encoded_size`, `put_integer` and `read_integer`. |
+| `std/http/hpack` | HPACK (RFC 7541) with no I/O. |
 | `std/http/qpack` | QPACK (RFC 9204) with no I/O. |
 | `std/web` | A router with groups, middleware, typed JSON endpoints, RFC 9457 problem details, an OpenAPI 3.1 document, sessions, CSRF protection, authentication, CORS and compression. |
 | `std/tls` | TLS 1.2 and 1.3 clients and servers. |
@@ -4266,7 +4267,7 @@ The time a handler runs is not limited, nor is the time a response takes while t
 HTTP/2 covers:
 
 - framing
-- HPACK with its dynamic table and Huffman decoding (`std/http/huffman`)
+- HPACK with its dynamic table (`std/http/hpack`) and Huffman decoding (`std/http/huffman`)
 - stream multiplexing
 - flow control in both directions
 - SETTINGS, PING, RST_STREAM, GOAWAY and CONTINUATION

@@ -1256,6 +1256,16 @@ The client reads a `text/event-stream` response with any chunking and with CR, L
 
 The content type comes from the extension, then from sniffing. A weak `ETag` and `Last-Modified` work with `If-None-Match` and `If-Modified-Since`. The module answers a single `Range` as 206 or 416, with `If-Range`. It supports `HEAD`, and it streams the body.
 
+## std/http/hpack
+
+HPACK (RFC 7541) header blocks for HTTP/2, with no I/O.
+
+`decoder(limit)` starts a decoder whose dynamic table holds at most `limit` bytes. `decode` takes a complete header block and returns its fields. It fails `Malformed` on hostile input and `TooLarge` when the fields measure more than 1 MiB. After any failure the caller must close the connection, because the table can differ from the peer's.
+
+`encode` writes a header block with the static table only, so an `Encoder` keeps no state between blocks.
+
+`table_size` and `table_entries` expose the dynamic table.
+
 ## std/http/huffman
 
 `decode` fails `Malformed` on the EOS symbol. It also fails `Malformed` on padding that is longer than 7 bits or not all ones. It never panics on any input.
