@@ -1,0 +1,325 @@
+import emit
+import std/file
+import std/maps
+import std/slices
+import std/text
+import std/time
+
+/// The milliseconds one solver may spend on one function.
+const attempt_ms = 8000
+
+/// The milliseconds one run of Spock may take during a search.
+const run_ms = 3000
+
+/// The most times the specs are generated again with what the last round learned.
+const most_rounds = 8
+
+pub enum Found {
+    Safe(proof: Proof)
+    Unproved
+    Rejected(message: str)
+}
+
+/// Returns the guessed invariants that `label` names.
+fn guesses_in(label: str) -> []str {
+    properties_in(label, ["keep_", "more_", "gives_"])
+}
+
+/// Looks for a proof that the function of `spec` never panics. A search that `starts` from the records first tries `earlier`, and a later round falls back on it.
+pub fn prove(p: Prover, spec: Spec, earlier: Proof?, starts: bool) -> Found {
+    if starts {
+        match p.again(spec, earlier) {
+            some(e) => { return Safe(e) }
+            none => {}
+        }
+    }
+    for solver in ["native", "z3"] {
+        match p.attempt(spec, solver) {
+            Proved(held) => { return Safe(p.ending(spec, solver, held)) }
+            Refuted => { break }
+            Failed(message) => { return Rejected("{spec.func}: {message}") }
+            Open => {}
+        }
+    }
+    if !starts {
+        match p.again(spec, earlier) {
+            some(e) => { return Safe(e) }
+            none => {}
+        }
+    }
+    Unproved
+}
+
+fn again(p: Prover, spec: Spec, earlier: Proof?) -> Proof? {
+    let e = earlier ?? return none
+    if p.replays(spec, e, seconds_for(e.solver), run_ms) == none { some(e) } else { none }
+}
+
+enum Attempt {
+    Proved(held: []str)
+    Refuted
+    Open
+    Failed(message: str)
+}
+
+fn seconds_for(solver: str) -> i64 {
+    if solver == "native" { 1 } else { 2 }
+}
+
+/// Drops the guessed invariants that Spock cannot show until the rest hold, and tells whether they show that no step panics.
+fn attempt(p: Prover, spec: Spec, solver: str) -> Attempt {
+    let until = time.monotonic_millis() + attempt_ms
+    let likely = slices.concat(declared(spec.text, "keep_"), declared(spec.text, "gives_"))
+    let more = declared(spec.text, "more_")
+    var refuted = false
+    for guesses in if more.len == 0 { [likely] } else { [likely, slices.concat(likely, more)] } {
+        var held = guesses
+        refuted = false
+        for {
+            if time.monotonic_millis() > until {
+                return Open
+            }
+            let report = match p.ask(spec.func, safety(spec.text, held, []), solver, seconds_for(solver), run_ms) {
+                Reported(r) => r
+                OutOfTime => return Open
+                Rejected(message) => return Failed(message)
+            }
+            if report.proved() {
+                return Proved(held)
+            }
+            if report.failed.any(fn(l) guesses_in(l).len == 0) {
+                refuted = true
+                break
+            }
+            let broken = slices.flat_map(slices.concat(report.failed, report.open), guesses_in)
+            let kept = held.filter(fn(h) { !broken.contains(h) })
+            if kept.len == held.len {
+                break
+            }
+            held = kept
+        }
+    }
+    if refuted { Refuted } else { Open }
+}
+
+/// Returns the proof that rests on `held`, with a measure for each loop when every loop has one that falls.
+fn ending(p: Prover, spec: Spec, solver: str, held: []str) -> Proof {
+    let loops = loops_of(spec.text)
+    let proof = Proof { func: spec.func, solver, ends: loops.len == 0, held, falls: [] }
+    if loops.len == 0 {
+        return proof
+    }
+    let falls = declared(spec.text, "falls_")
+    let report = match p.ask(spec.func, safety(spec.text, held, falls), solver, seconds_for(solver), run_ms) {
+        Reported(r) => r
+        _ => return proof
+    }
+    let broken = slices.flat_map(slices.concat(report.failed, report.open), fn(l) properties_in(l, ["falls_"]))
+    var chosen: []str = []
+    for loop in loops {
+        chosen.push(falls.find(fn(f) text.starts_with(f, "falls_{loop}_") && !broken.contains(f)) ?? return proof)
+    }
+    let whole = Proof { func: spec.func, solver, ends: true, held, falls: chosen }
+    if p.replays(spec, whole, seconds_for(solver), run_ms) == none { whole } else { proof }
+}
+
+/// Returns why `proof` does not show again what it says of `spec`, or `none` when it does.
+fn replays(p: Prover, spec: Spec, proof: Proof, seconds: i64, wall_ms: i64) -> str? {
+    if proof.ends && !loops_of(spec.text).all(fn(l) proof.falls.any(fn(f) text.starts_with(f, "falls_{l}_"))) {
+        return some("the record has no measure for one of its loops")
+    }
+    match p.ask(proof.func, safety(spec.text, proof.held, proof.falls), proof.solver, seconds, wall_ms) {
+        Reported(r) => {
+            if r.proved() { none } else { some(text.join(slices.concat(r.failed, r.open), "; ")) }
+        }
+        OutOfTime => some("Spock ran out of time")
+        Rejected(message) => some(message)
+    }
+}
+
+/// Which functions never panic, whatever they call, and which of those always return.
+struct Settled {
+    safe: [str: bool] = [:]
+    ending: [str: bool] = [:]
+}
+
+/// Drops from `good` each function that needs one that is not in it, until none does.
+fn close(specs: []Spec, mut good: [str: bool]) {
+    for {
+        let before = good.len
+        for s in specs {
+            for n in s.needs {
+                if good[n] == none {
+                    good.delete(s.func)
+                }
+            }
+        }
+        if good.len == before {
+            return
+        }
+    }
+}
+
+/// Returns what holds of the functions of `specs`, where `proof_of` gives the proof of each, and of those in the records of other modules.
+fn settle(s: *Suite, specs: []Spec, modules: []str, proof_of: fn(Spec) -> Proof?) -> Settled {
+    var out = Settled {}
+    for module, record in s.records {
+        if modules.contains(module) {
+            continue
+        }
+        for p in record.proofs {
+            out.safe[p.func] = true
+            if p.ends {
+                out.ending[p.func] = true
+            }
+        }
+    }
+    for spec in specs {
+        out.safe[spec.func] = true
+        out.ending[spec.func] = true
+    }
+    for spec in specs {
+        match proof_of(spec) {
+            some(p) => {
+                if !p.ends {
+                    out.ending.delete(spec.func)
+                }
+            }
+            none => {
+                out.safe.delete(spec.func)
+                out.ending.delete(spec.func)
+            }
+        }
+    }
+    close(specs, mut out.safe)
+    close(specs, mut out.ending)
+    out
+}
+
+/// Rewrites the records of `modules` with every proof that the search finds.
+fn search(s: *Suite, modules: []str) ! Error {
+    let found: [str: Found] = [:]
+    var specs: []Spec = []
+    var settled = Settled {}
+    for round in 1..most_rounds + 1 {
+        let before = s.known()
+        specs = slices.flat_map(generated(modules, before)?, fn(m) m.specs)
+        s.prove_new(specs, found, round == 1)
+        settled = s.settle(specs, modules, fn(spec) proof_in(found, spec))
+        let wanted: [str: bool] = [:]
+        for spec in specs {
+            if settled.safe[spec.func] == none {
+                for n in spec.needs {
+                    if settled.safe[n] == none {
+                        wanted[n] = true
+                    }
+                }
+            }
+        }
+        for m in modules {
+            s.records[m] = record_for(m, specs, found, before.inlined, wanted)
+        }
+        print("round {round}: {specs.len} specs, {of(specs, settled.safe)} functions never panic, {of(specs, settled.ending)} of them always return")
+        if alike(before, s.known()) {
+            break
+        }
+    }
+    for m in modules {
+        s.keep(m, settled)?
+    }
+}
+
+/// Returns how many of the functions of `specs` are in `good`.
+fn of(specs: []Spec, good: [str: bool]) -> i64 {
+    let seen: [str: bool] = [:]
+    for s in specs {
+        if good[s.func] != none {
+            seen[s.func] = true
+        }
+    }
+    seen.len
+}
+
+fn alike(a: Known, b: Known) -> bool {
+    a.inlined.len == b.inlined.len && a.promised.len == b.promised.len && a.promised.keys().all(fn(p) b.promised[p] != none)
+}
+
+fn proof_in(found: [str: Found], spec: Spec) -> Proof? {
+    let result = found[spec.text] ?? return none
+    match result {
+        Safe(p) => some(Proof { func: spec.func, solver: p.solver, ends: p.ends, held: p.held, falls: p.falls })
+        _ => none
+    }
+}
+
+fn prove_new(s: *Suite, specs: []Spec, found: [str: Found], starts: bool) {
+    let earlier: [str: Proof] = [:]
+    for r in s.records.values() {
+        for p in r.proofs {
+            earlier[p.func] = p
+        }
+    }
+    let listed: [str: Spec] = [:]
+    for spec in specs {
+        if found[spec.text] == none && (listed[spec.text] == none || earlier[spec.func] != none) {
+            listed[spec.text] = spec
+        }
+    }
+    let fresh = listed.values()
+    let results: []Found = fresh.map(fn(_) Found.Unproved)
+    s.each(fresh.len, fn(i) {
+        results[i] = s.prover.prove(fresh[i], earlier[fresh[i].func], starts)
+    })
+    for i, r in results {
+        found[fresh[i].text] = r
+        match r {
+            Rejected(message) => print(message)
+            _ => {}
+        }
+    }
+}
+
+/// Returns the record of `module`. A function that is not safe for every argument goes into its callers once one of them needs it.
+fn record_for(module: str, specs: []Spec, found: [str: Found], inlined: [str: bool], wanted: [str: bool]) -> Record {
+    var out = Record {}
+    for spec in specs {
+        if spec.module != module {
+            continue
+        }
+        let proof = proof_in(found, spec)
+        match proof {
+            some(p) => out.proofs.push(p)
+            none => {}
+        }
+        if inlined[spec.func] != none || proof == none && spec.small && wanted[spec.func] != none {
+            out.inlined.push(spec.func)
+        }
+    }
+    out
+}
+
+/// Writes the record of `module`, which keeps the functions that never panic whatever they call.
+fn keep(s: *Suite, module: str, settled: Settled) ! Error {
+    let whole = s.records[module] ?? return
+    var kept = Record { inlined: whole.inlined }
+    for p in whole.proofs {
+        if settled.safe[p.func] == none {
+            continue
+        }
+        if settled.ending[p.func] != none {
+            kept.proofs.push(p)
+        } else {
+            kept.proofs.push(Proof { func: p.func, solver: p.solver, ends: false, held: p.held, falls: [] })
+        }
+    }
+    s.records[module] = kept
+    let to = s.record_path(module)
+    let content = record_text(kept)
+    if content != "" {
+        write_out(to, content)?
+    } else if file.exists(to) {
+        file.remove(to) catch {
+            e => fail Failed("remove {to}: {emit.io_message(e)}")
+        }
+    }
+}

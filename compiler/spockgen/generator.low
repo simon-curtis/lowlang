@@ -1,0 +1,312 @@
+import ast
+import diag
+import std/maps
+import std/slices
+import std/text
+import types
+
+struct Entry {
+    func: *ast.Func
+    name: str
+    params: []Var = []
+    result: str = ""
+    parts: []str = []
+    success: str = ""
+    steps: []Step = []
+    compared: []Compared = []
+    literals: []str = []
+    residues: []str = []
+    uses: [*Entry: bool] = [:]
+    needs: [*Entry: bool] = [:]
+    types: []*types.Type = []
+    lines: str = ""
+    weight: i64 = 0
+    done: bool = false
+    refused: Refusal? = none
+}
+
+/// The most text a function without a loop adds to the specs of its callers. A larger one is proved alone, and a caller takes its result as unknown.
+const most_weight = 6000
+
+/// The most steps a function has that goes into its callers whole.
+const most_inlined = 200
+
+/// Reports whether `e` goes into its callers whole, since it is not safe for every argument.
+fn inlined(g: *Generator, e: *Entry) -> bool {
+    e.small() && g.unsafe_alone[e.name] != none
+}
+
+fn small(e: *Entry) -> bool {
+    e.opaque() && size(e.steps) <= most_inlined
+}
+
+fn opaque(e: *Entry) -> bool {
+    stateful(e.steps) || e.weight > most_weight
+}
+
+/// What the specs of one checked module share.
+struct Generator {
+    str_type: *types.Type
+    bool_type: *types.Type
+    whole: *types.Type
+    effects: [*ast.Func: Effects] = [:]
+    unsafe: [*ast.Func: Refusal] = [:]
+    stands_for: [*ast.Local: ast.Expr] = [:]
+    renamed: bool = false
+    entries: [*ast.Func: *Entry] = [:]
+    types: [*types.Type: *TypeEntry] = [:]
+    type_order: []*TypeEntry = []
+    used_types: []*types.Type = []
+    tables: []Var = []
+    unsafe_alone: [str: bool] = [:]
+    promised: [str: bool] = [:]
+}
+
+fn entry_of(g: *Generator, f: *ast.Func) -> *Entry {
+    match g.entries[f] {
+        some(found) => { return found }
+        none => {}
+    }
+    let entry = new(Entry { func: f, name: "f_{module_name(module_of(f))}_{flattened(f.name)}" })
+    let taken = g.entries.values().any(fn(e) e.name == entry.name)
+    g.entries[f] = entry
+    if taken {
+        entry.refused = unsupported("a name that another function has in its spec", f.pos)
+        entry.done = true
+        return entry
+    }
+    let outer = g.used_types
+    g.used_types = []
+    g.write_function(entry) catch {
+        e => { entry.refused = e }
+    }
+    entry.types = g.used_types
+    g.used_types = outer
+    if entry.refused == none && !stateful(entry.steps) {
+        let m = machine_of(entry, false)
+        let body = m.run(entry.steps, entry.params, [], m.outermost(), fn(_: []str, value: str) -> str { value })
+        let params = entry.params.map(fn(p) "{p.name}: {p.type}")
+        let main = "fn {entry.name}({text.join(params, ", ")}) -> {entry.result} {{\n{body}\n}}\n"
+        entry.lines = if m.helpers.len == 0 { main } else { "{text.join(m.helpers, "\n")}\n{main}" }
+        entry.weight = entry.lines.len
+        for used in entry.uses.keys() {
+            entry.weight += used.weight
+        }
+    }
+    entry.done = true
+    entry
+}
+
+fn machine_of(e: *Entry, whole: bool) -> *Machine {
+    let changed: [str: bool] = [:]
+    sets(e.steps, changed)
+    let names = given_names(e.params, changed)
+    var fixed: []Var = []
+    for i, p in e.params {
+        if whole || changed[p.name] == none {
+            fixed.push(Var { name: names[i], type: p.type, valid: renamed_to(p.valid, p.name, names[i]) })
+        }
+    }
+    new(Machine { name: e.name, result: e.result, stateful: whole, consts: fixed, compared: e.compared, literals: e.literals, residues: e.residues, changed, life: life_of(e.steps) })
+}
+
+/// Returns the names of the constants that hold the arguments of a machine.
+fn given_names(params: []Var, changed: [str: bool]) -> []str {
+    params.map(fn(p) if changed[p.name] == none { p.name } else { "given_{p.name}" })
+}
+
+fn gather(e: *Entry, seen: [*Entry: bool]) {
+    if seen[e] != none {
+        return
+    }
+    for used in e.uses.keys() {
+        used.gather(seen)
+    }
+    seen[e] = true
+}
+
+fn want(g: *Generator, t: *types.Type, wanted: [*TypeEntry: bool]) {
+    let entry = g.types[t] ?? return
+    if wanted[entry] != none {
+        return
+    }
+    wanted[entry] = true
+    for used in entry.uses {
+        g.want(used, wanted)
+    }
+}
+
+/// Adds the type of each value that `steps` leave unknown to `into`.
+fn unknowns(steps: []Step, into: [str: bool]) {
+    for s in steps {
+        match s {
+            Unknown(v, _) => { into[v.type] = true }
+            If(_, then, otherwise, _) => {
+                unknowns(then, into)
+                unknowns(otherwise, into)
+            }
+            Match(_, arms, _) => {
+                for a in arms {
+                    unknowns(a.body, into)
+                }
+            }
+            Loop(_, body, _, _) => unknowns(body, into)
+            Inline(body, _) => unknowns(body, into)
+            _ => {}
+        }
+    }
+}
+
+/// The types and checks that `used` functions need.
+struct Declared {
+    types: str
+    checks: str
+}
+
+fn declared_for(g: *Generator, used: []*Entry) -> Declared {
+    let wanted: [*TypeEntry: bool] = [:]
+    for e in used {
+        for t in e.types {
+            g.want(t, wanted)
+        }
+    }
+    var types = ""
+    var checks = ""
+    for t in g.type_order {
+        if wanted[t] == none {
+            continue
+        }
+        for l in t.lines {
+            types += "{l}\n"
+        }
+        if t.valid != "true" {
+            checks += "fn valid_{t.name}(x: {t.name}) -> Bool {{ {t.valid} }}\n"
+        }
+    }
+    Declared { types, checks }
+}
+
+/// Returns the spec of the machine that runs `e`, for any arguments.
+fn spec(g: *Generator, e: *Entry) -> str {
+    let m = machine_of(e, true)
+    var opening: []Step = []
+    for p in e.params {
+        if m.changed[p.name] != none {
+            opening.push(Step.Let(p, "given_{p.name}"))
+        }
+    }
+    opening = slices.concat(opening, e.steps)
+    let start = m.run(opening, [], [], m.outermost(), fn(_: []str, value: str) -> str { value })
+    let reached: [*Entry: bool] = [:]
+    e.gather(reached)
+    var functions = ""
+    for used in reached.keys() {
+        if used != e {
+            functions += used.lines
+        }
+    }
+    let declared = g.declared_for(reached.keys())
+    var consts = ""
+    for p in m.consts {
+        consts += "const {p.name}: {p.type};\n"
+    }
+    let chosen: [str: bool] = [:]
+    unknowns(e.steps, chosen)
+    for t in chosen.keys() {
+        consts += "const ANY_{flattened(t)}: Set<{t}>;\n"
+    }
+    let promised = e.promises().map(fn(p) with_parts(p, e, m.consts.map(fn(c) c.name)))
+    let body = machine_text(m, start, promised)
+    let tables = g.tables_in("{functions}\n{body}")
+    for t in tables {
+        consts += "const {t.name}: {t.type};\n"
+    }
+    let assumed = "fn given() -> Bool {{ {conditions(slices.concat(m.consts, tables))} }}\n"
+    let whole = "{declared.types}{declared.checks}{consts}{functions}{assumed}{body}"
+    "{prelude_for(whole)}{whole}"
+}
+
+fn tables_in(g: *Generator, body: str) -> []Var {
+    let names: [str: bool] = [:]
+    for n in names_in(body) {
+        names[n] = true
+    }
+    g.tables.filter(fn(t) names[t.name] != none)
+}
+
+/// Returns every function of the module that computes its result without a loop, for claims about what they compute. `prelude_for` gives what they call.
+fn library(g: *Generator) -> str {
+    let reached: [*Entry: bool] = [:]
+    for e in g.entries.values() {
+        if e.refused == none && !stateful(e.steps) {
+            e.gather(reached)
+        }
+    }
+    let used = reached.keys()
+    if used.len == 0 {
+        return ""
+    }
+    let functions = text.join(used.map(fn(e) e.lines), "")
+    var consts = ""
+    for t in g.tables_in(functions) {
+        consts += "const {t.name}: {t.type} = {t.value};\n"
+    }
+    let declared = g.declared_for(used)
+    "{declared.types}{declared.checks}{consts}{functions}"
+}
+
+fn conditions(vars: []Var) -> str {
+    let checks = vars.filter(fn(v) v.valid != "true")
+    if checks.len == 0 { "true" } else { text.join(checks.map(fn(v) v.valid), " && ") }
+}
+
+pub struct Spec {
+    pub func: str
+    pub text: str
+    pub needs: []str
+    pub module: str
+    /// Whether the function can go into its callers whole.
+    pub small: bool
+}
+
+pub struct Module {
+    pub name: str
+    pub library: str
+    pub specs: []Spec
+    pub refused: []str
+}
+
+/// Returns a spec for each function of `funcs` that has one, and for each function whose result they take as unknown.
+fn generate(module: str, u: *types.Universe, funcs: []*ast.Func, unsafe_alone: [str: bool], promised: [str: bool]) -> Module {
+    let g = new(Generator { str_type: u.str, bool_type: u.bool, whole: u.i64, unsafe_alone, promised })
+    var refused: []str = []
+    let own: [*Entry: bool] = [:]
+    for f in funcs {
+        let e = g.entry_of(f)
+        match e.refused {
+            some(why) => {
+                match why {
+                    Unsupported(reason, pos) => refused.push("{module}.{f.name}: {reason} ({diag.text(pos)})")
+                }
+            }
+            none => { own[e] = true }
+        }
+    }
+    var specs: []Spec = []
+    for e in g.entries.values() {
+        let foreign = e.func.template != none && e.refused == none
+        if own[e] == none && !foreign {
+            continue
+        }
+        var needs: []str = []
+        let reached: [*Entry: bool] = [:]
+        e.gather(reached)
+        for r in reached.keys() {
+            for n in r.needs.keys() {
+                needs.push(n.name)
+            }
+        }
+        specs.push(Spec { func: e.name, text: g.spec(e), needs, module, small: e.small() })
+    }
+    Module { name: module, library: g.library(), specs, refused }
+}

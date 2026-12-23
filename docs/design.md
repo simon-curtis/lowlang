@@ -10802,3 +10802,32 @@ A fixture program is a `.low` file or a directory with a `main.low`. Its expecta
   - With `-fixtures` it is also written there as a `testdata/run` fixture. The fixture is a `.low` with the predicted `.out` and `.err`, named by content hash. It fails until the bug is fixed.
 - `compiler/tests/asm` assembles programs with `as` or `clang` and requires the same object bytes. `programs/evex.s` holds every EVEX and opmask form with high registers, masks, broadcasts and displacements either side of the tuple-size boundaries. `evex_encodings` and `evex_errors` check bytes and diagnostics without `as`. Every program carries the same runtime assembly, so the corpus is every `testdata/windows` program, two benchmarks and the `testdata/run` programs that together contain the most distinct instruction forms (mnemonic, operand classes, addressing forms, directives), each for Linux and Windows. `LOW_ASM_FULL=1` covers every `testdata/run` and `testdata/windows` program and every benchmark. The same program also links every corpus program, `compiler/low` and the programs that link C libraries through the text path and through the chunk path for Linux and Windows. It requires identical images. The corpus tests report in order while their work runs ahead. When one starts, the jobs of as many following tests as a quarter of the CPU count start too. `compiler/tests/link` links programs with `ld` or `lld-link` and requires the same segments, sections, symbols and loaded bytes for ELF and the same bytes for PE. `LOW_LINK_FULL=1` covers every `testdata/run` program and benchmark. It also reads the `.rsrc` section of PE images back: the resource tree and the icon, version and manifest resources in it, the version block against the bytes `llvm-rc` writes for the same strings, the numbers of the fixed version and the resources `pe` rejects.
   - The padding and relaxation choices these tests compare differ between tool releases, so `compiler/oracletool` pins GNU binutils 2.47 and LLVM 23.1.4. The tests skip when a tool is missing or reports another version.
+
+### Proofs
+
+`proofs/` holds what [Spock](https://github.com/leostera/spock) proves of the standard library for every argument, not for sampled ones. `compiler/spockgen` translates checked Low functions into Spock specs, finds proofs and replays them. It needs `spock` and `z3` in `PATH`. The `proofs` workflow installs the releases that `.github/spock` names. `spockgen` reads the standard library embedded in it, so rebuild it with a compiler built from the same source after an edit to `std/`.
+
+- `spockgen check [module]...` proves again everything that `proofs/` says and fails when something does not hold. It takes about a minute for the whole library.
+- `spockgen search [module]...` looks for proofs and rewrites the records of the modules, all of `std` by default. It first tries the proofs in the records. Run it for a module after a change to it that makes `check` fail, and look at the functions that leave the record: each lost a proof, and it can now panic when the change is wrong.
+- `spockgen refused [module]...` prints each function that has no spec, and why.
+- `spockgen write <dir> <module>...` writes the specs for people to read.
+
+`proofs/safe/<module>.txt` is the record of a module, one function on each line. The line names the solver and the invariants that the proof rests on. A function in a record never panics, whatever its arguments, and neither do the functions it calls. A line with `ends` also says that the function returns, and `falls_` names a value that falls on every pass of a loop. A line with `inline` is no proof. It names a function that panics for some arguments, so its callers are proved with its body in place of the call.
+
+`proofs/claims/<module>.spock` holds claims about what functions without a loop compute. Each function `claim_<name>` of the file is one claim over the constants of the file, which stand for any value. `proofs/claims/<module>/<function>.spock` holds claims about a function with loops. Each of its functions takes the state `m` of the machine and holds in every state. The state `Done` carries the result. Spock reads a claim after the spec of the module or function, so a claim calls the functions that `spockgen write` shows.
+
+A spec is a state machine. Its state is the place in the source, a loop or the end, with the locals that are live there. A step runs to the next place. An index, a slice, a division, a shift count, a conversion or a sum out of range, and a `panic`, are evaluation errors that Spock must rule out. `spockgen` guesses invariants from the types, the comparisons and the starting values, and `search` drops those that do not hold until the rest hold together.
+
+A function without a loop goes into the specs of its callers. A caller takes the result of any other function as unknown, but for the facts named `gives_` that the callee's record proves. The spec takes floating-point results, the contents of maps, hashes, the clock and the results of function values as unknown too, so a proof holds for all of them.
+
+`spockgen` refuses what it cannot translate: recursion, recursive types, green threads and channels, C functions, closures, and a slice or pointer that is changed while something else shares its memory.
+
+A proof rests on these assumptions:
+
+- `spockgen` translates the source faithfully. `compiler/tests/spockgen` runs specs on known values, plants faults that must be found, and proves the identities that let a spec write joined words as sums.
+- Two arguments of one call share no memory.
+- A slice holds at most 2^48 elements, which is more than an address space holds.
+- A function value that the caller passes does not panic.
+- `find_byte` and `find_byte_str` of `std/simd` do what their documentation says.
+- Memory and stack do not run out.
+- Spock and its solvers are right. `spockgen` does not ask Spock whether the assumptions of a spec can hold together.

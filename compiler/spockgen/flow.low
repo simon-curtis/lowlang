@@ -1,0 +1,488 @@
+import std/slices
+import std/text
+
+/// A loop head of a machine, and the variables that live there.
+struct Head {
+    index: i64
+    vars: []Var
+    around: []i64
+    facts: []str
+    measures: []str
+}
+
+struct Frame {
+    head: i64
+    leave: fn() -> str
+}
+
+/// The loops around a step, and what returns a value there.
+struct Context {
+    loops: []Frame
+    leave: fn(str) -> str
+}
+
+/// The Spock text of one function while it is built from its steps.
+struct Machine {
+    name: str
+    result: str
+    stateful: bool
+    consts: []Var
+    compared: []Compared
+    literals: []str
+    residues: []str
+    changed: [str: bool] = [:]
+    heads: []*Head = []
+    arms: []str = []
+    helpers: []str = []
+    count: i64 = 0
+    life: *Life
+}
+
+fn list_names(vars: []Var) -> str {
+    text.join(vars.map(fn(v) v.name), ", ")
+}
+
+fn jump(h: *Head) -> str {
+    "State {{ at: {payload(h, "")}, turn_flag: !self.turn_flag }}"
+}
+
+fn payload(h: *Head, prefix: str) -> str {
+    let names = text.join(h.vars.map(fn(v) "{prefix}{v.name}"), ", ")
+    if h.vars.len == 0 { "At::L{h.index}" } else { "At::L{h.index}({names})" }
+}
+
+fn returned(m: *Machine, value: str) -> str {
+    if m.stateful { "State {{ at: At::Done({value}), turn_flag: !self.turn_flag }}" } else { value }
+}
+
+fn outermost(m: *Machine) -> Context {
+    Context { loops: [], leave: fn(value: str) -> str { m.returned(value) } }
+}
+
+fn failed(m: *Machine) -> str {
+    let t = if m.stateful { "State" } else { m.result }
+    "let none: Seq<{t}> = [];\nnone[0]"
+}
+
+/// Declares a helper for text that several paths reach, and returns the call that reaches it.
+fn helper(m: *Machine, scope: []Var, body: str) -> str {
+    m.count += 1
+    let read = names_in(body)
+    let vars = scope.filter(fn(v) read.contains(v.name))
+    let params = vars.map(fn(v) "{v.name}: {v.type}")
+    let names = vars.map(fn(v) v.name)
+    if m.stateful {
+        m.helpers.push("action after{m.count}(self{text.join(params.map(fn(p) ", {p}"), "")}) -> State {{\n{body}\n}}")
+        return "self.after{m.count}({text.join(names, ", ")})"
+    }
+    m.helpers.push("fn {m.name}_after{m.count}({text.join(params, ", ")}) -> {m.result} {{\n{body}\n}}")
+    "{m.name}_after{m.count}({text.join(names, ", ")})"
+}
+
+/// Reports whether the condition `s` keeps its value while the loops of the function run.
+fn steady(m: *Machine, s: str, scope: []Var) -> bool {
+    s.len < 200 && names_in(s).all(fn(n) m.changed[n] == none && m.sees(n, scope))
+}
+
+fn sees(m: *Machine, name: str, scope: []Var) -> bool {
+    scope.any(fn(v) v.name == name) || m.consts.any(fn(v) v.name == name) || name == "true" || name == "false" || name == "MAX"
+}
+
+/// Reports whether `value` takes an element out of a slice, whose type bounds it.
+fn reads_element(value: str) -> bool {
+    let at = text.index_byte(value, '[')
+    at > 0 && text.ends_with(value, "]")
+}
+
+fn with_var(scope: []Var, v: Var) -> []Var {
+    slices.concat(scope, [v])
+}
+
+fn with_fact(facts: []str, fact: str) -> []str {
+    slices.concat(facts, [fact])
+}
+
+/// Returns the text that runs `steps` and then what `k` gives for the value they yield.
+fn run(m: *Machine, steps: []Step, scope: []Var, facts: []str, around: Context, k: fn([]str, str) -> str) -> str {
+    if steps.len == 0 {
+        return k(facts, "")
+    }
+    let rest = steps[1..]
+    match steps[0] {
+        Let(v, value) => {
+            let known = if m.changed[v.name] == none { with_fact(facts, "({v.name} == {value})") } else { facts }
+            let bounds = if m.stateful && v.valid != "true" && reads_element(value) { "require {v.valid};\n" } else { "" }
+            "let {v.name}: {v.type} = {value};\n{bounds}{m.run(rest, with_var(scope, v), known, around, k)}"
+        }
+        Set(name, value) => "let {name} = {value};\n{m.run(rest, scope, facts, around, k)}"
+        Unpack(vars, value) => {
+            var inner = scope
+            for v in vars {
+                inner = with_var(inner, v)
+            }
+            "let ({list_names(vars)}) = {value};\n{m.run(rest, inner, facts, around, k)}"
+        }
+        Unknown(v, valid) => {
+            let check = if valid == "true" { "" } else { "require {valid};\n" }
+            "let {v.name} = one_of(ANY_{flattened(v.type)});\n{check}{m.run(rest, with_var(scope, v), with_fact(facts, "({valid})"), around, k)}"
+        }
+        Assume(cond) => "require {cond};\n{m.run(rest, scope, with_fact(facts, "({cond})"), around, k)}"
+        Inline(body, results) => {
+            let shared = m.run(rest, slices.concat(scope, results), facts, around, k)
+            let after = m.helper(slices.concat(scope, results), shared)
+            let names = results.map(fn(v) v.name)
+            let leave = fn(value: str) -> str {
+                match results.len {
+                    0 => after
+                    1 => "let {names[0]}: {results[0].type} = {value};\n{after}"
+                    _ => "let ({text.join(names, ", ")}): ({text.join(results.map(fn(v) v.type), ", ")}) = {value};\n{after}"
+                }
+            }
+            m.run(body, scope, facts, Context { loops: around.loops, leave }, fn(_: []str, unused: str) -> str { m.failed() })
+        }
+        Yield(value) => k(facts, value)
+        Return(value) => (around.leave)(value)
+        Panic => m.failed()
+        Break => {
+            let frame = around.loops[around.loops.len - 1]
+            frame.leave()
+        }
+        Continue => jump(m.heads[around.loops[around.loops.len - 1].head])
+        If(cond, then, otherwise, out) => {
+            let arms = [Branch { pattern: "", body: then }, Branch { pattern: "", body: otherwise }]
+            m.fork(arms, [with_fact(facts, "({cond})"), with_fact(facts, "!({cond})")], out, scope, facts, rest, around, k, fn(parts: []str) -> str {
+                "if {cond} {{\n{parts[0]}\n}} else {{\n{parts[1]}\n}}"
+            })
+        }
+        Match(subject, arms, out) => {
+            m.fork(arms, arms.map(fn(_) facts), out, scope, facts, rest, around, k, fn(parts: []str) -> str {
+                var lines: []str = []
+                for i, a in arms {
+                    lines.push("{a.pattern} => {{\n{parts[i]}\n}},")
+                }
+                "match {subject} {{\n{text.join(lines, "\n")}\n}}"
+            })
+        }
+        Loop(id, body, measures, own) => {
+            let live = scope.filter(fn(v) m.life.reaches_loop(v.name, id) || v.type == "Int" && m.changed[v.name] == none)
+            let outer = around.loops.map(fn(f) f.head)
+            let kept = facts.filter(fn(f) m.steady(f, scope))
+            let head = new(Head { index: m.heads.len, vars: live, around: outer, facts: slices.concat(facts.filter(fn(f) m.steady(f, live)), own), measures })
+            m.heads.push(head)
+            let many = count_breaks(body) > 1
+            var shared_exit = ""
+            if many {
+                shared_exit = m.helper(live, m.run(rest, live, kept, around, k))
+            }
+            let exit = shared_exit
+            let leave = fn() -> str {
+                if many { exit } else { m.run(rest, live, kept, around, k) }
+            }
+            let inside = Context { loops: slices.concat(around.loops, [Frame { head: head.index, leave }]), leave: around.leave }
+            var limits = ""
+            for v in live {
+                if text.starts_with(v.type, "Seq<") {
+                    limits += "require {v.name}.len() <= MAX;\n"
+                }
+            }
+            let turn = m.run(body, live, kept, inside, fn(_: []str, unused: str) -> str { jump(head) })
+            m.arms.push("{payload(head, "")} => {{\n{limits}{turn}\n}},")
+            jump(head)
+        }
+    }
+}
+
+fn count_breaks(steps: []Step) -> i64 {
+    var found = 0
+    for s in steps {
+        match s {
+            Break => { found += 1 }
+            If(_, then, otherwise, _) => { found += count_breaks(then) + count_breaks(otherwise) }
+            Match(_, arms, _) => {
+                for a in arms {
+                    found += count_breaks(a.body)
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Reports whether `steps` read an element whose type bounds it, which only a step of a machine can assume.
+fn guards(steps: []Step) -> bool {
+    steps.any(fn(s) match s {
+        Let(v, value) => v.valid != "true" && reads_element(value)
+        If(_, then, otherwise, _) => guards(then) || guards(otherwise)
+        Match(_, arms, _) => arms.any(fn(a) guards(a.body))
+        _ => false
+    })
+}
+
+/// Writes a step that splits, then what follows it: as one value if no arm jumps, inside the arm if only one goes on, and as a helper otherwise.
+fn fork(m: *Machine, arms: []Branch, inside: [][]str, out: Var?, scope: []Var, facts: []str, rest: []Step, around: Context, k: fn([]str, str) -> str, join: fn([]str) -> str) -> str {
+    let after = match out {
+        some(v) => with_var(scope, v)
+        none => scope
+    }
+    if !arms.any(fn(a) jumps(a.body) || m.stateful && guards(a.body)) {
+        let changed: [str: bool] = [:]
+        for a in arms {
+            sets(a.body, changed)
+        }
+        let targets = scope.filter(fn(v) changed[v.name] != none)
+        let names = targets.map(fn(v) v.name)
+        var parts: []str = []
+        for i, a in arms {
+            parts.push(m.run(a.body, slices.concat(scope, a.vars), inside[i], around, fn(_: []str, value: str) -> str {
+                let values = if out == none { names } else { slices.concat(names, [value]) }
+                match values.len {
+                    0 => "true"
+                    1 => values[0]
+                    _ => "({text.join(values, ", ")})"
+                }
+            }))
+        }
+        var left = names
+        match out {
+            some(v) => left.push(v.name)
+            none => {}
+        }
+        m.count += 1
+        let pattern = match left.len {
+            0 => "unused{m.count}"
+            1 => left[0]
+            _ => "({text.join(left, ", ")})"
+        }
+        return "let {pattern} = {join(parts)};\n{m.run(rest, after, facts, around, k)}"
+    }
+    let going = arms.filter(fn(a) { !ends(a.body) })
+    if going.len <= 1 {
+        var parts: []str = []
+        for i, a in arms {
+            parts.push(m.run(a.body, slices.concat(scope, a.vars), inside[i], around, fn(known: []str, value: str) -> str {
+                match out {
+                    some(v) => "let {v.name}: {v.type} = {value};\n{m.run(rest, after, known, around, k)}"
+                    none => m.run(rest, scope, known, around, k)
+                }
+            }))
+        }
+        return join(parts)
+    }
+    let shared = m.helper(after, m.run(rest, after, facts, around, k))
+    var parts: []str = []
+    for i, a in arms {
+        parts.push(m.run(a.body, slices.concat(scope, a.vars), inside[i], around, fn(_: []str, value: str) -> str {
+            match out {
+                some(v) => "let {v.name}: {v.type} = {value};\n{shared}"
+                none => shared
+            }
+        }))
+    }
+    join(parts)
+}
+
+fn add(mut list: []str, s: str, most: i64) {
+    if !list.contains(s) && list.len < most {
+        list.push(s)
+    }
+}
+
+fn number(s: str) -> bool {
+    atom(s) && s[0] >= '0' && s[0] <= '9'
+}
+
+/// The conditions that may hold each time a loop starts a turn. Those in `more` hold less often.
+struct Guesses {
+    likely: []str = []
+    more: []str = []
+}
+
+fn guesses(m: *Machine, h: *Head) -> Guesses {
+    var likely: []str = []
+    var more: []str = []
+    let visible = slices.concat(m.consts, h.vars)
+    let moving = h.vars.filter(fn(v) m.changed[v.name] != none)
+    let seqs = visible.filter(fn(v) text.starts_with(v.type, "Seq<"))
+    for f in h.facts {
+        likely.add(f, 40)
+    }
+    for v in h.vars {
+        if v.valid != "true" && v.valid != "{v.name}.len() <= MAX" {
+            likely.add(v.valid, 60)
+        }
+    }
+    for v in h.vars {
+        if v.type != "Int" {
+            continue
+        }
+        let near = m.changed[v.name] != none || m.compared.any(fn(c) c.left == v.name || c.right == v.name)
+        var bounds = ["0 <= {v.name}"]
+        for s in seqs {
+            bounds.push("{v.name} <= {s.name}.len()")
+        }
+        for limit in bounds {
+            if near {
+                likely.add(limit, 60)
+            } else {
+                more.add(limit, 140)
+            }
+        }
+    }
+    let numbers = visible.filter(fn(v) v.type == "Int")
+    for v in moving {
+        if v.type != "Int" {
+            continue
+        }
+        let start = m.life.starts[v.name] ?? ""
+        if start != "" && start.len < 80 && !uncertain(start, true) && m.steady(start, visible) {
+            likely.add("{start} <= {v.name}", 80)
+            likely.add("{v.name} <= {start}", 80)
+        }
+        more.add("-1 <= {v.name}", 140)
+        for s in seqs {
+            more.add("{v.name} < {s.name}.len()", 140)
+        }
+        for n in numbers {
+            if n.name == v.name {
+                continue
+            }
+            more.add("{v.name} <= {n.name}", 140)
+            more.add("{v.name} <= {n.name} + 1", 140)
+            let step = m.life.steps[v.name] ?? continue
+            let other = m.life.steps[n.name] ?? continue
+            if step != "" && other != "" && step != other {
+                more.add("{v.name} * {other} == {n.name} * {step}", 140)
+            }
+        }
+    }
+    for c in m.compared {
+        let names = names_in("{c.left} {c.right}")
+        if !names.all(fn(n) m.sees(n, h.vars)) || !names.any(fn(n) m.changed[n] != none) {
+            continue
+        }
+        for op in ["<=", ">=", "<", ">"] {
+            likely.add("{c.left} {op} {c.right}", 80)
+        }
+    }
+    for v in moving {
+        if text.starts_with(v.type, "Seq<") {
+            for s in seqs {
+                if s.name != v.name {
+                    likely.add("{v.name}.len() == {s.name}.len()", 80)
+                }
+            }
+            for n in visible {
+                if n.type == "Int" {
+                    more.add("{v.name}.len() == {n.name}", 140)
+                }
+            }
+            for l in m.literals {
+                more.add("{v.name}.len() == {l}", 140)
+            }
+        }
+        if v.type == "Int" {
+            for l in m.literals {
+                more.add("{v.name} < {l}", 140)
+            }
+        }
+        if v.type != "Int" || !m.compared.any(fn(c) c.left == v.name && number(c.right)) {
+            continue
+        }
+        for a in m.literals {
+            for b in m.literals {
+                if a <= b {
+                    more.add("{v.name} < {a} + {b}", 140)
+                }
+            }
+        }
+    }
+    Guesses { likely, more }
+}
+
+/// Returns the numbers that may fall with each turn of the loop at `h`.
+fn measures(m: *Machine, h: *Head) -> []str {
+    var out = h.measures[..]
+    if h.measures.len > 0 {
+        return h.measures
+    }
+    let moving = h.vars.filter(fn(v) m.changed[v.name] != none)
+    for r in m.residues {
+        if names_in(r).all(fn(n) m.sees(n, h.vars)) {
+            out.add(r, 24)
+        }
+    }
+    for v in moving {
+        if v.type == "Int" {
+            out.add(v.name, 24)
+        } else if text.starts_with(v.type, "u") {
+            out.add("{v.name}.to_int()", 24)
+        } else if text.starts_with(v.type, "Seq<") {
+            out.add("{v.name}.len()", 24)
+        }
+    }
+    for c in m.compared {
+        let names = names_in("{c.left} {c.right}")
+        if !names.all(fn(n) m.sees(n, h.vars)) || !names.any(fn(n) m.changed[n] != none) {
+            continue
+        }
+        let left = if c.signed { "({c.left})" } else { "({c.left}).to_int()" }
+        let right = if c.signed { "({c.right})" } else { "({c.right}).to_int()" }
+        out.add("{right} - {left}", 24)
+        out.add("{left} - {right}", 24)
+    }
+    out
+}
+
+/// Writes the step property that `measure` falls with each turn of the loop at `h`, and does not rise in a loop inside it.
+fn falling(m: *Machine, h: *Head, measure: str, name: str) -> str {
+    let names = h.vars.map(fn(v) v.name)
+    let next = renamed(measure, names, "n_")
+    var strict = ""
+    var weak = ""
+    for other in m.heads {
+        if other == h || other.around.contains(h.index) {
+            strict += "{payload(other, "n_")} => {next} < {measure} && {measure} >= 0, "
+            weak += "{payload(other, "n_")} => {next} <= {measure}, "
+        }
+    }
+    var arms = "{payload(h, "")} => (match next.at {{ {strict}_ => true }}),\n"
+    for other in m.heads {
+        if other.around.contains(h.index) {
+            arms += "{payload(other, "")} => (match next.at {{ {weak}_ => true }}),\n"
+        }
+    }
+    "fn {name}(self, next: State) -> Bool {{ match self.at {{\n{arms}_ => true,\n}} }}"
+}
+
+/// Returns the machine of a function whose arguments are the constants of `m`.
+fn machine_text(m: *Machine, start: str, promises: []str) -> str {
+    var places = "Start"
+    for h in m.heads {
+        places += " | L{h.index}"
+        if h.vars.len > 0 {
+            places += "({text.join(h.vars.map(fn(v) v.type), ", ")})"
+        }
+    }
+    var out = "type At = | {places} | Done({m.result})\n// Each step changes `turn_flag`, because Spock does not check the step properties of a step that changes nothing.\nstruct State {{ at: At, turn_flag: Bool }}\n"
+    out += "impl State {{\naction init() -> State {{ State {{ at: At::Start, turn_flag: false }} }}\n"
+    out += "action next(self) -> State {{ match self.at {{\nAt::Start => {{\n{start}\n}},\n{text.join(m.arms, "\n")}\nAt::Done(_) => {{ require false; self }},\n}} }}\n"
+    out += text.join(m.helpers, "\n")
+    out += "\nfn started(self) -> Bool {{ true }}\n"
+    for h in m.heads {
+        let found = m.guesses(h)
+        for i, g in found.likely {
+            out += "fn keep_{h.index}_{i}(self) -> Bool {{ match self.at {{ {payload(h, "")} => {g}, _ => true }} }}\n"
+        }
+        for i, g in found.more {
+            out += "fn more_{h.index}_{i}(self) -> Bool {{ match self.at {{ {payload(h, "")} => {g}, _ => true }} }}\n"
+        }
+        for i, g in m.measures(h) {
+            out += "{m.falling(h, g, "falls_{h.index}_{i}")}\n"
+        }
+    }
+    for i, p in promises {
+        out += "fn gives_{i}(self) -> Bool {{ match self.at {{ At::Done(yield_part) => {p}, _ => true }} }}\n"
+    }
+    "{out}}}\n"
+}

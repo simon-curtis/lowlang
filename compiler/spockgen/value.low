@@ -1,0 +1,1126 @@
+import ast
+import diag
+import lexer
+import std/slices
+import std/text
+import types
+
+/// Returns the Spock text of `e` as a `want`, after it writes the steps that must run first.
+fn value(b: *Body, e: ast.Expr, want: *types.Type) -> str ! Refusal {
+    let t = typed(e)
+    if t.is_never() {
+        let _ = b.effect(e)?
+        return "true"
+    }
+    match e {
+        Receiver(n) => return b.value(n.x, want)?
+        If(n) => return b.choose(n, want)?
+        Match(n) => return b.match_value(n, want)?
+        Block(n) => {
+            let inner = b.captured_body(n, want)?
+            b.put_all(inner.steps)
+            return inner.text
+        }
+        Or(n) => return b.recover(n.x, want, none, fn(_: str) -> Captured ! Refusal { b.captured_value(n.fallback, want)? })?
+        Catch(n) => return b.catch_value(n, want)?
+        When(n) => return b.when_value(n, want)?
+        Binary(n) => {
+            if n.op == Coalesce {
+                return b.coalesce(n, want)?
+            }
+        }
+        _ => {}
+    }
+    if want.optional && want.elem == t {
+        return "Some({b.own(e, t)?})"
+    }
+    b.own(e, t)?
+}
+
+fn captured_body(b: *Body, n: *ast.Block, want: *types.Type) -> Captured ! Refusal {
+    b.captured(fn() -> Captured ! Refusal {
+        for s in n.stmts {
+            if b.statement(s)? {
+                return Captured { steps: [], text: "", never: true }
+            }
+        }
+        let tail = n.tail ?? return Captured { steps: [], text: "true", never: false }
+        if typed(tail).is_never() {
+            let _ = b.effect(tail)?
+            return Captured { steps: [], text: "", never: true }
+        }
+        Captured { steps: [], text: b.value(tail, want)?, never: false }
+    })?
+}
+
+fn captured_branch(b: *Body, e: ast.Expr, want: *types.Type) -> Captured ! Refusal {
+    match e {
+        Block(n) => b.captured_body(n, want)?
+        _ => b.captured_value(e, want)?
+    }
+}
+
+fn pure_value(c: Captured) -> bool {
+    c.steps.len == 0 && !c.never
+}
+
+fn plain(value: str) -> Captured {
+    Captured { steps: [], text: value, never: false }
+}
+
+fn yielding(c: Captured) -> []Step {
+    var out = c.steps
+    if !c.never {
+        out.push(Step.Yield(c.text))
+    }
+    out
+}
+
+fn choose(b: *Body, n: *ast.If, want: *types.Type) -> str ! Refusal {
+    if want.is_void() {
+        let _ = b.effect(ast.Expr.If(n))?
+        return "true"
+    }
+    let cond = b.value(n.cond, typed(n.cond))?
+    let then = b.captured_body(n.then, want)?
+    let other = n.otherwise ?? fail unsupported("an if without else that has a value", n.pos)
+    let otherwise = b.captured_branch(other, want)?
+    b.either(cond, then, otherwise, want, n.pos)?
+}
+
+fn either(b: *Body, cond: str, then: Captured, otherwise: Captured, want: *types.Type, pos: diag.Pos) -> str ! Refusal {
+    if pure_value(then) && pure_value(otherwise) {
+        return "(if {cond} {{ {then.text} }} else {{ {otherwise.text} }})"
+    }
+    let v = b.temporary(want, pos)?
+    b.put(Step.If(cond, yielding(then), yielding(otherwise), some(v)))
+    v.name
+}
+
+fn when_value(b: *Body, n: *ast.When, want: *types.Type) -> str ! Refusal {
+    let cond = b.value(n.cond, typed(n.cond))?
+    let held = b.captured_value(n.x, types.must(n.type))?
+    b.either(cond, held, plain("None"), want, n.pos)?
+}
+
+struct Choice {
+    pattern: str
+    vars: []Var = []
+    body: Captured
+}
+
+fn select_arm(b: *Body, subject: str, arms: []Choice, want: *types.Type, pos: diag.Pos) -> str ! Refusal {
+    if arms.all(fn(a) pure_value(a.body)) {
+        let parts = arms.map(fn(a) "{a.pattern} => {{ {a.body.text} }}")
+        return "(match {subject} {{ {text.join(parts, ", ")} }})"
+    }
+    let v = b.temporary(want, pos)?
+    b.put(Step.Match(subject, arms.map(fn(a) Branch { pattern: a.pattern, vars: a.vars, body: yielding(a.body) }), some(v)))
+    v.name
+}
+
+fn coalesce(b: *Body, n: *ast.Binary, want: *types.Type) -> str ! Refusal {
+    let from = typed(n.x)
+    let subject = b.value(n.x, from)?
+    let v = b.temporary(from.elem_of(), n.pos)?
+    let kept = if want.optional && want == from { "Some({v.name})" } else { v.name }
+    let fallback = b.captured_value(n.y, want)?
+    let arms = [Choice { pattern: "Some({v.name})", vars: [v], body: plain(kept) }, Choice { pattern: "None", body: fallback }]
+    b.select_arm(subject, arms, want, n.pos)?
+}
+
+/// Writes what `x` holds when it succeeds, and what `handler` gives for its error.
+fn recover(b: *Body, x: ast.Expr, want: *types.Type, error: *types.Type?, handler: fn(str) -> Captured ! Refusal) -> str ! Refusal {
+    let r = typed(x)
+    let pos = ast.position(x)
+    if r.kind != ResultKind {
+        fail unsupported("an error check of {r.text()}", pos)
+    }
+    let subject = b.value(x, r)?
+    let name = b.g.type_text(r, pos)?
+    let v = b.temporary(r.ok_of(), pos)?
+    let kept = if want.is_void() { "true" } else if want.optional && want.elem_of() == r.ok_of() { "Some({v.name})" } else { v.name }
+    var arms = [Choice { pattern: "{name}::Ok({v.name})", vars: [v], body: plain(kept) }]
+    match error {
+        some(t) => {
+            let e = b.temporary(t, pos)?
+            arms.push(Choice { pattern: "{name}::Err({e.name})", vars: [e], body: handler(e.name)? })
+        }
+        none => arms.push(Choice { pattern: "{name}::Err(_)", body: handler("")? })
+    }
+    b.select_arm(subject, arms, want, pos)?
+}
+
+fn catch_value(b: *Body, n: *ast.Catch, want: *types.Type) -> str ! Refusal {
+    let r = typed(n.x)
+    if r.kind != ResultKind {
+        fail unsupported("an error check of {r.text()}", n.pos)
+    }
+    let error = r.err_of()
+    match n.map {
+        some(mapping) => {
+            return b.recover(n.x, want, some(error), fn(name: str) -> Captured ! Refusal {
+                b.captured(fn() -> Captured ! Refusal {
+                    b.subjects.push(name)
+                    let mapped = b.value(ast.Expr.Call(mapping), types.must(mapping.type))?
+                    b.subjects.truncate(b.subjects.len - 1)
+                    b.finish("{b.result_name()}::Err({mapped})")
+                    Captured { steps: [], text: "", never: true }
+                })?
+            })?
+        }
+        none => {}
+    }
+    b.recover(n.x, want, some(error), fn(name: str) -> Captured ! Refusal {
+        b.captured(fn() -> Captured ! Refusal { b.arms(n.arms, name, error, want, n.pos)? })?
+    })?
+}
+
+fn match_value(b: *Body, n: *ast.Match, want: *types.Type) -> str ! Refusal {
+    if want.is_void() {
+        let _ = b.effect(ast.Expr.Match(n))?
+        return "true"
+    }
+    let t = typed(n.x)
+    let subject = b.kept(b.value(n.x, t)?, t, n.pos)?
+    let made = b.arms(n.arms, subject, t, want, n.pos)?
+    if made.never { "true" } else { made.text }
+}
+
+/// Writes the arms of a match and returns their value.
+fn arms(b: *Body, arms: []*ast.Arm, subject: str, t: *types.Type, want: *types.Type, pos: diag.Pos) -> Captured ! Refusal {
+    let body = fn(e: ast.Expr) -> Captured ! Refusal { b.captured_branch(e, want)? }
+    if arms.any(fn(a) a.pattern.test != none) {
+        let made = b.tests(arms, subject, body, fn(cond: str, then: Captured, otherwise: Captured) -> Captured ! Refusal {
+            if then.never && otherwise.never {
+                b.put(Step.If(cond, then.steps, otherwise.steps, none))
+                return Captured { steps: [], text: "", never: true }
+            }
+            plain(b.either(cond, then, otherwise, want, pos)?)
+        }, pos)?
+        b.put_all(made.steps)
+        return made
+    }
+    var out: []Choice = []
+    for a in arms {
+        out.push(b.arm_choice(a, t, body)?)
+    }
+    if out.all(fn(a) a.body.never) {
+        b.put(Step.Match(subject, out.map(fn(a) Branch { pattern: a.pattern, vars: a.vars, body: a.body.steps }), none))
+        return Captured { steps: [], text: "", never: true }
+    }
+    plain(b.select_arm(subject, out, want, pos)?)
+}
+
+/// The variables a pattern binds.
+struct Bound {
+    list: []Var = []
+}
+
+/// A place a call changes, unless the caller drops it.
+struct Written {
+    place: *Place? = none
+}
+
+fn arm_choice(b: *Body, a: *ast.Arm, t: *types.Type, body: fn(ast.Expr) -> Captured ! Refusal) -> Choice ! Refusal {
+    let vars = new(Bound {})
+    let pattern = b.pattern_text(a.pattern, t, vars)?
+    let made = body(a.body)?
+    Choice { pattern, vars: vars.list, body: made }
+}
+
+/// Writes a match on tests as a chain of ifs, each put together by `join`.
+fn tests(b: *Body, arms: []*ast.Arm, subject: str, body: fn(ast.Expr) -> Captured ! Refusal, join: fn(str, Captured, Captured) -> Captured ! Refusal, pos: diag.Pos) -> Captured ! Refusal {
+    if arms.len == 0 {
+        return Captured { steps: [Step.Panic], text: "", never: true }
+    }
+    let first = arms[0]
+    let test = first.pattern.test ?? {
+        if first.pattern.variant != none {
+            fail unsupported("a match that mixes variants and tests", pos)
+        }
+        match first.pattern.local {
+            some(local) => { b.names[local] = subject }
+            none => {}
+        }
+        return body(first.body)?
+    }
+    b.captured(fn() -> Captured ! Refusal {
+        b.subjects.push(subject)
+        let cond = b.value(test, typed(test))?
+        b.subjects.truncate(b.subjects.len - 1)
+        let then = body(first.body)?
+        let otherwise = b.tests(arms[1..], subject, body, join, pos)?
+        join(cond, then, otherwise)?
+    })?
+}
+
+fn pattern_text(b: *Body, p: *ast.Pattern, t: *types.Type, vars: *Bound) -> str ! Refusal {
+    match p.local {
+        some(local) => {
+            let v = b.var_of(b.declare(local), t, p.pos)?
+            vars.list.push(v)
+            return v.name
+        }
+        none => {}
+    }
+    let variant = p.variant ?? return "_"
+    var parts: []str = []
+    for i, f in variant.fields {
+        let binding: *ast.Local? = if i < p.bindings.len { p.bindings[i].local } else { none }
+        match binding {
+            some(local) => {
+                let v = b.var_of(b.declare(local), f, p.pos)?
+                vars.list.push(v)
+                parts.push(v.name)
+            }
+            none => parts.push("_")
+        }
+    }
+    let held = if parts.len == 0 { "" } else { "({text.join(parts, ", ")})" }
+    if t.optional {
+        return if variant.fields.len == 0 { "None" } else { "Some{held}" }
+    }
+    "{b.g.type_text(t, p.pos)?}::{quoted(variant.name)}{held}"
+}
+
+/// Writes a match whose arms have no value, or whose arms each end the function when it is `last`.
+fn dispatch(b: *Body, n: *ast.Match, last: bool) ! Refusal {
+    let t = typed(n.x)
+    let subject = b.kept(b.value(n.x, t)?, t, n.pos)?
+    let body = fn(e: ast.Expr) -> Captured ! Refusal { b.captured_effect(e, last)? }
+    if n.arms.any(fn(a) a.pattern.test != none) {
+        let made = b.tests(n.arms, subject, body, fn(cond: str, then: Captured, otherwise: Captured) -> Captured ! Refusal {
+            b.put(Step.If(cond, then.steps, otherwise.steps, none))
+            Captured { steps: [], text: "", never: then.never && otherwise.never }
+        }, n.pos)?
+        b.put_all(made.steps)
+        return
+    }
+    var arms: []Branch = []
+    for a in n.arms {
+        let made = b.arm_choice(a, t, body)?
+        arms.push(Branch { pattern: made.pattern, vars: made.vars, body: made.body.steps })
+    }
+    b.put(Step.Match(subject, arms, none))
+}
+
+fn changes_state(e: ast.Expr) -> bool {
+    let found = new(false)
+    ast.inspect(ast.Node.Expr(e), fn(n: ast.Node) -> bool {
+        match n {
+            Expr(x) => {
+                match x {
+                    Ref(_) => { *found = true }
+                    Call(c) => {
+                        if c.builtin == Pop || c.target != none && c.args.any(fn(arg) typed(arg).shares_memory()) {
+                            *found = true
+                        }
+                    }
+                    Block(_) => { *found = true }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        true
+    })
+    *found
+}
+
+/// Returns the values of `list` in order. A value read before a later operand changes state is kept under a name.
+fn operands(b: *Body, list: []ast.Expr, wants: []*types.Type) -> []str ! Refusal {
+    var out: []str = []
+    for i, e in list {
+        var found = b.value(e, wants[i])?
+        if list[i + 1..].any(changes_state) {
+            found = b.kept(found, wants[i], ast.position(e))?
+        }
+        out.push(found)
+    }
+    out
+}
+
+/// Returns an integer of any type as a Spock `Int`.
+fn integer(b: *Body, e: ast.Expr) -> str ! Refusal {
+    match b.literal_of(e) {
+        some(n) => { return signed_text(n.value) }
+        none => {}
+    }
+    let t = typed(e)
+    integer_text(t, b.value(e, t)?)
+}
+
+fn integer_text(t: *types.Type, x: str) -> str {
+    if t.signed { x } else { "{x}.to_int()" }
+}
+
+fn signed_text(n: i64) -> str {
+    if n < 0 { "({n})" } else { "{n}" }
+}
+
+fn literal_of(b: *Body, e: ast.Expr) -> *ast.IntLit? {
+    match ast.literal(b.g.stripped(e)) {
+        IntLit(n) => n
+        _ => none
+    }
+}
+
+fn own(b: *Body, e: ast.Expr, t: *types.Type) -> str ! Refusal {
+    match e {
+        IntLit(n) => b.int_text(n)?
+        BoolLit(n) => if n.value { "true" } else { "false" }
+        StrLit(n) => b.str_text(n.value, n.pos)?
+        Subject(_) => b.subjects[b.subjects.len - 1]
+        Ident(n) => b.ident(n, t)?
+        Selector(n) => b.selector(n, t)?
+        Index(n) => {
+            let owner = typed(n.x)
+            if owner.kind == MapKind {
+                let _ = b.kept(b.value(n.x, owner)?, owner, n.pos)?
+                let _ = b.kept(b.value(n.index, owner.key_of())?, owner.key_of(), n.pos)?
+                return b.unknown(t, "", n.pos)?
+            }
+            let base = b.value(n.x, owner)?
+            let found = "{base}[{b.integer(n.index)?}]"
+            let bounded = t.kind == IntKind && t.signed && t.bits < 64 || t.kind == ArrayKind || t.kind == StructKind || t.kind == EnumKind
+            if bounded && b.g.valid(t, "it", 0) != "true" { b.kept(found, t, n.pos)? } else { found }
+        }
+        Slicing(n) => {
+            let base = b.value(n.x, typed(n.x))?
+            let lo = match n.lo {
+                some(bound) => b.integer(bound)?
+                none => "0"
+            }
+            let hi = match n.hi {
+                some(bound) => b.integer(bound)?
+                none => "{base}.len()"
+            }
+            "{base}.slice({lo}, {hi})"
+        }
+        SliceLit(n) => b.slice_literal(n, t)?
+        StructLit(n) => {
+            var list: []ast.Expr = []
+            var wants: []*types.Type = []
+            for f in n.fields {
+                let field = f.field ?? fail unsupported("a field without a type", n.pos)
+                list.push(f.value)
+                wants.push(field.type)
+            }
+            let parts = b.operands(list, wants)?
+            var fields: []str = []
+            for i, f in n.fields {
+                fields.push("{quoted(f.name)}: {parts[i]}")
+            }
+            if fields.len == 0 {
+                fields.push("nothing: true")
+            }
+            "({b.g.type_text(t, n.pos)?} {{ {text.join(fields, ", ")} }})"
+        }
+        Interp(n) => b.interpolate(n, t)?
+        Unary(n) => b.unary(n, t)?
+        Binary(n) => b.binary(n)?
+        Call(n) => b.call(n, t)?
+        Try(n) => {
+            let error = typed(n.x)
+            if error.kind != ResultKind {
+                fail unsupported("an error check of {error.text()}", n.pos)
+            }
+            b.recover(n.x, t, some(error.err_of()), fn(name: str) -> Captured ! Refusal {
+                b.captured(fn() -> Captured ! Refusal {
+                    b.finish("{b.result_name()}::Err({name})")
+                    Captured { steps: [], text: "", never: true }
+                })?
+            })?
+        }
+        Closure(n) => fail unsupported("a function value", n.pos)
+        FloatLit(_) => "0"
+        MapLit(n) => {
+            for i, k in n.keys {
+                let _ = b.kept(b.value(k, t.key_of())?, t.key_of(), n.pos)?
+                let _ = b.kept(b.value(n.values[i], t.elem_of())?, t.elem_of(), n.pos)?
+            }
+            "0"
+        }
+        Region(n) => fail unsupported("a region", n.pos)
+        _ => fail unsupported("an expression that uses the heap or a thread", ast.position(e))
+    }
+}
+
+/// Returns a slice of known values. A long one stands for any slice of its length.
+fn slice_literal(b: *Body, n: *ast.SliceLit, t: *types.Type) -> str ! Refusal {
+    let elem = t.elem_of()
+    let type = b.g.type_text(t, n.pos)?
+    if n.elems.len > most_literals && n.elems.all(fn(e) b.literal_of(e) != none) {
+        let name = "TABLE{b.g.tables.len}"
+        b.settled[name] = true
+        let parts = b.operands(n.elems, n.elems.map(fn(_) elem))?
+        b.g.tables.push(Var { name, type, valid: "{name}.len() == {n.elems.len}", value: "[{text.join(parts, ", ")}]" })
+        return name
+    }
+    let parts = b.operands(n.elems, n.elems.map(fn(_) elem))?
+    if parts.len == 0 {
+        return b.kept("[]", t, n.pos)?
+    }
+    "[{text.join(parts, ", ")}]"
+}
+
+fn int_text(b: *Body, n: *ast.IntLit) -> str ! Refusal {
+    let t = types.must(n.type)
+    if !t.is_integer() {
+        return "0"
+    }
+    if t.signed {
+        let shown = signed_text(n.value)
+        if n.value > 1 && n.value <= 0x110000 && !b.entry.literals.contains(shown) && b.entry.literals.len < 6 {
+            b.entry.literals.push(shown)
+        }
+        return shown
+    }
+    "{u64%(n.value)}{unsigned_name(t)}"
+}
+
+const most_literals = 40
+
+fn str_text(b: *Body, s: str, pos: diag.Pos) -> str ! Refusal {
+    if s.len == 0 {
+        return b.kept("[]", b.g.str_type, pos)?
+    }
+    var parts: []str = []
+    for c in bytes(s) {
+        parts.push("{c}u8")
+    }
+    let value = "[{text.join(parts, ", ")}]"
+    if s.len > 8 {
+        let name = "TEXT{b.g.tables.len}"
+        b.settled[name] = true
+        b.g.tables.push(Var { name, type: "Seq<u8>", valid: "{name}.len() == {s.len}", value })
+        return name
+    }
+    value
+}
+
+fn constant(b: *Body, k: *ast.Const) -> str ! Refusal {
+    let folded = k.folded ?? fail unsupported("a constant without a value", k.pos)
+    b.value(folded, typed(folded))?
+}
+
+fn ident(b: *Body, n: *ast.Ident, t: *types.Type) -> str ! Refusal {
+    match n.to {
+        ToLocal(l) => {
+            if n.moved {
+                fail unsupported("a value with a drop", n.pos)
+            }
+            match b.g.stands_for[l] {
+                some(place) => b.value(place, typed(place))?
+                none => b.name_of(l)
+            }
+        }
+        ToVariant(v) => b.variant_text(t, v, [], n.pos)?
+        ToFunc(f) => b.function_value(f, n.pos)?
+        ToConst(k) => b.constant(k)?
+        Unbound => fail unsupported("the name {n.name}", n.pos)
+    }
+}
+
+/// Returns the number that stands for `f` as a value. The caller counts on `f` to be safe for any argument.
+fn function_value(b: *Body, f: *ast.Func, pos: diag.Pos) -> str ! Refusal {
+    if f.trusted() {
+        fail unsupported("a trusted function used as a value", pos)
+    }
+    let effects = b.g.effects_of(f)?
+    let entry = b.g.entry_of(f)
+    if !entry.done {
+        fail unsupported("a function that calls itself", pos)
+    }
+    if entry.refused != none {
+        fail unsupported("a call to {f.name}", pos)
+    }
+    for i in 0..f.params.len {
+        if f.changes_param(effects, i) {
+            fail unsupported("a function value that may change its argument", pos)
+        }
+    }
+    b.entry.needs[entry] = true
+    "0"
+}
+
+fn variant_text(b: *Body, t: *types.Type, v: *types.Variant, args: []str, pos: diag.Pos) -> str ! Refusal {
+    if v.fields.len != args.len {
+        fail unsupported("a function value", pos)
+    }
+    let name = b.g.type_text(t, pos)?
+    let held = if args.len == 0 { "" } else { "({text.join(args, ", ")})" }
+    if t.optional {
+        return if args.len == 0 { "None" } else { "Some{held}" }
+    }
+    "{name}::{quoted(v.name)}{held}"
+}
+
+fn selector(b: *Body, n: *ast.Selector, t: *types.Type) -> str ! Refusal {
+    match n.to {
+        ToVariant(v) => b.variant_text(t, v, [], n.pos)?
+        ToFunc(f) => b.function_value(f, n.pos)?
+        ToConst(k) => b.constant(k)?
+        ToField(f) => "{b.value(n.x, typed(n.x))?}.{quoted(f.name)}"
+        ToProperty(id) => {
+            let owner = typed(n.x)
+            let x = b.value(n.x, owner)?
+            if id == Index {
+                return "index_{b.g.type_text(owner, n.pos)?}({x})"
+            }
+            if owner.kind == MapKind {
+                let _ = b.kept(x, owner, n.pos)?
+                return b.unknown(t, "0 <= it && it <= MAX", n.pos)?
+            }
+            "{x}.len()"
+        }
+        _ => fail unsupported("the member {n.name}", n.pos)
+    }
+}
+
+fn interpolate(b: *Body, n: *ast.Interp, t: *types.Type) -> str ! Refusal {
+    var parts: []str = []
+    var list: []ast.Expr = []
+    var wants: []*types.Type = []
+    for part in n.parts {
+        list.push(part.x)
+        wants.push(typed(part.x))
+    }
+    let values = b.operands(list, wants)?
+    for i, v in values {
+        let kind = wants[i].kind
+        if n.parts[i].spec != none || kind == FloatKind || kind == BoolKind {
+            if n.parts[i].render != none {
+                fail unsupported("text of a value that is not a number or a str", n.pos)
+            }
+            let _ = b.kept(v, wants[i], n.pos)?
+            parts.push(b.unknown(t, "", n.pos)?)
+            continue
+        }
+        match kind {
+            StrKind => parts.push(v)
+            IntKind => {
+                let _ = b.kept(v, wants[i], n.pos)?
+                parts.push(b.unknown(t, "1 <= it.len() && it.len() <= 20", n.pos)?)
+            }
+            _ => fail unsupported("text of a value that is not a number or a str", n.pos)
+        }
+    }
+    if parts.len == 0 {
+        return b.str_text("", n.pos)?
+    }
+    if parts.len == 1 { parts[0] } else { "({text.join(parts, " ++ ")})" }
+}
+
+fn unary(b: *Body, n: *ast.Unary, t: *types.Type) -> str ! Refusal {
+    match n.op {
+        Not => "!({b.value(n.x, t)?})"
+        Tilde => {
+            let x = b.value(n.x, t)?
+            if t.signed { "(-1 - {x})" } else { "(!({x}))" }
+        }
+        Minus => {
+            let x = b.value(n.x, t)?
+            if !t.is_integer() {
+                let _ = b.kept(x, t, n.pos)?
+                return "0"
+            }
+            if n.wraps {
+                return if t.signed { "wrap{t.bits}(0 - {x})" } else { "0{unsigned_name(t)}.wrapping_sub({x})" }
+            }
+            if t.signed { "fits{t.bits}(0 - {x})" } else { "(0{unsigned_name(t)} - {x})" }
+        }
+        Star => b.value(n.x, typed(n.x))?
+        _ => fail unsupported("a channel", n.pos)
+    }
+}
+
+fn binary(b: *Body, n: *ast.Binary) -> str ! Refusal {
+    var spine = ast.left_spine(n)
+    slices.reverse(mut spine)
+    let base = spine[0]
+    var left = b.value(base.x, typed(base.x))?
+    for link in spine {
+        left = b.link(link, left)?
+    }
+    left
+}
+
+fn link(b: *Body, n: *ast.Binary, given: str) -> str ! Refusal {
+    let t = typed(n.x)
+    var left = given
+    if n.op == AndAnd || n.op == OrOr {
+        let right = b.captured_value(n.y, t)?
+        if pure_value(right) {
+            return "({left} {if n.op == AndAnd { "&&" } else { "||" }} {right.text})"
+        }
+        return if n.op == AndAnd { b.either(left, right, plain("false"), t, n.pos)? } else { b.either(left, plain("true"), right, t, n.pos)? }
+    }
+    if n.op == Coalesce {
+        fail unsupported("a chain of ??", n.pos)
+    }
+    if changes_state(n.y) {
+        left = b.kept(left, t, n.pos)?
+    }
+    if t.optional && ast.is_none(n.y) {
+        let held = if n.op == Eq { "false" } else { "true" }
+        return "(match {left} {{ Some(_) => {held}, None => {if n.op == Eq { "true" } else { "false" }} }})"
+    }
+    let want = if n.op == Shl || n.op == Shr { typed(n.y) } else { t }
+    let right = b.value(n.y, want)?
+    b.arithmetic(n.op, n.wraps, t, left, right, n.y, n.pos)?
+}
+
+fn sign(op: lexer.Kind, pos: diag.Pos) -> str ! Refusal {
+    match op {
+        Plus => "+"
+        Minus => "-"
+        Star => "*"
+        Slash => "/"
+        Percent => "%"
+        Lt => "<"
+        LtEq => "<="
+        Gt => ">"
+        GtEq => ">="
+        Eq => "=="
+        NotEq => "!="
+        Amp => "&"
+        Pipe => "|"
+        Caret => "^"
+        Shl => "<<"
+        Shr => ">>"
+        _ => fail unsupported("an operator", pos)
+    }
+}
+
+fn arithmetic(b: *Body, op: lexer.Kind, wraps: bool, t: *types.Type, x: str, y: str, source: ast.Expr, pos: diag.Pos) -> str ! Refusal {
+    if (op == Eq || op == NotEq) && t.holds_pointer() {
+        fail unsupported("a comparison of pointers", pos)
+    }
+    let written = sign(op, pos)?
+    if t.hidden() {
+        let _ = b.kept(x, t, pos)?
+        let _ = b.kept(y, t, pos)?
+        return match op {
+            Plus => "0"
+            Minus => "0"
+            Star => "0"
+            Slash => "0"
+            _ => b.unknown(b.g.bool_type, "", pos)?
+        }
+    }
+    let compares = op == Lt || op == LtEq || op == Gt || op == GtEq
+    if op == Eq || op == NotEq || compares && t.is_integer() {
+        b.compare(t, x, y)
+        return "({x} {written} {y})"
+    }
+    if t.kind == StrKind {
+        if compares {
+            let left = b.kept(x, t, pos)?
+            let right = b.kept(y, t, pos)?
+            return b.unknown(b.g.bool_type, "({left} != {right} || it == {op == LtEq || op == GtEq})", pos)?
+        }
+        return if op == Plus { "({x} ++ {y})" } else { fail unsupported("an operator on str", pos) }
+    }
+    if !t.is_integer() {
+        fail unsupported("an operator on {t.text()}", pos)
+    }
+    if op == Shl || op == Shr {
+        return b.shift(op, t, x, y, source)
+    }
+    let bitwise = op == Amp || op == Pipe || op == Caret
+    if !t.signed {
+        if !wraps || bitwise || op == Slash || op == Percent {
+            return "({x} {written} {y})"
+        }
+        return "{x}.wrapping_{match op { Plus => "add", Minus => "sub", _ => "mul" }}({y})"
+    }
+    if bitwise {
+        match b.literal_of(source) {
+            some(mask) => {
+                if op == Amp && mask.value > 0 && mask.value < 0x7FFFFFFFFFFFFFFF && mask.value & (mask.value + 1) == 0 {
+                    return "below({x}, {mask.value + 1})"
+                }
+            }
+            none => {}
+        }
+        return "{match op { Amp => "both", Pipe => "either", _ => "differ" }}({x}, {y})"
+    }
+    if op == Percent {
+        match b.literal_of(source) {
+            some(divisor) => {
+                let k = divisor.value
+                if k > 0 && x.len < 60 && !uncertain(x, true) {
+                    b.entry.residues.push("({k} - {x} % {k}) % {k}")
+                }
+            }
+            none => {}
+        }
+        return "({x} % {y})"
+    }
+    if op == Slash {
+        match b.literal_of(source) {
+            some(divisor) => {
+                if divisor.value > 0 {
+                    return "({x} / {y})"
+                }
+            }
+            none => {}
+        }
+    }
+    "{if wraps { "wrap" } else { "fits" }}{t.bits}({x} {written} {y})"
+}
+
+/// Returns a shift, which on a signed number is a product or a quotient with a power of two.
+fn shift(b: *Body, op: lexer.Kind, t: *types.Type, x: str, y: str, source: ast.Expr) -> str {
+    let bits = t.bits
+    match b.literal_of(source) {
+        some(count) => {
+            if count.value >= 0 && count.value < bits && (count.value < 63 || !t.signed) {
+                if !t.signed {
+                    return "({x} {if op == Shl { "<<" } else { ">>" }} {count.value}{unsigned_name(t)})"
+                }
+                let scale = 1 << count.value
+                return if op == Shl { "wrap{bits}({x} * {scale})" } else { "shifted({x}, {scale})" }
+            }
+        }
+        none => {}
+    }
+    let count = shift_count(typed(source), y, source)
+    if t.signed {
+        return if op == Shl { "wrap{bits}({x} * scale{bits}({count}))" } else { "shifted({x}, scale{bits}({count}))" }
+    }
+    let by = if typed(source) == t && count == "{y}.to_int()" { y } else { "count{bits}({count})" }
+    "({x} {if op == Shl { "<<" } else { ">>" }} {by})"
+}
+
+/// Returns a shift count as an `Int`, without a conversion that only bounds it again.
+fn shift_count(t: *types.Type, y: str, source: ast.Expr) -> str {
+    match source {
+        Call(n) => {
+            if n.builtin == Convert && !n.wraps && !t.signed && typed(n.args[0]).signed {
+                return text.trim_suffix(y, ".to_{unsigned_name(t)}()")
+            }
+        }
+        _ => {}
+    }
+    integer_text(t, y)
+}
+
+/// Notes two integers that the function compares, for the conditions that its loops may keep.
+fn compare(b: *Body, t: *types.Type, x: str, y: str) {
+    let left = unchecked(x)
+    let right = unchecked(y)
+    if !t.is_integer() || left.len + right.len > 80 || uncertain(left, t.signed) || uncertain(right, t.signed) {
+        return
+    }
+    if !b.entry.compared.any(fn(c) c.left == left && c.right == right) && b.entry.compared.len < 12 {
+        b.entry.compared.push(Compared { left, right, signed: t.signed })
+    }
+}
+
+fn unchecked(s: str) -> str {
+    text.replace(text.replace(s, "fits64(", "("), "fits32(", "(")
+}
+
+/// Reports whether `s` can fail to have a value.
+fn uncertain(s: str, signed: bool) -> bool {
+    let marks = if signed { "[/%{{!&|^<>?" } else { "[/%{{!&|^<>?+-*(" }
+    bytes(s).any(fn(c) text.index_byte(marks, c) >= 0) || text.contains(s, "slice") || text.contains(s, "fits") || text.contains(s, "f_")
+}
+
+fn converted(from: *types.Type, to: *types.Type, x: str, wraps: bool, pos: diag.Pos) -> str ! Refusal {
+    if !from.is_integer() || !to.is_integer() {
+        fail unsupported("a float", pos)
+    }
+    if from == to {
+        return x
+    }
+    let name = unsigned_name(to)
+    if !from.signed && !to.signed {
+        if to.bits >= from.bits || !wraps {
+            return "{x}.to_{name}()"
+        }
+        return "({x} & {u64%((1 << to.bits) - 1)}{unsigned_name(from)}).to_{name}()"
+    }
+    let whole = integer_text(from, x)
+    if !to.signed {
+        return if wraps { "low{to.bits}({whole})" } else { "{whole}.to_{name}()" }
+    }
+    if from.bits < to.bits || from.signed && from.bits == to.bits {
+        return whole
+    }
+    "{if wraps { "wrap" } else { "fits" }}{to.bits}({whole})"
+}
+
+fn call(b: *Body, n: *ast.Call, t: *types.Type) -> str ! Refusal {
+    if n.builtin != None {
+        return b.builtin_call(n, t)?
+    }
+    match n.call_variant() {
+        some(v) => return b.variant_text(t, v, b.operands(n.args, v.fields)?, n.pos)?
+        none => {}
+    }
+    let target = n.target ?? return b.unknown_call(n, t)?
+    if target.trusted() {
+        return b.trusted_call(n, target)?
+    }
+    if target.external != none {
+        fail unsupported("a C function", n.pos)
+    }
+    let effects = b.g.effects_of(target)?
+    let callee = b.g.entry_of(target)
+    if !callee.done {
+        fail unsupported("a function that calls itself", n.pos)
+    }
+    if callee.refused != none {
+        fail unsupported("a call to {target.name}", n.pos)
+    }
+    let inline = b.g.inlined(callee)
+    var args: []str = []
+    var places: []Written = []
+    var held: []*types.Type = []
+    for i, arg in n.args {
+        let want = target.param_types[i]
+        let changed = target.changes_param(effects, i)
+        if changed {
+            held.push(want)
+        }
+        if changed && b.g.root(arg) != none {
+            let p = b.place(arg)?
+            places.push(Written { place: p })
+            args.push(b.read(p))
+            continue
+        }
+        if changed {
+            places.push(Written {})
+        }
+        var given = b.value(arg, want)?
+        if n.args[i + 1..].any(changes_state) {
+            given = b.kept(given, want, n.pos)?
+        }
+        args.push(given)
+    }
+    let ret = types.must(target.ret_type)
+    var results: []Var = []
+    if !ret.is_void() {
+        results.push(b.temporary(ret, n.pos)?)
+    }
+    for h in held {
+        results.push(b.temporary(h, n.pos)?)
+    }
+    if inline {
+        b.put(Step.Inline(b.inlined_body(target, effects, args)?, results))
+    } else if callee.opaque() {
+        b.entry.needs[callee] = true
+        var held_args: []str = []
+        for i, a in args {
+            held_args.push(b.kept(a, target.param_types[i], n.pos)?)
+        }
+        for r in results {
+            b.put(Step.Unknown(r, r.valid))
+        }
+        let names = slices.concat(callee.params.map(fn(p) p.name), list_parts(results.len))
+        let given = slices.concat(held_args, results.map(fn(r) r.name))
+        for i, p in callee.promises() {
+            if b.g.promised["{callee.name}.{i}"] != none {
+                b.put(Step.Assume(substituted(p, names, given)))
+            }
+        }
+    } else {
+        b.entry.uses[callee] = true
+        let made = "{callee.name}({text.join(args, ", ")})"
+        match results.len {
+            0 => b.put(Step.Let(b.temporary(b.g.bool_type, n.pos)?, made))
+            1 => b.put(Step.Let(results[0], made))
+            _ => b.put(Step.Unpack(results, made))
+        }
+    }
+    let first = results.len - places.len
+    for i, p in places {
+        b.write(p.place ?? continue, results[first + i].name)
+    }
+    if ret.is_void() { "true" } else { results[0].name }
+}
+
+fn list_parts(n: i64) -> []str {
+    var out: []str = []
+    for i in 0..n {
+        out.push("yield_part{i}")
+    }
+    out
+}
+
+/// Calls a function the spec does not know. Its caller counts on it to be safe for any argument.
+fn unknown_call(b: *Body, n: *ast.Call, t: *types.Type) -> str ! Refusal {
+    let ft = typed(n.callee)
+    let _ = b.kept(b.value(n.callee, ft)?, ft, n.pos)?
+    let args = b.operands(n.args, ft.params)?
+    for i, a in args {
+        let _ = b.kept(a, ft.params[i], n.pos)?
+    }
+    if t.is_void() { "true" } else { b.unknown(t, "", n.pos)? }
+}
+
+/// Finds a byte in a part of the first argument, which must hold that part.
+fn trusted_call(b: *Body, n: *ast.Call, target: *ast.Func) -> str ! Refusal {
+    let args = b.operands(n.args, target.param_types)?
+    var held: []str = []
+    for i, a in args {
+        held.push(b.kept(a, target.param_types[i], n.pos)?)
+    }
+    b.put(Step.Let(b.temporary(target.param_types[0], n.pos)?, "{held[0]}.slice({held[1]}, {held[2]})"))
+    b.unknown(b.g.whole, "(it == -1 || {held[1]} <= it && it < {held[2]})", n.pos)?
+}
+
+/// Returns the steps of `f` for the arguments `args`, which end with a return of its results.
+fn inlined_body(b: *Body, f: *ast.Func, effects: Effects, args: []str) -> []Step ! Refusal {
+    let body = f.body ?? fail unsupported("no body", f.pos)
+    let ret = b.ret
+    let outs = b.outs
+    b.ret = types.must(f.ret_type)
+    b.outs = []
+    for i, l in f.param_locals {
+        let t = f.param_types[i]
+        let changes = f.changes_param(effects, i)
+        if !changes && !l.assigned && b.settled[args[i]] != none {
+            b.names[l] = args[i]
+            continue
+        }
+        let v = b.var_of(b.declare(l), t, f.pos)?
+        b.put(Step.Let(v, args[i]))
+        if changes {
+            b.outs.push(Out { local: l, name: v.name })
+        } else if !l.assigned {
+            b.settled[v.name] = true
+        }
+    }
+    let made = b.captured(fn() -> Captured ! Refusal {
+        b.function_body(body)?
+        Captured { steps: [], text: "", never: true }
+    })?
+    b.ret = ret
+    b.outs = outs
+    made.steps
+}
+
+fn float_call(b: *Body, n: *ast.Call) -> str ! Refusal {
+    for arg in n.args {
+        let _ = b.kept(b.value(arg, typed(arg))?, typed(arg), n.pos)?
+    }
+    "0"
+}
+
+fn builtin_call(b: *Body, n: *ast.Call, t: *types.Type) -> str ! Refusal {
+    match n.builtin {
+        New => b.value(n.args[0], typed(n.args[0]))?
+        Push => {
+            let elem = typed(n.args[0]).elem_of()
+            let v = b.value(n.args[1], elem)?
+            let p = b.place(n.args[0])?
+            b.write(p, "{b.read(p)}.push({v})")
+            "true"
+        }
+        Pop => {
+            let p = b.place(n.args[0])?
+            let old = b.kept(b.read(p), typed(n.args[0]), n.pos)?
+            let v = b.temporary(t, n.pos)?
+            b.put(Step.Let(v, "if {old}.len() == 0 {{ None }} else {{ Some({old}[{old}.len() - 1]) }}"))
+            b.write(p, "(if {old}.len() == 0 {{ {old} }} else {{ {old}.slice(0, {old}.len() - 1) }})")
+            v.name
+        }
+        Truncate => {
+            let size = b.integer(n.args[1])?
+            let p = b.place(n.args[0])?
+            b.write(p, "{b.read(p)}.slice(0, {size})")
+            "true"
+        }
+        Extend => {
+            let v = b.value(n.args[1], typed(n.args[1]))?
+            let p = b.place(n.args[0])?
+            b.write(p, "({b.read(p)} ++ {v})")
+            "true"
+        }
+        Memmove => {
+            let from = b.kept(b.value(n.args[1], typed(n.args[1]))?, typed(n.args[1]), n.pos)?
+            let p = b.place(n.args[0])?
+            let old = b.kept(b.read(p), typed(n.args[0]), n.pos)?
+            let count = b.kept("least({old}.len(), {from}.len())", b.g.whole, n.pos)?
+            b.write(p, "({from}.slice(0, {count}) ++ {old}.slice({count}, {old}.len()))")
+            count
+        }
+        Bytes => b.value(n.args[0], typed(n.args[0]))?
+        StrView => b.value(n.args[0], typed(n.args[0]))?
+        Str => {
+            if typed(n.args[0]).kind != SliceKind {
+                fail unsupported("a C string", n.pos)
+            }
+            b.value(n.args[0], typed(n.args[0]))?
+        }
+        Convert => {
+            let from = typed(n.args[0])
+            let x = b.value(n.args[0], from)?
+            if from.kind == FloatKind || t.kind == FloatKind {
+                let given = b.kept(x, from, n.pos)?
+                if t.kind == FloatKind {
+                    return "0"
+                }
+                return converted(b.g.whole, t, b.unknown(b.g.whole, "{given} == {given}", n.pos)?, false, n.pos)?
+            }
+            converted(from, t, x, n.wraps, n.pos)?
+        }
+        Make => {
+            let elem = t.elem_of()
+            let size = b.kept("natural({b.integer(n.args[0])?})", b.g.whole, n.pos)?
+            match elem.kind {
+                IntKind => {}
+                BoolKind => {}
+                StrKind => {}
+                SliceKind => {}
+                _ => fail unsupported("zeroed memory of {elem.text()}", n.pos)
+            }
+            b.unknown(t, "it.len() == {size}", n.pos)?
+        }
+        MulHi => {
+            let parts = b.operands(n.args, [typed(n.args[0]), typed(n.args[1])])?
+            for i, p in parts {
+                let _ = b.kept(p, typed(n.args[i]), n.pos)?
+            }
+            b.unknown(t, "", n.pos)?
+        }
+        Ctz => {
+            let from = typed(n.args[0])
+            let x = b.kept(b.value(n.args[0], from)?, from, n.pos)?
+            let zero = if from.signed { "0" } else { "0{unsigned_name(from)}" }
+            let count = integer_text(t, "it")
+            b.unknown(t, "(if {x} == {zero} {{ {count} == 64 }} else {{ 0 <= {count} && {count} < 64 }})", n.pos)?
+        }
+        Delete => {
+            let m = typed(n.args[0])
+            let _ = b.kept(b.value(n.args[1], m.key_of())?, m.key_of(), n.pos)?
+            "true"
+        }
+        Print => {
+            for arg in n.args {
+                let _ = b.kept(b.value(arg, typed(arg))?, typed(arg), n.pos)?
+            }
+            "true"
+        }
+        Sqrt => b.float_call(n)?
+        Floor => b.float_call(n)?
+        Exp => b.float_call(n)?
+        Embed => b.unknown(t, "", n.pos)?
+        Hash => {
+            let _ = b.kept(b.value(n.args[0], typed(n.args[0]))?, typed(n.args[0]), n.pos)?
+            b.unknown(t, "", n.pos)?
+        }
+        HashSeed => b.unknown(t, "", n.pos)?
+        ClockNanos => b.unknown(t, "", n.pos)?
+        Panic => {
+            b.put(Step.Panic)
+            "true"
+        }
+        _ => fail unsupported("a builtin that reads the machine", n.pos)
+    }
+}
