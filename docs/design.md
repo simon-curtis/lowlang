@@ -4278,6 +4278,14 @@ A reader green thread feeds frames to the connection, each request's handler run
 
 The encoder uses the static table and literals without Huffman coding. It passes h2spec except the test sending a garbage preface, which the shared port reads as an HTTP/1.1 request. The `h2spec` workflow runs the h2spec release named in `.github/h2spec/h2spec.txt` against `.github/h2spec/server.low` every night, and `.github/h2spec/run.sh` fails on any result other than 145 of 146 tests passing with that one failure.
 
+#### Wycheproof and tlsfuzzer
+
+Two more workflows run every night in the same way. Each has a pinned release, a `run.sh` and the exact totals it accepts.
+
+`.github/wycheproof/run.sh <low> <testvectors_v1 directory>` runs the Wycheproof vectors of the commit in `.github/wycheproof/wycheproof.txt` through `std/crypto`. The program in `.github/wycheproof/runner` prints how many vectors of each file pass, and how many it skips for each reason. `plan.low` pairs each vector file with a check or a reason to skip it, and a file with neither fails. `acceptable_rules` in `report.low` decides `acceptable` vectors by flag. The program takes the directory and a file name prefix, such as `hkdf`, to run fewer files.
+
+`.github/tlsfuzzer/run.sh <low> <tlsfuzzer directory> <python>` runs the tlsfuzzer scripts of the commit in `.github/tlsfuzzer/tlsfuzzer.txt` against the server in `.github/tlsfuzzer/server`. The Python needs the packages in `.github/tlsfuzzer/requirements.txt`. `.github/tlsfuzzer/scripts.txt` lists every script, as one that runs or one left out for a reason. It also gives a reason for each conversation that may fail. A script in neither list fails the run, and so does an exception that no conversation needs. The scripts marked `modern` start through `modern.py`, which offers AES-128-GCM and the extended master secret where the script offers CBC suites without it.
+
 #### Response trailers
 
 A handler's `Response.trailers` are sent as a final HEADERS frame over HTTP/2; HTTP/1.1 responses carry none. `Response.trailers` holds the trailer fields of chunked HTTP/1.1 bodies and of HTTP/2 and HTTP/3 responses.
@@ -5159,14 +5167,18 @@ TLS 1.2 requires the extended master secret (RFC 7627) on both sides. A client r
 #### TLS supported features and client certificates
 
 - ALPN, SNI, KeyUpdate in TLS 1.3 and `close_notify` are supported.
-- Session tickets are ignored, so there is no resumption or 0-RTT.
+- A client ignores session tickets, so there is no resumption or 0-RTT. A server skips up to 32 KiB of 0-RTT records from a client that sends them.
+- A server refuses a client whose ALPN offer shares nothing with `Config.alpn`, with `no_application_protocol`.
+- After a HelloRetryRequest, a server refuses a ClientHello that changes more than RFC 8446 section 4.1.2 allows.
 - Servers do not request client certificates. A client answers a CertificateRequest with an empty Certificate.
 
 #### TLS record limits and alerts
 
 Records hold at most 2^14 bytes of plaintext, and a peer's ciphertext may add 256 bytes in TLS 1.3 or 2048 in TLS 1.2.
 
-A record or handshake error sends its fatal alert, such as `bad_record_mac`, `record_overflow`, `unexpected_message` or `decode_error`, and leaves the session unusable.
+A record or handshake error sends its fatal alert, such as `bad_record_mac`, `record_overflow`, `unexpected_message` or `decode_error`, and leaves the session unusable. A handshake message holds at most 131396 bytes.
+
+In TLS 1.3 a `change_cipher_spec` record is dropped during the handshake and refused after it. A plaintext alert is accepted only before the first protected record. So a session ends cleanly only on a `close_notify` that the peer protected.
 
 #### TLS session concurrency
 
@@ -5180,7 +5192,7 @@ QUIC mode (`quic_client`, `quic_server`) runs the TLS 1.3 handshake without reco
 - It offers TLS 1.3 only and carries the transport parameters in extension 0x39.
 - It requires ALPN and an empty `legacy_session_id`.
 - It rejects handshake data at the wrong level and bytes left over when a key changes.
-- It caps a handshake message at 64 KiB.
+- It caps a handshake message at 131396 bytes.
 
 #### TLS certificate status requests
 
