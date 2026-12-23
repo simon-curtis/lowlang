@@ -27,6 +27,8 @@ $ /tmp/low2 doc std "u8 -> bool"
 
 Sweeps, snapshots and test runs write gigabytes. Where `/tmp` is a `tmpfs` it is held in memory, so keep that work on disk and point temporary files there: `TMPDIR=<disk dir>`. Run sweeps with at most 8 jobs at once.
 
+The repository is public, so its standard GitHub runners are free, Windows included. To test on real Windows, or to chase a failure that depends on the machine, push a throwaway `diag/<issue>` branch holding a workflow that runs `on: push` to that branch. Build the programs once on `ubuntu-latest` with `--target windows/amd64`, pass them on as an artifact, and run them in a matrix of `windows-2025` jobs. The jobs land on different processors, so print the `windows host:` details and each exit status. Delete the branch when you have the answer. `windows-2022` has no `vulkan-1.dll`, so programs that open a GPU device fail there.
+
 Source at release N compiles with release N-1, so the compiler cannot use a language feature until the release after it ships. Each green `build` on `main` that changes `std/` or a module the `low` command imports, cuts a patch release (`.github/workflows/patch.yml`), and the `release` workflow commits `bootstrap.txt` to `main` with it.
 
 ## Language notes for compiler code
