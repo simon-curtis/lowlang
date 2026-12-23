@@ -3248,11 +3248,17 @@ rt_cpu_init:
 	and eax, 6
 	cmp eax, 6
 	jne 3f
+	mov eax, 0x80000001
+	cpuid
+	test ecx, 32
+	jz 3f
 	mov eax, 7
 	xor ecx, ecx
 	cpuid
-	test ebx, 32
-	jz 3f
+	mov eax, ebx
+	and eax, 40
+	cmp eax, 40
+	jne 3f
 	mov byte ptr [rip+rt_simd_tier], 1
 	and r9d, 0xE6
 	cmp r9d, 0xE6
