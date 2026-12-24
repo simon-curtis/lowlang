@@ -1327,7 +1327,7 @@ Every entry point fails `Malformed` on hostile input. It caps integers at 2^62-1
 - CORS
 - response compression
 
-`static` and `static_with` serve a directory. `events` and `event_stream` serve server-sent events.
+`static` and `static_with` serve a directory. On Windows they answer `404` for a stream (`a.txt::$DATA`) or an 8.3 short name, because either could name a hidden file. `events` and `event_stream` serve server-sent events.
 
 `openapi` registers a route like any other, so it carries the middleware of the app or group it is registered on. Register it on a protected group to protect the document.
 
@@ -3610,6 +3610,8 @@ On Windows, `\` and `/` both separate path segments, and results use `\`. `clean
 | device | `\\?\C:`, `\\?\UNC\server\share` |
 
 A share, a device path or a drive followed by a separator is absolute. `C:x` and `\x` are not.
+
+`within` tells whether one resolved path is another or lies below it. `file.copy_dir` and `web.static` use it on `file.realpath` results.
 
 `join` adds no separator after a bare drive. It drops the leading separators of later parts, so two parts never form a share.
 

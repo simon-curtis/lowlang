@@ -4049,7 +4049,7 @@ One sentence per module, of 25 words at most. Each name links to the module's pa
 | `std/build` | The declarations of a project's `build.low` (see [Projects](#projects)): `title`, `version`, `dep(source, range)`, `local(dir)`, `modules(dir)`, `program(dir)`, `gui(dir)`, `executable(dir, name)`, `pre_build(program, args)`, `post_build(program, args)`, `pre_build_on(target, program, args)` and `post_build_on(target, program, args)`. |
 | `std/buildinfo` | What the compiler knew when it built the program. |
 | `std/cdp` | The Chrome DevTools Protocol. |
-| `std/filepath` | The operating system's paths, as `std/path` handles slash-separated ones: `clean`, `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`, plus `volume` and `is_separator`. |
+| `std/filepath` | The operating system's paths, as `std/path` handles slash-separated ones: `clean`, `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`, plus `volume`, `is_separator` and `within`. |
 | `std/path` | Slash-separated path functions for module paths, URLs and other paths that are not the operating system's: `clean`, `join`, `base`, `dir`, `ext`, `stem` and `is_absolute`. |
 | `std/sync` | `Mutex` with `lock`, `try_lock`, `unlock` and `locked`, and `send_unless` and `ask` for a request to a green thread that may end. |
 | `std/retry` | `Policy` with attempts, base, multiplier, maximum delay, `Jitter` (`None`, `Full`, `Equal`, `Decorrelated`), a deadline, a seeded `Rng` and a cancel token. |
