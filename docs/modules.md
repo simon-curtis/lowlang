@@ -3525,6 +3525,7 @@ A `Command` also takes these settings:
 - a `program_fd` to execute in place of a path
 - a `process_group` to start or join, as a job-control shell places each job. Unlike `group`, it does not end the child with the parent.
 - a `foreground` terminal, whose foreground process group becomes the child's group before the program runs
+- `ignored` signals, which the child starts with ignored. `Kill` and `Stop` fail with `Invalid`. Windows does nothing with them.
 
 On Windows, a `Session` other than `Same`, `Credentials`, a `root` and a `program_fd` fail with `Unsupported`. A `process_group` there is a job object, and a child with no `foreground` ignores Ctrl-C.
 
