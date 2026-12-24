@@ -4,6 +4,7 @@ import native
 import target
 import std/file
 import std/filepath
+import std/slices
 import std/text
 
 const install_about = "Builds each program and places its executable in the LOW_BIN directory, named as low build names it. With no operand it installs the current directory when that holds sources, else every program that build.low declares; an operand such as github.com/acme/tool[@ref] names a repository, which it fetches to install the programs that its build.low declares."
@@ -13,6 +14,7 @@ struct Installed {
     program: str
     staged: str
     installed: str
+    aliases: str[]
 }
 
 struct RepoOperand {
@@ -20,7 +22,7 @@ struct RepoOperand {
     reference: str
 }
 
-fn install_command(ps: *Projects, bin: str, programs: str[], opts: Options, run: native.Run) -> Installed[] ! Error {
+fn install_command(ps: *Projects, apps: *Apps, bin: str, programs: str[], opts: Options, run: native.Run) -> Installed[] ! Error {
     let host = target.host()
     file.mkdir_all(bin) catch {
         e => fail Failed("create {bin}: {e}")
@@ -30,33 +32,42 @@ fn install_command(ps: *Projects, bin: str, programs: str[], opts: Options, run:
     let named: [str: str] = [:]
     for program in programs {
         let stem = ps.program_stem(program)?
-        let name = target.executable(host, stem)
-        match named[name] {
-            some(other) => fail Failed("{other} and {program} both install as {name}")
-            none => {}
+        let aliases = ps.program_aliases(program, host)?
+        for each in slices.concat([stem], aliases) {
+            let name = target.executable(host, each)
+            match named[name] {
+                some(other) => fail Failed("{other} and {program} both install as {name}")
+                none => {}
+            }
+            named[name] = program
+            remove_asides(bin, name)
         }
-        named[name] = program
-        let installed = file.child_path(bin, name)
-        let place = Installed { stem, program, staged: "{installed}.new", installed }
-        remove_asides(bin, name)
+        let installed = file.child_path(bin, target.executable(host, stem))
+        let place = Installed { stem, program, staged: "{installed}.new", installed, aliases }
         builds.push(Build { program, output: place.staged })
         places.push(place)
     }
     build_programs(ps, builds, opts, run)?
     for place in places {
-        place.replace_executable()?
+        apps.remove_dropped_aliases(place)?
+    }
+    for place in places {
+        replace_executable(place.staged, place.installed)?
+    }
+    for place in places {
+        place.link_aliases()?
     }
     places
 }
 
 fn install_paths(ps: *Projects, apps: *Apps, ledger: *Ledger, bin: str, programs: str[], opts: Options, run: native.Run, outcome: Outcome) -> Installed[] ! Error {
-    let places = ps.install_command(bin, programs, opts, run)?
+    let places = ps.install_command(apps, bin, programs, opts, run)?
     ledger.fit_places(places)
     for place in places {
         var app = ps.installed_app(place, apps.compiler, opts)?
         app.path = compiler.absolute_path(ps.docs, place.program) catch Front
         apps.put_app(app)
-        ledger.row(app.name, outcome, muted(app.path))
+        ledger.row(app.name, outcome, detailed(app, muted(app.path)))
     }
     apps.save_apps()?
     places
@@ -71,7 +82,7 @@ fn install_repo(ps: *Projects, apps: *Apps, ledger: *Ledger, spec: RepoOperand, 
     }
     let project = ps.project_of(tree)? ?? fail Failed("{spec.source} has no {compiler.manifest_file} at its root")
     let root = project.held.root
-    let places = ps.install_command(bin, project.repo_programs(spec.source, opts.platform)?, opts, run)?
+    let places = ps.install_command(apps, bin, project.repo_programs(spec.source, opts.platform)?, opts, run)?
     let kept: [str: bool] = [:]
     ledger.fit_places(places)
     let held = apps.repo_apps(spec.source)
@@ -93,7 +104,8 @@ fn install_repo(ps: *Projects, apps: *Apps, ledger: *Ledger, spec: RepoOperand, 
     }
     for app in held {
         if kept[app.name] == none {
-            apps.remove_app(ledger, app)?
+            let left = apps.find_app(app.name) ?? continue
+            apps.remove_app(ledger, left)?
         }
     }
     apps.save_apps()?
@@ -108,15 +120,15 @@ fn fit_places(ledger: *Ledger, places: Installed[]) {
 fn report_repo_app(a: *Apps, ledger: *Ledger, app: App, again: Outcome) {
     let old = a.held_commit(app)
     if old == "" {
-        ledger.row(app.name, Outcome.Added, muted(app.origin()))
+        ledger.row(app.name, Outcome.Added, detailed(app, muted(app.origin())))
         return
     }
     if old == app.commit {
-        ledger.row(app.name, again, muted(app.origin()))
+        ledger.row(app.name, again, detailed(app, muted(app.origin())))
         return
     }
     let from = muted("{app.source_name()} {old[..12]} ->")
-    ledger.row(app.name, Outcome.Upgraded, "{from} {accent(app.commit[..12])}")
+    ledger.row(app.name, Outcome.Upgraded, detailed(app, "{from} {accent(app.commit[..12])}"))
 }
 
 fn held_commit(a: *Apps, app: App) -> str {
@@ -129,7 +141,7 @@ fn held_commit(a: *Apps, app: App) -> str {
 
 fn installed_app(ps: *Projects, place: Installed, built_by: str, opts: Options) -> App ! Error {
     let full = compiler.absolute_path(ps.docs, place.installed) catch Front
-    App { name: place.stem, installed: filepath.clean(full), config: opts.config.name, compiler: built_by }
+    App { name: place.stem, installed: filepath.clean(full), config: opts.config.name, compiler: built_by, aliases: place.aliases }
 }
 
 fn repo_programs(p: *Project, source: str, platform: target.OS) -> str[] ! Error {
@@ -185,24 +197,50 @@ fn is_aside_suffix(rest: str) -> bool {
     rest == "" || text.is_digits(rest)
 }
 
-fn free_aside(p: Installed) -> str {
+fn move_aside(installed: str) ! Error {
     var n = 1
-    var aside = "{p.installed}.old{n}"
+    var aside = "{installed}.old{n}"
     for file.exists(aside) {
         n += 1
-        aside = "{p.installed}.old{n}"
+        aside = "{installed}.old{n}"
     }
-    aside
+    file.rename(installed, aside) catch {
+        e => fail Failed("move {installed} aside to {aside}: {e}")
+    }
 }
 
-fn replace_executable(p: Installed) ! Error {
-    file.rename(p.staged, p.installed) or {
-        let aside = free_aside(p)
-        file.rename(p.installed, aside) catch {
-            e => fail Failed("move {p.installed} aside to {aside}: {e}")
+fn replace_executable(staged: str, installed: str) ! Error {
+    file.rename(staged, installed) or {
+        move_aside(installed)?
+        file.rename(staged, installed) catch {
+            e => fail Failed("install {installed}: {e}")
         }
-        file.rename(p.staged, p.installed) catch {
-            e => fail Failed("install {p.installed}: {e}")
+    }
+}
+
+fn link_aliases(p: Installed) ! Error {
+    for name in p.aliases {
+        let alias = alias_path(p.installed, name)
+        let staged = "{alias}.new"
+        file.remove(staged) or {}
+        file.link(p.installed, staged) or {
+            file.copy(p.installed, staged) catch {
+                e => fail Failed("copy {p.installed} to {staged}: {e}")
+            }
+        }
+        replace_executable(staged, alias)?
+    }
+}
+
+fn remove_dropped_aliases(a: *Apps, p: Installed) ! Error {
+    let held = a.find_app(p.stem) ?? return
+    for name in without(held.aliases, p.aliases) {
+        let alias = alias_path(held.installed, name)
+        remove_asides(filepath.dir(alias), filepath.base(alias))
+        if file.exists(alias) {
+            file.remove(alias) or {
+                move_aside(alias)?
+            }
         }
     }
 }

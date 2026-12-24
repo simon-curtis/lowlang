@@ -177,6 +177,8 @@ Builds each named program and places its executable in `LOW_BIN`, or in `bin` in
 | `up to date` | Left as it is by `low upgrade`. | As for `installed`. |
 | `removed` | Its executable and record are gone. | The path of the executable. |
 
+The detail of a program with aliases ends with `, also ` and their names, separated by commas.
+
 `low install` and `low upgrade` end with one line that counts the programs in each state, such as `1 upgraded, 6 up to date`, and `low install` adds ` in <directory>` to name where the executables are. `low upgrade` counts each program that failed as `failed`. The rows are coloured when standard output is a terminal, by the rules of `term.colour_enabled`.
 
 **Status line.** While `low install` and `low upgrade` work, they show one animated line on standard error that names the step and the seconds it has taken: `checking <source>` while the commit of a repository is read, `fetching <source> <commit>`, `resolving <root>` while the dependencies of a project are fetched, `<project directory>: <stage> <command>` while a build hook runs, and `building <name>` for each program. A build adds a bar of 20 cells and the name of the stage the compiler is in. The bar fills as the stages pass, each by a fixed share and by the part of its parallel jobs that have ended, and never moves back. A terminal too narrow for the step and the bar shows the step alone. The line is erased before a row or an error is written. The line is shown only when standard error is a terminal that interprets ANSI escape sequences and `TERM` is not `dumb`, so redirected output never holds it.
@@ -191,6 +193,7 @@ Builds each named program and places its executable in `LOW_BIN`, or in `bin` in
 - `--target` names the host. `-c` picks the configuration as for `low build`, and defaults to `release`. `--subsystem` is a usage error.
 - With no program named, it builds `.` when that directory holds `.low` files. Otherwise it builds every program the project declares (see [Projects](#projects)), each named as `low build` names it.
 - An executable that cannot be replaced is first renamed to the first free `<name>.old<n>`, counting from 1. Each install removes the `<name>.old` and `<name>.old<n>` files it can, and leaves any that are still running. A running executable on Windows, for example, cannot be replaced.
+- Each [alias](#programs) of a program is placed beside its executable as a hard link to it, or as a copy where the file system has no hard links. `low install` and `low upgrade` make it again each time they place the executable, so both names always run the same build. An alias the `build.low` declares no more is removed. An alias takes a name that another installed program holds, as a new install of that name does.
 
 #### Installing a repository
 
@@ -216,6 +219,7 @@ An operand names a repository when it starts with `https://`. An operand without
 | `commit` | The commit that is installed. |
 | `program` | The directory of the program in the repository, `.` for its root. |
 | `compiler` | The SHA-256 of the `low` executable that built it. |
+| `aliases` | The names of its aliases, without `.exe`. Absent when it has none. |
 
 ### low upgrade
 
@@ -226,7 +230,7 @@ $ low upgrade [--verbose] [name]...
 Rebuilds each named program that `installed.json` records, with the configuration it records, and replaces its executable where it is. With no name it upgrades every recorded program.
 
 - A program built from a directory is rebuilt from that directory.
-- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit, its executable exists and the running `low` built it, nothing is fetched or built, and each is `up to date`. Otherwise the repository is installed again at that commit. So a new `low` rebuilds every program. The repository that the running `low` was installed from is the exception: it is `up to date` whichever `low` built it.
+- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit, its executable and aliases exist and the running `low` built it, nothing is fetched or built, and each is `up to date`. Otherwise the repository is installed again at that commit. So a new `low` rebuilds every program. The repository that the running `low` was installed from is the exception: it is `up to date` whichever `low` built it.
 - A name that is not recorded is an error before anything is upgraded.
 - When the running `low` is one of the programs to upgrade, it is upgraded first. When that replaces its executable, the new executable runs `low upgrade` for the programs that are left, so the new compiler builds them, and its exit status is the exit status of the upgrade. `LOW_UPGRADE_LEDGER` carries the width of the names and the count of each state to it, so the rows keep one width and the last line counts every program. The others follow in the order they were named, or in the order of `installed.json`.
 - A program that fails to upgrade is reported on standard error as `<name>: <error>`. The others are still upgraded, and the exit status is 1.
@@ -237,7 +241,7 @@ Rebuilds each named program that `installed.json` records, with the configuratio
 $ low uninstall <name>...
 ```
 
-Removes the executable of each named program, its `<name>.old<n>` files and its member of `installed.json`, and prints a `removed` row. It removes `LOW_HOME/repos/<source>` and `LOW_HOME/repos/<source>@files` with the last program of a repository. A name that is not recorded is an error.
+Removes the executable of each named program, its aliases, their `<name>.old<n>` files and its member of `installed.json`, and prints a `removed` row. It removes `LOW_HOME/repos/<source>` and `LOW_HOME/repos/<source>@files` with the last program of a repository. A name that is not recorded is an error.
 
 ### low list
 
@@ -2868,6 +2872,12 @@ A `low.mod` or `build.low` directly inside the modules directory would take over
 - `name` is a file name. It is not empty, `.` or `..`, holds no `/`, `\` or `:`, has no leading or trailing space and does not end in `.exe`.
 - A program is named at most once.
 - A name that another program of the project builds as, ignoring case, is an error at the `executable` when a program of the project is built, run or installed. Two programs named only by their directories may share a name. `low install` refuses to install both at once.
+
+`alias(dir, name)` gives the program declared in `dir` a second name to be installed under. `alias_on(target, dir, name)` does so only on `target`, one of the names `--target` takes. A project that installs a shell as `bash` on Windows alone declares `build.alias_on("windows/amd64", "src/shell", "bash")`.
+
+- `dir` and `name` have the shapes that `executable` takes. A program may have several aliases.
+- An alias that equals a program's name, or another alias for the same target, ignoring case, is an error at its declaration when a program of the project is built, run or installed.
+- `low build` and `low run` make no aliases. [`low install`](#low-install) describes how one is placed.
 
 With no program named, the commands pick from the declared programs:
 
