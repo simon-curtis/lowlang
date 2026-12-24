@@ -1,5 +1,6 @@
 import ir
 import types
+import wrapping
 import std/math
 
 enum Tier {
@@ -13,17 +14,6 @@ const ternlog_not = 85
 const vector_slot_bytes = 64
 const vector_scratch_slots = 3
 const vector_scratch_words = vector_scratch_slots * vector_slot_bytes / 8 + 1
-
-fn uses_vectors(f: *ir.Func) -> bool {
-    for b in f.blocks {
-        for v in b.values {
-            if ir.is_vector_op(v.op) {
-                return true
-            }
-        }
-    }
-    false
-}
 
 struct Maddr {
     base: str
@@ -329,11 +319,53 @@ fn vector(g: *Generator, fr: *Frame, ins: *Instr) {
             g.source(fr, ins, 2, l, 2)
             if native(op, t, g.tier) {
                 g.binary_regs(l, op)
+            } else if op == VShuffle {
+                g.baseline_shuffle(fr, l)
             } else {
                 g.fallback(fr, l, op, true)
             }
             g.vector_result(fr, ins, l, 0)
         }
+    }
+}
+
+fn baseline_shuffle(g: *Generator, fr: *Frame, l: Lanes) {
+    let scalar = g.new_label()
+    let done = g.new_label()
+    g.emit("cmp byte ptr [rip+rt_ssse3], 0")
+    g.emit("je {scalar}")
+    g.binary_regs(l, VShuffle)
+    g.emit("jmp {done}")
+    g.label(scalar)
+    g.scalar_shuffle(fr, l)
+    g.label(done)
+}
+
+fn scalar_shuffle(g: *Generator, fr: *Frame, l: Lanes) {
+    let table = fr.scratch_at(0)
+    let indexes = fr.scratch_at(1)
+    let out = fr.scratch_at(2)
+    g.store_vector(l, 0, table)
+    g.store_vector(l, 2, indexes)
+    for h in 0..l.halves {
+        let half = l.bytes * h
+        let loop = g.new_label()
+        g.emit("xor r11d, r11d")
+        g.label(loop)
+        g.emit("movzx edx, byte ptr [rbp{plus(indexes.disp + half)}+r11]")
+        g.emit("and edx, 15")
+        g.emit("movzx eax, byte ptr [rbp{plus(table.disp + half)}+rdx]")
+        g.emit("mov byte ptr [rbp{plus(out.disp + half)}+r11], al")
+        g.emit("inc r11")
+        g.emit("cmp r11, {l.bytes}")
+        g.emit("jb {loop}")
+    }
+    for h in 0..l.halves {
+        let target = l.lane_reg(0, h)
+        g.emit("pxor {target}, {target}")
+        g.emit("pcmpgtb {target}, {l.lane_reg(2, h)}")
+        g.emit("movdqu xmm8, xmmword ptr {out.at_offset(l.bytes * h)}")
+        g.emit("pandn {target}, xmm8")
     }
 }
 
@@ -359,6 +391,11 @@ fn splat_vector(g: *Generator, fr: *Frame, ins: *Instr, l: Lanes) {
 }
 
 fn splat(g: *Generator, fr: *Frame, ins: *Instr, l: Lanes, dst: i64) {
+    let constant = ins.args[1].konst
+    if g.vex() && constant != none {
+        g.constant_splat(l, dst, constant ?? 0)
+        return
+    }
     g.move(gp(Rax), fr.loc(ins.args[1]))
     let bits = types.elem_of(l.t).bits
     if g.evex() {
@@ -386,6 +423,33 @@ fn splat(g: *Generator, fr: *Frame, ins: *Instr, l: Lanes, dst: i64) {
         _ => g.emit("punpcklqdq xmm0, xmm0")
     }
     g.repeat_first(l, 0)
+}
+
+fn constant_splat(g: *Generator, l: Lanes, dst: i64, lane: i64) {
+    let bits = types.elem_of(l.t).bits
+    let first = l.lane_reg(dst, 0)
+    let pattern = repeated_lane(lane, bits)
+    if pattern == 0 && !g.evex() {
+        g.emit("vpxor {first}, {first}, {first}")
+    } else {
+        g.emit("vpbroadcastq {first}, qword ptr [rip+{g.float_label(pattern)}]")
+    }
+    if !g.evex() {
+        g.repeat_first(l, dst)
+    }
+}
+
+fn repeated_lane(lane: i64, bits: i64) -> i64 {
+    var word = wrapping.bits_of(lane)
+    var width = u64(bits)
+    if width < 64 {
+        word &= (1 << width) - 1
+    }
+    for width < 64 {
+        word |= word << width
+        width *= 2
+    }
+    wrapping.signed_of(word)
 }
 
 fn repeat_first(g: *Generator, l: Lanes, base: i64) {
@@ -891,7 +955,7 @@ fn fallback(g: *Generator, fr: *Frame, l: Lanes, op: ir.VectorOp, binary: bool) 
     if binary {
         g.emit(lane_load(l.t, gp(Rdx), l.lane_at(b)))
     }
-    g.scalar_lane(l, op, a)
+    g.scalar_lane(l, op)
     g.emit(lane_store(l.t, l.lane_at(out), gp(Rax)))
     g.emit("inc r11")
     g.emit("cmp r11, {l.t.lanes}")
@@ -913,7 +977,7 @@ fn vector_comparison(op: ir.VectorOp) -> ir.Op {
     }
 }
 
-fn scalar_lane(g: *Generator, l: Lanes, op: ir.VectorOp, table: Maddr) {
+fn scalar_lane(g: *Generator, l: Lanes, op: ir.VectorOp) {
     let signed = types.elem_of(l.t).signed
     match op {
         VMul => g.emit("imul rax, rdx")
@@ -925,7 +989,6 @@ fn scalar_lane(g: *Generator, l: Lanes, op: ir.VectorOp, table: Maddr) {
         VLe => g.compare_lane(op, signed)
         VGt => g.compare_lane(op, signed)
         VGe => g.compare_lane(op, signed)
-        VShuffle => g.shuffle_lane(table)
         VShl => g.emit("shl rax, cl")
         VShr => {
             if signed {
@@ -948,22 +1011,6 @@ fn compare_lane(g: *Generator, op: ir.VectorOp, signed: bool) {
     g.emit("set{condition_of(vector_comparison(op), signed)} al")
     g.emit("movzx eax, al")
     g.emit("neg rax")
-}
-
-fn shuffle_lane(g: *Generator, table: Maddr) {
-    let zero = g.new_label()
-    let done = g.new_label()
-    g.emit("test dl, -128")
-    g.emit("jnz {zero}")
-    g.emit("and edx, 15")
-    g.emit("mov r10, r11")
-    g.emit("and r10, 48")
-    g.emit("add rdx, r10")
-    g.emit("movzx eax, byte ptr [{table.base}{plus(table.disp)}+rdx]")
-    g.emit("jmp {done}")
-    g.label(zero)
-    g.emit("xor eax, eax")
-    g.label(done)
 }
 
 fn leave_vectors(g: *Generator) {
@@ -1015,10 +1062,26 @@ fn fill_home(g: *Generator, fr: *Frame, r: *Vreg) {
     g.emit("{r.home_move()} {r.home_register(index)}, {r.home_width()} ptr {fr.home_at(r).at_offset(0)}")
 }
 
+fn read_lane(g: *Generator, fr: *Frame, ins: *Instr) {
+    let home = ins.args[0]
+    let index = home.vector_register()
+    let dst = fr.loc(dest(ins))
+    let work = work_register(dst)
+    if index < 0 {
+        g.emit("mov {work.text}, qword ptr {fr.home_at(home).at_offset(8 * ins.lane)}")
+    } else if ins.lane == 0 {
+        g.emit("vmovq {work.text}, xmm{index}")
+    } else {
+        g.emit("vpextrq {work.text}, xmm{index}, 1")
+    }
+    g.move(dst, work)
+}
+
 fn transfer_home(g: *Generator, fr: *Frame, ins: *Instr) {
     match ins.transfer {
         Spill => g.spill_home(fr, ins.args[0])
         Fill => g.fill_home(fr, dest(ins))
+        Lane => g.read_lane(fr, ins)
         Keep => {}
     }
 }

@@ -1,0 +1,173 @@
+import std/slices
+import types
+
+struct SlotUse {
+    writer: *Value? = none
+    whole: bool = true
+}
+
+struct CopyJoiner {
+    f: *Func
+    uses: SlotUse[]
+    kept: *Value[] = []
+    run: *Value[] = []
+    joined: bool = false
+}
+
+fn join_vector_copies(s: *Ssa) -> bool {
+    let f = s.func
+    if f.slots.len == 0 || !has_vectors(f) {
+        return false
+    }
+    let j = new(CopyJoiner { f, uses: repeated(f.slots.len, SlotUse {}) })
+    j.record_uses()
+    for b in f.blocks {
+        j.join_block(b)
+    }
+    j.joined
+}
+
+fn has_vectors(f: *Func) -> bool {
+    for b in f.blocks {
+        for v in b.values {
+            if is_vector_op(v.op) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn record_uses(j: *CopyJoiner) {
+    for b in j.f.blocks {
+        for v in b.values {
+            for k, a in v.args {
+                let slot = resolve(a)
+                if slot.op == OpSlot {
+                    j.record_use(v, k, slot.aux)
+                }
+            }
+        }
+        match b.control {
+            some(c) => j.expose(resolve(c))
+            none => {}
+        }
+        for r in b.results {
+            j.expose(resolve(r))
+        }
+    }
+}
+
+fn expose(j: *CopyJoiner, v: *Value) {
+    if v.op == OpSlot {
+        j.uses[v.aux].whole = false
+    }
+}
+
+fn record_use(j: *CopyJoiner, user: *Value, k: i64, slot: i64) {
+    if user.op == OpLoad || user.op == OpVectorScalar || (user.op == OpVector && k > 0) {
+        return
+    }
+    if user.op != OpVector || j.uses[slot].writer != none {
+        j.uses[slot].whole = false
+        return
+    }
+    j.uses[slot].writer = user
+}
+
+fn join_block(j: *CopyJoiner, b: *Block) {
+    j.kept = []
+    j.run = []
+    var changed = false
+    for v in b.values {
+        j.kept.push(v)
+        if !j.extends_run(v) {
+            j.run = []
+            if !j.extends_run(v) {
+                continue
+            }
+        }
+        if v.op != OpStore {
+            continue
+        }
+        j.run.push(v)
+        let words = j.f.slots[resolve(v.args[0]).aux]
+        if j.run.len == words {
+            changed = j.replace_run(b) || changed
+        }
+    }
+    if changed {
+        b.values = j.kept
+        j.joined = true
+    }
+}
+
+fn word_of_slot(v: *Value) -> *Value? {
+    if v.type != none || v.mem != 0 {
+        return none
+    }
+    let address = resolve(v.args[0])
+    if address.op == OpSlot { some(address) } else { none }
+}
+
+fn extends_run(j: *CopyJoiner, v: *Value) -> bool {
+    if v.op == OpLoad || v.op == OpVectorScalar {
+        return j.run.len == 0 || reads_another_slot(v, resolve(j.run[0].args[0]))
+    }
+    if v.op != OpStore {
+        return !writes_memory(v.op)
+    }
+    let target = word_of_slot(v) ?? return false
+    let from = resolve(v.args[1])
+    if v.aux != 8 * j.run.len || from.op != OpLoad || from.aux != v.aux {
+        return false
+    }
+    let source = word_of_slot(from) ?? return false
+    if source.aux == target.aux || j.f.slots[source.aux] != j.f.slots[target.aux] {
+        return false
+    }
+    if j.run.len == 0 {
+        return true
+    }
+    let first = j.run[0]
+    resolve(first.args[0]).aux == target.aux && resolve(resolve(first.args[1]).args[0]).aux == source.aux
+}
+
+fn reads_another_slot(v: *Value, target: *Value) -> bool {
+    let address = resolve(v.args[0])
+    address.op == OpSlot && address.aux != target.aux
+}
+
+fn replace_run(j: *CopyJoiner, b: *Block) -> bool {
+    let run = j.run
+    j.run = []
+    let source = resolve(resolve(run[0].args[1]).args[0])
+    let use = j.uses[source.aux]
+    let writer = use.writer ?? return false
+    let t = writer.type ?? return false
+    if !use.whole || types.vector_bytes(t) != 8 * run.len || !run.all(fn(s) follows(resolve(s.args[1]), writer)) {
+        return false
+    }
+    let copy = new_value(j.f, b, OpVector, [resolve(run[0].args[0]), source])
+    copy.aux = VectorOp.VCopy.index
+    copy.type = t
+    let kept = j.kept
+    j.kept = kept.filter(fn(v) { !slices.contains(run, v) })
+    j.kept.push(copy)
+    true
+}
+
+fn follows(load: *Value, writer: *Value) -> bool {
+    if load.block != writer.block {
+        return false
+    }
+    for v in writer.block.values {
+        if v == writer {
+            return true
+        }
+        if v == load {
+            return false
+        }
+    }
+    false
+}
