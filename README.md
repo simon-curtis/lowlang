@@ -146,7 +146,20 @@ The `patch` workflow runs after each green `build` on `main` and, when a commit 
 
 `bootstrap.txt` names the release that builds the compiler, `release v…`, and the SHA-256 of its Linux binary, `sha256 …`. `bootstrap.sh` downloads that release into `${XDG_CACHE_HOME:-$HOME/.cache}/lowlang/<release>/`, builds stage 1 with it, stage 2 with stage 1 and stage 3 with stage 2 under one `SOURCE_DATE_EPOCH`, the current time unless it is set, fails unless stages 2 and 3 are byte-identical, and keeps stage 2. `LOW_SEED=<path>` uses a local binary instead of downloading one, and still checks its hash unless `LOW_SEED_UNCHECKED=1`.
 
+`packages/low-seed` is the same release as a nami package, and the `release` workflow moves it with `bootstrap.txt`.
+
 The source at release N builds with release N-1, so the compiler uses a language feature only in the release after the one that adds it. Every green `build` on `main` that changes `std/` or a module the `low` command imports, cuts a patch release, and the `release` workflow commits `bootstrap.txt` to `main` with that release and the SHA-256 of its `low-linux-amd64`, so the compiler can use a feature once the patch release that carries it has moved `bootstrap.txt`.
+
+## nami
+
+[nami](https://namios.dev) installs `low` from this repository. `low-bin` is the latest release's `low-linux-amd64`, and `nami upgrade` moves it to newer ones; `low` builds the compiler from source in nami's sandbox with `bootstrap.sh`, starting from `packages/low-seed`, the release `bootstrap.txt` names.
+
+```sh
+nami install github:simon-curtis/lowlang#low-bin
+nami install github:simon-curtis/lowlang#low
+```
+
+In a clone, `project.nami` has the tools `bootstrap.sh` and `test.sh` need: `nami shell` opens a shell with them, `nami run bootstrap` writes `./low` and `nami run test` builds it and runs every suite. `nami build ./packages/low` builds the checkout as it is, untracked files included.
 
 ## Change rules
 
