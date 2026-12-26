@@ -194,6 +194,7 @@ The detail of a program with aliases ends with `, also ` and their names, separa
 - With no program named, it builds `.` when that directory holds `.low` files. Otherwise it builds every program the project declares (see [Projects](#projects)), each named as `low build` names it.
 - An executable that cannot be replaced is first renamed to the first free `<name>.old<n>`, counting from 1. Each install removes the `<name>.old` and `<name>.old<n>` files it can, and leaves any that are still running. A running executable on Windows, for example, cannot be replaced.
 - Each [alias](#programs) of a program is placed beside its executable as a hard link to it, or as a copy where the file system has no hard links. `low install` and `low upgrade` make it again each time they place the executable, so both names always run the same build. An alias the `build.low` declares no more is removed. An alias takes a name that another installed program holds, as a new install of that name does.
+- On Linux, each program declared with `gui` gets a desktop entry, `applications/<name>.desktop` in `XDG_DATA_HOME` or `~/.local/share`, so the desktop lists it with the other applications. Its name is the project's `title`, or the program's name when the project has no title or declares several `gui` programs. Its icon is the widest PNG image in the project's `icon`, written to `LOW_HOME/icons/<name>.png`. An entry of that name that `low` did not write is left alone, with a warning. `low uninstall` removes the entry and the icon, as does an install of a program that is no longer declared with `gui`.
 
 #### Installing a repository
 
@@ -220,6 +221,7 @@ An operand names a repository when it starts with `https://`. An operand without
 | `program` | The directory of the program in the repository, `.` for its root. |
 | `compiler` | The SHA-256 of the `low` executable that built it. |
 | `aliases` | The names of its aliases, without `.exe`. Absent when it has none. |
+| `launcher` | The paths of its desktop entry and icon. Absent when it has none. |
 
 ### low upgrade
 
@@ -230,7 +232,7 @@ $ low upgrade [--verbose] [name]...
 Rebuilds each named program that `installed.json` records, with the configuration it records, and replaces its executable where it is. With no name it upgrades every recorded program.
 
 - A program built from a directory is rebuilt from that directory.
-- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit, its executable and aliases exist and the running `low` built it, nothing is fetched or built, and each is `up to date`. Otherwise the repository is installed again at that commit. So a new `low` rebuilds every program. The repository that the running `low` was installed from is the exception: it is `up to date` whichever `low` built it.
+- A program of a repository is upgraded together with every other program of that repository. The commit is chosen as `low install` chooses it for the recorded `ref`. When every program of the repository is at that commit, its executable, aliases and desktop entry exist and the running `low` built it, nothing is fetched or built, and each is `up to date`. Otherwise the repository is installed again at that commit. So a new `low` rebuilds every program. The repository that the running `low` was installed from is the exception: it is `up to date` whichever `low` built it.
 - A name that is not recorded is an error before anything is upgraded.
 - When the running `low` is one of the programs to upgrade, it is upgraded first. When that replaces its executable, the new executable runs `low upgrade` for the programs that are left, so the new compiler builds them, and its exit status is the exit status of the upgrade. `LOW_UPGRADE_LEDGER` carries the width of the names and the count of each state to it, so the rows keep one width and the last line counts every program. The others follow in the order they were named, or in the order of `installed.json`.
 - A program that fails to upgrade is reported on standard error as `<name>: <error>`. The others are still upgraded, and the exit status is 1.
