@@ -121,6 +121,7 @@ The socket functions are:
 - `send_to`
 - `write_view`
 - `wait_socket`
+- `wait_socket_until`
 - `set_option`
 - `get_option`
 - `interface_index`
