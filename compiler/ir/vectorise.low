@@ -88,40 +88,95 @@ struct LaneWrite {
     elem: *types.Type?
 }
 
+/// A function with the helpers of its loops, before the helpers have a name and the loops call them.
+struct Laned {
+    func: *Func
+    local: *Func
+    helpers: *LaneHelper[]
+}
+
 /// Adds a helper for every loop of the program that fits, in the order of the functions.
+///
+/// The helpers are made and the calls to them written in parallel. Between the two, one thread names each helper and finds the loops that do the same work.
 fn vectorise_loops(p: *Program, runner: Runner) {
     let funcs = p.funcs
-    let wanted = repeated(funcs.len, false)
-    let spans = batches(funcs.len)
-    let each = runner.each
-    each(spans.len, fn(k: i64) {
-        for i in spans[k].start..spans[k].start + spans[k].len {
-            if flat_loops(funcs[i].body) > 0 {
-                wanted[i] = region { lanes_in(p, funcs[i]) }
-            }
+    let sharing = new(Merger { program: p, runner, leader: [], keys: [] })
+    let nothing: *Laned? = none
+    let made = repeated(funcs.len, nothing)
+    sharing.each_index(funcs.len, fn(i: i64) {
+        let fits = flat_loops(funcs[i].body) > 0 && (region { lanes_in(p, funcs[i]) })
+        if fits {
+            made[i] = sharing.laned(funcs[i])
         }
     })
-    let sharing = new(Merger { program: p, runner, leader: [], keys: [] })
+    var found: *Laned[] = []
     let shared: [i64: *Func[]] = [:]
-    for i, f in funcs {
-        if wanted[i] {
-            add_helpers(p, f, sharing, shared)
+    for m in made {
+        let l = m ?? continue
+        share_helpers(l, sharing, shared)
+        found.push(l)
+    }
+    sharing.each_index(found.len, fn(i: i64) {
+        let l = found[i]
+        l.func.body = region { l.with_calls(p) }
+    })
+}
+
+fn lanes_in(p: *Program, f: *Func) -> bool {
+    helpers_of(p.universe, p.local_copy(f).func, 1).len > 0
+}
+
+/// Makes the helpers of the loops of `f` that fit.
+fn laned(m: *Merger, f: *Func) -> *Laned {
+    let p = m.program
+    let local = p.local_copy(f).func
+    let helpers = helpers_of(p.universe, local, max_helpers)
+    for h in helpers {
+        let helper = h.laner.f
+        helper.name = ""
+        simplify(p, helper)
+        helper.body = flatten_body(helper)
+        helper.blocks = []
+        h.key = m.body_key(helper)
+    }
+    new(Laned { func: f, local, helpers })
+}
+
+/// Names and registers the helpers of `l`, and replaces each one that does the same work as a helper in `shared`.
+fn share_helpers(l: *Laned, m: *Merger, shared: [i64: *Func[]]) {
+    let p = m.program
+    for n, h in l.helpers {
+        var group = shared[h.key] ?? []
+        match m.twin(h.target, group) {
+            some(known) => { h.target = known }
+            none => {
+                h.target.name = "{l.func.name}..lanes{n}"
+                p.register(h.target)
+                p.funcs.push(h.target)
+                group.push(h.target)
+                shared[h.key] = group
+            }
         }
     }
 }
 
-fn lanes_in(p: *Program, f: *Func) -> bool {
-    let local = p.local_copy(f).func
-    helpers_of(p.universe, local, 1).len > 0
+fn with_calls(l: *Laned, p: *Program) -> Body {
+    for h in l.helpers {
+        h.laner.call_helper(l.local, h.preheader, h.target)
+    }
+    simplify(p, l.local)
+    flatten_body(l.local)
 }
 
 struct LaneHelper {
     laner: *Laner
     preheader: *Block
+    target: *Func
+    key: i64 = 0
 }
 
-fn helpers_of(u: *types.Universe, f: *Func, most: i64) -> LaneHelper[] {
-    var found: LaneHelper[] = []
+fn helpers_of(u: *types.Universe, f: *Func, most: i64) -> *LaneHelper[] {
+    var found: *LaneHelper[] = []
     if f.kernel || has_vectors(f) {
         return found
     }
@@ -131,36 +186,11 @@ fn helpers_of(u: *types.Universe, f: *Func, most: i64) -> LaneHelper[] {
             continue
         }
         match lane_helper(u, f, doms, l) {
-            some(laner) => { found.push(LaneHelper { laner, preheader: preheader_of(l) }) }
+            some(laner) => { found.push(new(LaneHelper { laner, preheader: preheader_of(l), target: laner.f })) }
             none => {}
         }
     }
     found
-}
-
-/// Gives each loop of `f` that fits a helper, or the helper that already does the same work for another loop.
-fn add_helpers(p: *Program, f: *Func, sharing: *Merger, shared: [i64: *Func[]]) {
-    let local = p.local_copy(f).func
-    for n, h in helpers_of(p.universe, local, max_helpers) {
-        let helper = h.laner.f
-        helper.name = ""
-        simplify(p, helper)
-        helper.body = flatten_body(helper)
-        let key = sharing.body_key(helper)
-        var group = shared[key] ?? []
-        let known = sharing.twin(helper, group)
-        if known == none {
-            helper.name = "{f.name}..lanes{n}"
-            p.register(helper)
-            p.funcs.push(helper)
-            helper.blocks = []
-            group.push(helper)
-            shared[key] = group
-        }
-        h.laner.call_helper(local, h.preheader, known ?? helper)
-    }
-    simplify(p, local)
-    f.body = flatten_body(local)
 }
 
 fn lane_helper(u: *types.Universe, f: *Func, doms: *Dominators, l: *Loop) -> *Laner? {

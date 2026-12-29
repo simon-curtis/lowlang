@@ -3640,7 +3640,7 @@ The volume rules are the private `volume_length` in `volume_windows.low`. `volum
 
 `send_unless` sends on a channel unless a `gone` channel closes first. `ask` sends a command and waits for its reply in the same way. Both reach a green thread that owns the channel and closes `gone` when it ends.
 
-All are built on channels, so a waiting green thread parks instead of spinning.
+`Mutex` has `lock`, `try_lock`, `unlock` and `locked`. A green thread that finds it locked tries again for about a microsecond and then parks. One that is running can lock it before one that was just woken, and a waiter that has lost it four times makes the next `unlock` hand it to a parked waiter. The other types park at once, and all of them wait on channels.
 
 `lock_thread` and `unlock_thread` pin the calling green thread to its OS thread. This is for C libraries whose state belongs to one thread. The calls nest.
 

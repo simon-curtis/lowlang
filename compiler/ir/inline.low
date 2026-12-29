@@ -9,7 +9,6 @@ const max_caller_growth = 240
 const min_program_growth = 6000
 const max_program_growth = 40000
 const program_share = 5
-const loop_reserve_share = 4
 const max_inline_rounds = 4
 const word_credit = 2
 const max_unrolled_cost = 64
@@ -24,10 +23,9 @@ struct CalleeSummary {
 
 struct Inliner {
     pub program: *Program
-    pub recursive: bool[] = []
+    fixed: bool[] = []
     summaries: CalleeSummary[] = []
-    budget: i64
-    reserve: i64
+    limits: Limits = Limits {}
     pub references: i64[] = []
     surveys: Survey[] = []
 }
@@ -38,18 +36,21 @@ struct Survey {
     callees: *Func[] = []
 }
 
+/// The highest cost of a callee that is inlined at a site inside a loop, and at any other site. A program whose budget does not cover all its sites is `tight`: only the sites a function has before it inlines anything are charged, and those that inlining exposes are left unless they are free.
+struct Limits {
+    looped: i64 = free_inline_cost
+    flat: i64 = free_inline_cost
+    tight: bool = false
+}
+
 fn inline_calls(p: *Program, runner: Runner) -> Survey[] {
-    let inl = new(Inliner { program: p, budget: 0, reserve: 0, references: repeated(p.all.len, 0) })
-    for _ in p.all {
-        inl.summaries.push(CalleeSummary {})
-    }
+    let inl = new(Inliner { program: p, references: repeated(p.all.len, 0), summaries: repeated(p.all.len, CalleeSummary {}) })
     inl.survey_program(runner)
-    inl.budget = program_budget(inl)
-    inl.reserve = inl.budget / loop_reserve_share
     inl.count_references()
-    for level in call_levels(inl) {
-        inline_level(inl, level, runner)
-    }
+    let order = call_order(inl)
+    inl.limits = inl.spread_budget(runner)
+    let funcs = p.funcs
+    each_ready(runner, inl.needs(funcs), inl.urgency(order), fn(i: i64) { inl.inline_into(funcs[i]) })
     inl.surveys
 }
 
@@ -95,72 +96,32 @@ fn survey(inl: *Inliner, f: *Func) -> Survey {
     Survey { cost, targets, callees }
 }
 
-struct Pass {
-    func: *Func
-    grown: i64 = 0
-    found: InlineCandidate[] = []
-    admitted: InlineCandidate[] = []
-    summary: CalleeSummary = CalleeSummary {}
-    measured: bool = false
-}
-
-fn inline_level(inl: *Inliner, level: *Func[], runner: Runner) {
-    var all: *Pass[] = []
-    for f in level {
-        all.push(new(Pass { func: f }))
-    }
-    var passes = all
-    let each = runner.each
-    for round in 0..max_inline_rounds + 1 {
-        if passes.len <= 2 {
-            for pass in passes {
-                inl.advance(pass, round)
-            }
-        } else {
-            let spans = lightest_last(batches(passes.len), fn(i: i64) -> i64 { passes[i].func.body.values.len })
-            each(spans.len, fn(k: i64) {
-                let span = spans[k]
-                for i in span.start..span.start + span.len {
-                    inl.advance(passes[i], round)
-                }
-            })
-        }
-        if round == max_inline_rounds {
+/// Inlines into `f`, whose callees are finished, and then weighs it for its callers.
+fn inline_into(inl: *Inliner, f: *Func) {
+    var grown = 0
+    for round in 0..max_inline_rounds {
+        if !may_have_candidate(inl, f, round) {
             break
         }
-        var expanding: *Pass[] = []
-        for pass in passes {
-            inl.admit(pass)
-            if pass.admitted.len > 0 {
-                expanding.push(pass)
+        let found = region { candidates(inl, f, round < max_unrolled_rounds && branches_into_itself(f)) }
+        var admitted: InlineCandidate[] = []
+        for c in found {
+            if c.free {
+                admitted.push(c)
+            } else if inl.admits(c, grown, round) {
+                admitted.push(c)
+                grown += c.cost
             }
         }
-        if expanding.len == 0 {
+        if admitted.len == 0 {
             break
         }
-        passes = expanding
+        let body = region { inl.expanded(f, admitted) }
+        f.body = body
+        inl.surveys[f.id] = inl.survey(f)
     }
-    var unmeasured: *Pass[] = []
-    for pass in all {
-        if !pass.measured {
-            unmeasured.push(pass)
-        }
-    }
-    if unmeasured.len < 16 {
-        for pass in unmeasured {
-            pass.summary = measure(inl, pass.func)
-        }
-    } else {
-        let spans = batches(unmeasured.len)
-        each(spans.len, fn(k: i64) {
-            let span = spans[k]
-            for i in span.start..span.start + span.len {
-                unmeasured[i].summary = measure(inl, unmeasured[i].func)
-            }
-        })
-    }
-    for pass in all {
-        inl.summaries[pass.func.id] = pass.summary
+    if !inl.fixed[f.id] {
+        inl.summaries[f.id] = weigh(f)
     }
 }
 
@@ -182,27 +143,6 @@ fn may_have_candidate(inl: *Inliner, f: *Func, round: i64) -> bool {
         }
     }
     false
-}
-
-fn advance(inl: *Inliner, pass: *Pass, round: i64) {
-    let f = pass.func
-    if round > 0 {
-        let body = region { inl.expanded(pass) }
-        f.body = body
-        inl.surveys[f.id] = inl.survey(f)
-    }
-    if round < max_inline_rounds {
-        if may_have_candidate(inl, f, round) {
-            let found = region { candidates(inl, f, round < max_unrolled_rounds && branches_into_itself(f)) }
-            pass.found = found
-        } else {
-            pass.found = []
-        }
-    }
-    if round == max_inline_rounds || pass.found.len == 0 {
-        pass.summary = measure(inl, f)
-        pass.measured = true
-    }
 }
 
 fn count_references(inl: *Inliner) {
@@ -228,35 +168,11 @@ fn single_site(inl: *Inliner, target: i64) -> bool {
     inl.references[target] == 1
 }
 
-fn admit(inl: *Inliner, pass: *Pass) {
-    var admitted: InlineCandidate[] = []
-    for c in pass.found {
-        if !c.free && !admits(inl, c, pass.grown) {
-            continue
-        }
-        admitted.push(c)
-        inl.move_references(c.target)
-        if !c.free {
-            pass.grown += c.cost
-            inl.budget -= c.cost
-        }
-    }
-    pass.admitted = admitted
-}
-
-fn move_references(inl: *Inliner, target: i64) {
-    inl.refer(target, -1)
-    for inner in inl.surveys[target].targets {
-        inl.refer(inner, 1)
-    }
-}
-
-fn expanded(inl: *Inliner, pass: *Pass) -> Body {
-    let f = pass.func
+fn expanded(inl: *Inliner, f: *Func, admitted: InlineCandidate[]) -> Body {
     let local = inl.program.local_copy(f)
-    let results = results_of(local, pass.admitted)
+    let results = results_of(local, admitted)
     let callees: [i64: *Func] = [:]
-    for c in pass.admitted {
+    for c in admitted {
         let call = local.values[c.call]
         let target = f.body.values[c.call].flat_target()
         let callee = callees[target] ?? inl.inflated_callee(target)
@@ -282,27 +198,117 @@ fn program_budget(inl: *Inliner) -> i64 {
     math.min(max_program_growth, math.max(min_program_growth, total / program_share))
 }
 
+/// Weighs every callee as it is before inlining, and returns the limits under which the sites that are not free would use up the program's budget: the sites inside loops come first, and then the cheapest.
+fn spread_budget(inl: *Inliner, runner: Runner) -> Limits {
+    let funcs = inl.program.funcs
+    let spans = batches(funcs.len)
+    let none_yet: i64[] = []
+    let counts = repeated(spans.len, none_yet)
+    let each = runner.each
+    each(spans.len, fn(k: i64) {
+        for f in funcs[spans[k].start..spans[k].start + spans[k].len] {
+            if !inl.fixed[f.id] {
+                inl.summaries[f.id] = weigh(f)
+            }
+        }
+    })
+    each(spans.len, fn(k: i64) {
+        let sites = repeated(2 * (max_inline_cost + 1), 0)
+        for f in funcs[spans[k].start..spans[k].start + spans[k].len] {
+            if inl.may_have_candidate(f, max_unrolled_rounds) {
+                let found = region { inl.candidates(f, false) }
+                for c in found {
+                    if !c.free {
+                        sites[c.cost + (if c.depth > 0 { 0 } else { max_inline_cost + 1 })] += 1
+                    }
+                }
+            }
+        }
+        counts[k] = sites
+    })
+    var left = program_budget(inl)
+    var limits = Limits {}
+    for at in 0..2 * (max_inline_cost + 1) {
+        let cost = at % (max_inline_cost + 1)
+        for sites in counts {
+            left -= sites[at] * cost
+        }
+        if left < 0 {
+            limits.tight = true
+            break
+        }
+        if at == cost {
+            limits.looped = math.max(limits.looped, cost)
+        } else {
+            limits.flat = math.max(limits.flat, cost)
+        }
+    }
+    limits
+}
+
+/// Returns for each of `funcs` the indexes of the functions that must be finished before it: those it calls or takes the address of, since a call through an address can become direct once the code around it is inlined.
+fn needs(inl: *Inliner, funcs: *Func[]) -> i64[][] {
+    let place = repeated(inl.program.all.len, -1)
+    for i, f in funcs {
+        place[f.id] = i
+    }
+    var out: i64[][] = []
+    for f in funcs {
+        var found: i64[] = []
+        for target in inl.surveys[f.id].targets {
+            let at = place[target]
+            if !inl.fixed[target] && at >= 0 && !slices.contains(found, at) {
+                found.push(at)
+            }
+        }
+        out.push(found)
+    }
+    out
+}
+
+/// Returns for each function the cost of the longest chain of callers above it, itself included.
+fn urgency(inl: *Inliner, order: *Func[]) -> i64[] {
+    let above = repeated(inl.program.all.len, 0)
+    for i in 0..order.len {
+        let f = order[order.len - 1 - i]
+        above[f.id] += inl.surveys[f.id].cost
+        for target in inl.surveys[f.id].targets {
+            if !inl.fixed[target] {
+                above[target] = math.max(above[target], above[f.id])
+            }
+        }
+    }
+    var out: i64[] = []
+    for f in inl.program.funcs {
+        out.push(above[f.id])
+    }
+    out
+}
+
 struct CallGraph {
     pub index: i64[] = []
     pub low: i64[] = []
     on_stack: bool[] = []
     pub stack: *Func[] = []
     pub next: i64 = 0
-    levels: *Func[][] = []
-    pub level: i64[] = []
+    order: *Func[] = []
     pub recursive: bool[] = []
 }
 
-fn call_levels(inl: *Inliner) -> *Func[][] {
+/// Returns the functions with each one after its callees, and settles which of them are never inlined: a member of a cycle, a callback and a function whose entry block a jump returns to.
+fn call_order(inl: *Inliner) -> *Func[] {
     let n = inl.program.all.len
-    let g = new(CallGraph { index: repeated(n, -1), low: repeated(n, 0), on_stack: repeated(n, false), level: repeated(n, -1), recursive: repeated(n, false) })
+    let g = new(CallGraph { index: repeated(n, -1), low: repeated(n, 0), on_stack: repeated(n, false), recursive: repeated(n, false) })
     for f in inl.program.funcs {
         if g.index[f.id] < 0 {
             connect_graph(inl, g, f)
         }
     }
-    inl.recursive = g.recursive
-    g.levels
+    inl.fixed = repeated(n, true)
+    for f in g.order {
+        inl.fixed[f.id] = g.recursive[f.id] || f.callback || run(f.body.blocks[0].preds).len > 0
+    }
+    g.order
 }
 
 fn connect_graph(inl: *Inliner, g: *CallGraph, f: *Func) {
@@ -311,7 +317,8 @@ fn connect_graph(inl: *Inliner, g: *CallGraph, f: *Func) {
     g.next += 1
     g.stack.push(f)
     g.on_stack[f.id] = true
-    for c in inl.surveys[f.id].callees {
+    for target in inl.surveys[f.id].targets {
+        let c = inl.program.all[target]
         if c == f {
             g.recursive[f.id] = true
         }
@@ -323,11 +330,11 @@ fn connect_graph(inl: *Inliner, g: *CallGraph, f: *Func) {
         }
     }
     if g.low[f.id] == g.index[f.id] {
-        pop_component(inl, g, f)
+        pop_component(g, f)
     }
 }
 
-fn pop_component(inl: *Inliner, g: *CallGraph, root: *Func) {
+fn pop_component(g: *CallGraph, root: *Func) {
     var members: *Func[] = []
     for {
         let top = g.stack[g.stack.len - 1]
@@ -343,30 +350,9 @@ fn pop_component(inl: *Inliner, g: *CallGraph, root: *Func) {
             g.recursive[m.id] = true
         }
     }
-    var depth = 0
     for m in members {
-        for c in inl.surveys[m.id].callees {
-            if !g.recursive[c.id] && !c.callback && run(c.body.blocks[0].preds).len == 0 {
-                depth = math.max(depth, g.level[c.id] + 1)
-            }
-        }
+        g.order.push(m)
     }
-    for m in members {
-        g.level[m.id] = depth
-    }
-    for g.levels.len <= depth {
-        g.levels.push([])
-    }
-    for m in members {
-        g.levels[depth].push(m)
-    }
-}
-
-fn measure(inl: *Inliner, g: *Func) -> CalleeSummary {
-    if inl.recursive[g.id] {
-        return CalleeSummary {}
-    }
-    weigh(g)
 }
 
 fn weigh(g: *Func) -> CalleeSummary {
@@ -437,12 +423,12 @@ struct InlineCandidate {
     pub free: bool
 }
 
-fn admits(inl: *Inliner, c: InlineCandidate, grown: i64) -> bool {
-    var available = inl.budget
-    if c.depth == 0 {
-        available -= inl.reserve
+fn admits(inl: *Inliner, c: InlineCandidate, grown: i64, round: i64) -> bool {
+    if round > 0 && inl.limits.tight {
+        return false
     }
-    grown + c.cost <= max_caller_growth && c.cost <= available
+    let limit = if c.depth > 0 { inl.limits.looped } else { inl.limits.flat }
+    grown + c.cost <= max_caller_growth && math.min(c.cost, max_inline_cost) <= limit
 }
 
 fn candidates(inl: *Inliner, f: *Func, unroll: bool) -> InlineCandidate[] {
