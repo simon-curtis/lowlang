@@ -1421,7 +1421,9 @@ rt_alloc:
 	jbe rt_alloc_bump
 1:
 	ENTER_RT
-	jmp rt_alloc_small
+	cmp qword ptr [rax+G_REGION], 0
+	je rt_alloc_small
+	jmp rt_region_alloc
 2:
 	ENTER_RT
 	cmp qword ptr [rax+G_REGION], 0

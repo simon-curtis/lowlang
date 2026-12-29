@@ -615,6 +615,12 @@ rt_region_expose:
 
 	.globl rt_region_store
 rt_region_store:
+	xor rcx, rax
+	cmp rcx, 1<<REGION_SHIFT
+	jae 2f
+	ret
+2:
+	xor rcx, rax
 	push rdx
 	push rax
 	push rcx
