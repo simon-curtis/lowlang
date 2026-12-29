@@ -48,7 +48,6 @@ pub struct ListenerHandle {
     pub fd: i64
     /// The address the socket is bound to, with the actual port when port 0 was requested.
     pub addr: Addr
-    closing: *Watch
     guard: *io.Guard
 }
 
@@ -103,11 +102,6 @@ pub struct Packet {
     pub size: i64
     /// The address the datagram came from.
     pub from: Addr
-}
-
-struct Watch {
-    done: bool
-    fired: bool
 }
 
 struct Deadline {
@@ -167,27 +161,22 @@ fn expire(stop: fn(), millis: i64, w: *Deadline) {
     }
 }
 
-fn wait(fd: i64, writable: bool, millis: i64, stop: fn()) ! io.Error {
-    var w: *Deadline? = none
-    if millis > 0 {
-        let watch = new(Deadline { done: false, fired: false, finished: chan[bool](1) })
-        spawn expire(stop, millis, watch)
-        w = watch
+fn wait(g: *io.Guard, fd: i64, writable: bool, millis: i64, stop: fn()) ! io.Error {
+    if millis <= 0 {
+        sys.wait_socket_until(fd, writable, fn() { io.retired(g) })
+        return
     }
-    sys.wait_socket(fd, writable)
-    match w {
-        some(watch) => {
-            watch.done = true
-            watch.finished <- true
-            if watch.fired {
-                fail TimedOut
-            }
-        }
-        none => {}
+    let watch = new(Deadline { done: false, fired: false, finished: chan[bool](1) })
+    spawn expire(stop, millis, watch)
+    sys.wait_socket_until(fd, writable, fn() { watch.fired || io.retired(g) })
+    watch.done = true
+    watch.finished <- true
+    if watch.fired {
+        fail TimedOut
     }
 }
 
-fn retry(fd: i64, writable: bool, millis: i64, stop: fn(), op: fn() -> i64 ! io.Error) -> i64 ! io.Error {
+fn retry(g: *io.Guard, fd: i64, writable: bool, millis: i64, stop: fn(), op: fn() -> i64 ! io.Error) -> i64 ! io.Error {
     for {
         let n = op() catch {
             WouldBlock => -1
@@ -196,7 +185,7 @@ fn retry(fd: i64, writable: bool, millis: i64, stop: fn(), op: fn() -> i64 ! io.
         if n >= 0 {
             return n
         }
-        wait(fd, writable, millis, stop)?
+        wait(g, fd, writable, millis, stop)?
     }
 }
 
@@ -264,11 +253,8 @@ pub fn listen_with(host: str, port: i64, o: ListenOptions) -> Listener ! io.Erro
     open_listener(mut p, o.backlog, "")?
 }
 
-fn listener_guard(fd: i64, closing: *Watch, path: str) -> *io.Guard {
-    io.guard(fn() {
-        closing.done = true
-        shut_down(fd)
-    }, fn() {
+fn listener_guard(fd: i64, path: str) -> *io.Guard {
+    io.guard(fn() { shut_down(fd) }, fn() {
         sys.close_fd(fd)
         if path.len > 0 && !abstract_path(path) {
             sys.unlink(path) or {}
@@ -280,8 +266,7 @@ fn open_listener(mut p: sys.Fd, backlog: i64, path: str) -> Listener ! io.Error 
     sys.listen(p.handle.fd, backlog)?
     let addr = local(p.handle.fd)?
     let fd = sys.detach(mut p).fd
-    let closing = new(Watch { done: false, fired: false })
-    Listener { handle: ListenerHandle { fd, addr, closing, guard: listener_guard(fd, closing, path) } }
+    Listener { handle: ListenerHandle { fd, addr, guard: listener_guard(fd, path) } }
 }
 
 /// Accepts the next connection on `l`.
@@ -300,13 +285,13 @@ pub fn accept_handle(h: ListenerHandle) -> ConnHandle ! io.Error {
     for {
         let accepted = sys.accept(h.fd) catch {
             WouldBlock => {
-                sys.wait_socket(h.fd, false)
-                if h.closing.done {
+                sys.wait_socket_until(h.fd, false, fn() { io.retired(h.guard) })
+                if io.retired(h.guard) {
                     fail NotConnected
                 }
                 continue
             }
-            e => fail e
+            e => fail if io.retired(h.guard) { NotConnected } else { e }
         }
         let remote = from_sockaddr(accepted.address, accepted.address.len)
         return conn(accepted.fd, remote)
@@ -339,8 +324,7 @@ pub fn inherit_listener(fd: i64) -> Listener ! io.Error {
             fail e
         }
     }
-    let closing = new(Watch { done: false, fired: false })
-    Listener { handle: ListenerHandle { fd: taken, addr, closing, guard: listener_guard(taken, closing, "") } }
+    Listener { handle: ListenerHandle { fd: taken, addr, guard: listener_guard(taken, "") } }
 }
 
 fn inherited_addr(fd: i64) -> Addr ! io.Error {
@@ -432,7 +416,7 @@ pub fn connect_through(a: Addr, device: str, millis: i64) -> Conn ! io.Error {
     let sa = sockaddr(a)
     let complete = start_connect(fd, sa, is_unix(a), millis)?
     if !complete {
-        wait(fd, true, millis, fn() { stop_guarded(handle.guard, handle.fd, handle.out) }) or fail TimedOut
+        wait(handle.guard, fd, true, millis, fn() { stop_guarded(handle.guard, handle.fd, handle.out) }) or fail TimedOut
         sys.finish_connect(fd)?
     }
     c
@@ -486,7 +470,7 @@ pub fn read(c: Conn, buf: u8[]) -> i64 ! io.Error {
 /// Parks the green thread until data arrives. If the read timeout elapses first, the call shuts the connection down and fails with `TimedOut`. Fails with `NotConnected` after the connection is closed, including while the call is waiting.
 pub fn read_on(h: ConnHandle, buf: u8[]) -> i64 ! io.Error {
     using lease = io.enter(h.guard)?
-    retry(h.fd, false, h.timeouts.read, fn() { stop_guarded(h.guard, h.fd, h.out) }, fn() -> i64 ! io.Error { sys.recv(h.fd, buf)? })
+    retry(h.guard, h.fd, false, h.timeouts.read, fn() { stop_guarded(h.guard, h.fd, h.out) }, fn() -> i64 ! io.Error { sys.recv(h.fd, buf)? })
 }
 
 /// Writes a prefix of `data` to `c` and returns how many bytes were written, which can be fewer than `data.len`.
@@ -501,7 +485,7 @@ pub fn write(c: Conn, data: u8[]) -> i64 ! io.Error {
 /// Parks the green thread while the send buffer is full. If the write timeout elapses first, the call shuts the connection down and fails with `TimedOut`. A peer that has closed the connection gives `BrokenPipe` or `Reset` and never raises `SIGPIPE`. Fails with `NotConnected` after the connection is closed.
 pub fn write_on(h: ConnHandle, data: u8[]) -> i64 ! io.Error {
     using lease = io.enter(h.guard)?
-    retry(h.out, true, h.timeouts.write, fn() { stop_guarded(h.guard, h.fd, h.out) }, fn() -> i64 ! io.Error { sys.send(h.out, data)? })
+    retry(h.guard, h.out, true, h.timeouts.write, fn() { stop_guarded(h.guard, h.fd, h.out) }, fn() -> i64 ! io.Error { sys.send(h.out, data)? })
 }
 
 /// Writes all of `data` to `c`.
@@ -675,7 +659,7 @@ pub fn send_to(s: Socket, data: u8[], to: Addr) -> i64 ! io.Error {
 pub fn send_to_on(h: SocketHandle, data: u8[], to: Addr) -> i64 ! io.Error {
     using lease = io.enter(h.guard)?
     let sa = sockaddr(to)
-    retry(h.out, true, h.timeouts.write, fn() { stop_guarded(h.guard, h.fd, h.out) }, fn() -> i64 ! io.Error { sys.send_to(h.out, data, sa)? })
+    retry(h.guard, h.out, true, h.timeouts.write, fn() { stop_guarded(h.guard, h.fd, h.out) }, fn() -> i64 ! io.Error { sys.send_to(h.out, data, sa)? })
 }
 
 /// Receives one datagram into `buf` and returns its length and sender.
@@ -693,7 +677,7 @@ pub fn receive_from_on(h: SocketHandle, buf: u8[]) -> Packet ! io.Error {
     for {
         let received = sys.recv_from(h.fd, buf) catch {
             WouldBlock => {
-                wait(h.fd, false, h.timeouts.read, fn() { stop_guarded(h.guard, h.fd, h.out) })?
+                wait(h.guard, h.fd, false, h.timeouts.read, fn() { stop_guarded(h.guard, h.fd, h.out) })?
                 ensure_open(h.guard)?
                 continue
             }
@@ -731,7 +715,7 @@ pub fn send_to_with_fd(s: Socket, data: u8[], to: Addr, descriptor: i64) -> i64 
 pub fn send_to_with_fd_on(h: SocketHandle, data: u8[], to: Addr, descriptor: i64) -> i64 ! io.Error {
     using lease = io.enter(h.guard)?
     let sa = sockaddr(to)
-    retry(h.out, true, h.timeouts.write, fn() { stop_guarded(h.guard, h.fd, h.out) }, fn() -> i64 ! io.Error { sys.send_to_with_fd(h.out, data, sa, descriptor)? })
+    retry(h.guard, h.out, true, h.timeouts.write, fn() { stop_guarded(h.guard, h.fd, h.out) }, fn() -> i64 ! io.Error { sys.send_to_with_fd(h.out, data, sa, descriptor)? })
 }
 
 /// Receives one datagram into `buf` and returns its length, sender and the descriptor that came with it.
@@ -749,7 +733,7 @@ pub fn receive_from_with_fd_on(h: SocketHandle, buf: u8[]) -> DescriptorPacket !
     for {
         let received = sys.recv_from_with_fd(h.fd, buf) catch {
             WouldBlock => {
-                wait(h.fd, false, h.timeouts.read, fn() { stop_guarded(h.guard, h.fd, h.out) })?
+                wait(h.guard, h.fd, false, h.timeouts.read, fn() { stop_guarded(h.guard, h.fd, h.out) })?
                 ensure_open(h.guard)?
                 continue
             }
