@@ -1,33 +1,124 @@
+const unlocked = 0
+const locked_alone = 1
+const locked_with_waiters = 2
+const locked_for_waiter = 3
+const lock_tries = 40
+const pause_length = 6
+const losses_allowed = 4
+
+struct Lock {
+    state: i64
+    wake: chan[bool]
+    handed: chan[bool]
+}
+
 /// A mutual exclusion lock shared by its copies.
 ///
-/// A mutex is not reentrant. If the green thread that holds it locks it again, that green thread parks forever. Waiting for a lock parks the green thread. It does not block the OS thread.
+/// A mutex is not reentrant. If the green thread that holds it locks it again, that green thread parks forever. A green thread that finds the mutex locked tries again for about a microsecond and then parks. It does not block the OS thread.
+///
+/// Waiters do not get the mutex in the order they came, because a green thread that is running can lock it before one that has just been woken. When that has happened to a waiter four times, the next `unlock` gives the mutex to a parked waiter.
 pub struct Mutex {
-    slot: chan[bool]
+    lock: *Lock
 }
 
 /// Returns an unlocked `Mutex`.
 pub fn mutex() -> Mutex {
-    Mutex { slot: chan[bool](1) }
+    Mutex { lock: new(Lock { state: unlocked, wake: chan[bool](1), handed: chan[bool](1) }) }
 }
 
 /// Locks `m`. Parks the green thread until it is available.
 pub fn lock(m: Mutex) {
-    m.slot <- true
+    let l = m.lock
+    if !__cas(mut l.state, unlocked, locked_alone) {
+        l.contend()
+    }
+}
+
+/// Tries for a while to lock `l`, then parks until an unlock wakes this green thread or hands it the lock.
+///
+/// Before it parks it raises the state to `locked_with_waiters`, so that the next unlock sends to `wake`, and after `losses_allowed` wakes that found the lock taken, to `locked_for_waiter`, so that the next unlock sends to `handed` and leaves the lock held. A green thread that gets the lock here leaves it in `locked_with_waiters`, because others may still be parked.
+fn contend(l: *Lock) {
+    for _ in 0..lock_tries {
+        pause()
+        if l.state == unlocked && __cas(mut l.state, unlocked, locked_alone) {
+            return
+        }
+    }
+    var losses = 0
+    for !l.take_or_mark(if losses < losses_allowed { locked_with_waiters } else { locked_for_waiter }) {
+        select {
+            <-l.wake => {
+                losses += 1
+            }
+            <-l.handed => {
+                let _ = l.exchange(locked_with_waiters)
+                return
+            }
+        }
+    }
+}
+
+fn pause() {
+    var word = 0
+    for _ in 0..pause_length {
+        let _ = __cas(mut word, 0, 0)
+    }
+}
+
+/// Locks `l` if it is free and returns true. If it is held, raises its state to at least `mark`.
+fn take_or_mark(l: *Lock, mark: i64) -> bool {
+    for {
+        let seen = l.state
+        let next = if seen == unlocked { locked_with_waiters } else if seen < mark { mark } else { seen }
+        if __cas(mut l.state, seen, next) {
+            return seen == unlocked
+        }
+    }
+}
+
+fn exchange(l: *Lock, state: i64) -> i64 {
+    var seen = l.state
+    for !__cas(mut l.state, seen, state) {
+        seen = l.state
+    }
+    seen
 }
 
 /// Locks `m` if it is free, and returns whether it did. It does not park.
 pub fn try_lock(m: Mutex) -> bool {
-    select {
-        m.slot <- true => true
-        else => false
-    }
+    __cas(mut m.lock.state, unlocked, locked_alone)
 }
 
 /// Unlocks `m`.
 ///
-/// `m` must be locked. Unlocking an unlocked mutex is a bug. It parks the green thread until another green thread locks the mutex, then releases that lock.
+/// Panics with `sync: unlock of an unlocked mutex` if `m` is not locked. A green thread may unlock a mutex that another one locked.
 pub fn unlock(m: Mutex) {
-    <-m.slot
+    let l = m.lock
+    if !__cas(mut l.state, locked_alone, unlocked) {
+        l.unlock_contended()
+    }
+}
+
+fn unlock_contended(l: *Lock) {
+    for {
+        let seen = l.state
+        if seen == unlocked {
+            panic("sync: unlock of an unlocked mutex")
+        }
+        if seen == locked_for_waiter {
+            l.handed <- true
+            return
+        }
+        if __cas(mut l.state, seen, unlocked) {
+            if seen == locked_with_waiters {
+                select {
+                    l.wake <- true => {}
+                    else => {}
+                }
+            }
+            return
+        }
+    }
 }
 
 /// Locks `m`, runs `f`, unlocks `m` and returns the result of `f`.
