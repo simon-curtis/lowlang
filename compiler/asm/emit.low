@@ -1,20 +1,90 @@
 import std/io
+import std/math
+import std/slices
 
+/// Writes the bytes of a run of a section's frags, whose first byte is `origin` bytes into the section.
 struct TextEmitter {
     a: *Assembler
     b: *SecBuilder
+    origin: i64 = 0
     out: u8[] = []
     next: i64 = 0
+    fixups: Fixup[] = []
+    branches: i64[] = []
+    /// Whether other emitters write other frags of the section at the same time. An error of such an emitter names no line.
+    shared: bool = false
+    failed: bool = false
 }
 
-fn emit_text(a: *Assembler, b: *SecBuilder) ! Error {
-    var out = io.buffer(b.sec.size)
-    out.truncate(0)
-    let e = new(TextEmitter { a, b, out })
+const frags_per_emitter = 2048
+
+fn emit_text(a: *Assembler, b: *SecBuilder, each: fn(i64, fn(i64))) ! Error {
+    if b.frags.len > frags_per_emitter && emit_spans(a, b, each) {
+        return
+    }
+    let e = new(TextEmitter { a, b, out: io.buffer(b.sec.size) })
+    e.out.truncate(0)
     for k in 0..b.frags.len {
         emit_frag(e, k)?
     }
     b.sec.data = e.out
+    b.sec.fixups = slices.concat(b.sec.fixups, e.fixups)
+    b.branches = e.branches
+}
+
+/// Emits the frags of `b` in spans through `each`. Returns false and leaves `b` as it was when a span fails, so that emitting the frags in order finds the first error.
+fn emit_spans(a: *Assembler, b: *SecBuilder, each: fn(i64, fn(i64))) -> bool {
+    let count = b.frags.len
+    var spans: *TextEmitter[] = []
+    for start in 0..(count + frags_per_emitter - 1) / frags_per_emitter {
+        let first = b.frags[start * frags_per_emitter]
+        spans.push(new(TextEmitter { a, b, origin: first.addr, next: b.first_fixup(first.start), shared: true }))
+    }
+    let data = io.buffer(b.sec.size)
+    each(spans.len, fn(i: i64) {
+        let e = spans[i]
+        let start = i * frags_per_emitter
+        let stop = math.min(start + frags_per_emitter, count)
+        let end = if stop < count { b.frags[stop].addr } else { b.sec.size }
+        e.out = io.buffer(end - e.origin)
+        e.out.truncate(0)
+        for k in start..stop {
+            emit_frag(e, k) catch {
+                _ => {
+                    e.failed = true
+                    return
+                }
+            }
+        }
+        if e.out.len != end - e.origin {
+            e.failed = true
+            return
+        }
+        let _ = io.copy(data[e.origin..end], e.out)
+        e.out = []
+    })
+    if slices.any(spans, fn(e: *TextEmitter) -> bool { e.failed }) {
+        return false
+    }
+    b.sec.data = data
+    b.sec.fixups = slices.concat(b.sec.fixups, slices.flat_map(spans, fn(e: *TextEmitter) -> Fixup[] { e.fixups }))
+    b.branches = slices.flat_map(spans, fn(e: *TextEmitter) -> i64[] { e.branches })
+    true
+}
+
+/// Returns the index of the first fixup at `at` or after it.
+fn first_fixup(b: *SecBuilder, at: i64) -> i64 {
+    var low = 0
+    var high = b.fixups.len
+    for low < high {
+        let middle = (low + high) / 2
+        if b.fixups[middle].fixup_at() < at {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
 }
 
 fn emit_frag(e: *TextEmitter, k: i64) ! Error {
@@ -25,7 +95,7 @@ fn emit_frag(e: *TextEmitter, k: i64) ! Error {
     if f.kind == Jump {
         chunk_end -= 1
     }
-    let base = e.out.len - f.start
+    let base = e.origin + e.out.len - f.start
     append_bytes(mut e.out, b.sec.data[f.start..chunk_end])
     apply_fixups(e, base, chunk_end)?
     match f.kind {
@@ -90,7 +160,9 @@ fn apply_fixups(e: *TextEmitter, base: i64, end: i64) ! Error {
 
 fn emit_fixup(e: *TextEmitter, f: TextFixup, at: i64) ! Error {
     let a = e.a
-    a.line = f.line
+    if !e.shared {
+        a.line = f.line
+    }
     if f.neg >= 0 {
         let value = difference_value(a, f.sym, f.neg, f.addend)?
         patch(e, at, f.size, value)
@@ -98,9 +170,9 @@ fn emit_fixup(e: *TextEmitter, f: TextFixup, at: i64) ! Error {
         let value = address(a, a.sym_order[f.sym]) + f.addend - at
         patch(e, at, f.size, value)
     } else {
-        relocate(e, at, f.kind, a.sym_order[f.sym], f.addend, a.line)
+        relocate(e, at, f.kind, a.sym_order[f.sym], f.addend, f.line)
         if f.branch {
-            e.b.branches.push(at)
+            e.branches.push(at)
         }
     }
 }
@@ -117,16 +189,17 @@ fn patch(e: *TextEmitter, at: i64, size: i64, value: i64) {
         4 => 4
         _ => 8
     }
+    let start = at - e.origin
     for i in 0..width {
-        if at + i < e.out.len {
-            e.out[at + i] = u8(value >> (8 * i) & 0xFF)
+        if start + i < e.out.len {
+            e.out[start + i] = u8(value >> (8 * i) & 0xFF)
         }
     }
 }
 
 fn relocate(e: *TextEmitter, at: i64, kind: i64, sym: *Sym, addend: i64, line: i64) {
     let fixup = Fixup { offset: at, kind, symbol: sym.name, addend, line }
-    e.b.sec.fixups.push(fixup)
+    e.fixups.push(fixup)
 }
 
 fn emit_jump(e: *TextEmitter, f: *Frag, opcode: u8) ! Error {
@@ -145,7 +218,9 @@ fn emit_jump(e: *TextEmitter, f: *Frag, opcode: u8) ! Error {
 
 fn short_jump(e: *TextEmitter, f: *Frag, opcode: u8, disp: i64) ! Error {
     if disp < -128 || disp > 127 {
-        e.a.line = f.line
+        if !e.shared {
+            e.a.line = f.line
+        }
         fail failure(e.a, "short jump displacement {disp} out of range")
     }
     e.out.push(opcode)
@@ -170,7 +245,7 @@ fn forced_jump(e: *TextEmitter, f: *Frag, opcode: u8) ! Error {
     } else {
         e.out.push(u8(op_jmp_near))
     }
-    let at = e.out.len
+    let at = e.origin + e.out.len
     append_int(mut e.out, 4, 0)
     var kind = pc32
     let sym = e.a.sym_order[f.sym]
