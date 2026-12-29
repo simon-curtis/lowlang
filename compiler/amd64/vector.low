@@ -307,6 +307,9 @@ fn vector(g: *Generator, fr: *Frame, ins: *Instr) {
         }
         VShl => g.vector_shift(fr, ins, l, op, t)
         VShr => g.vector_shift(fr, ins, l, op, t)
+        VWiden => g.widen_vector(fr, ins, l, types.must(v.from))
+        VNarrow => g.narrow_vector(fr, ins, l, types.must(v.from))
+        VSum => g.sum_vector(fr, ins, l, types.elem_of(types.must(v.from)))
         _ => {
             if fr.fused[ins] ?? false {
                 g.fused_compare(fr, ins, l, op)
@@ -327,6 +330,80 @@ fn vector(g: *Generator, fr: *Frame, ins: *Instr) {
             g.vector_result(fr, ins, l, 0)
         }
     }
+}
+
+fn widening(from: *types.Type, bits: i64) -> str {
+    let sign = if from.signed { "sx" } else { "zx" }
+    "vpmov{sign}{lane_letter(from.bits)}{lane_letter(bits)}"
+}
+
+fn lane_letter(bits: i64) -> str {
+    match bits {
+        16 => "w"
+        32 => "d"
+        64 => "q"
+        _ => "b"
+    }
+}
+
+/// Reads narrower lanes from memory. Only the versions with VEX instructions hold this operation.
+fn widen_vector(g: *Generator, fr: *Frame, ins: *Instr, l: Lanes, from: *types.Type) {
+    let bits = types.elem_of(l.t).bits
+    let held = ins.args[0].vector_register()
+    let target = if held >= 0 { held } else { 0 }
+    let read = l.bytes * math.max(from.bits, 8) / bits
+    let width = match read {
+        16 => "xmmword"
+        8 => "qword"
+        _ => "dword"
+    }
+    g.emit("{widening(from, bits)} ymm{target}, {width} ptr {g.vector_address(fr, ins, 1).at_offset(0)}")
+    if held < 0 {
+        g.store_vector(l, 0, g.vector_address(fr, ins, 0))
+    }
+}
+
+/// Writes the low part of each lane to memory. Every lane is a value of the narrower type.
+fn narrow_vector(g: *Generator, fr: *Frame, ins: *Instr, l: Lanes, to: *types.Type) {
+    let source = g.mask_source_at(fr, ins, 1, l)
+    let bits = types.elem_of(l.t).bits
+    g.emit("vextracti128 xmm6, ymm{source}, 1")
+    match bits {
+        16 => g.emit("vpackuswb xmm6, xmm{source}, xmm6")
+        32 => g.emit("vpackusdw xmm6, xmm{source}, xmm6")
+        _ => g.emit("vshufps xmm6, xmm{source}, xmm6, 136")
+    }
+    if bits == 32 && to.bits <= 8 {
+        g.emit("vpackuswb xmm6, xmm6, xmm6")
+        g.emit("vmovq rax, xmm6")
+        g.emit("mov qword ptr {g.vector_address(fr, ins, 0).at_offset(0)}, rax")
+        return
+    }
+    g.emit("vmovdqu xmmword ptr {g.vector_address(fr, ins, 0).at_offset(0)}, xmm6")
+}
+
+/// Adds neighbouring lanes until each is 64 bits wide.
+fn sum_vector(g: *Generator, fr: *Frame, ins: *Instr, l: Lanes, from: *types.Type) {
+    let source = g.mask_source_at(fr, ins, 1, l)
+    match from.bits {
+        8 => {
+            g.emit("vpxor xmm6, xmm6, xmm6")
+            g.emit("vpsadbw ymm0, ymm{source}, ymm6")
+        }
+        16 => {
+            g.sum_halves("vpmovzxwd", "vpaddd", source)
+            g.sum_halves("vpmovzxdq", "vpaddq", 0)
+        }
+        _ => g.sum_halves(widening(from, 64), "vpaddq", source)
+    }
+    g.vector_result(fr, ins, l, 0)
+}
+
+fn sum_halves(g: *Generator, widen: str, add: str, source: i64) {
+    g.emit("vextracti128 xmm6, ymm{source}, 1")
+    g.emit("{widen} ymm0, xmm{source}")
+    g.emit("{widen} ymm6, xmm6")
+    g.emit("{add} ymm0, ymm0, ymm6")
 }
 
 fn baseline_shuffle(g: *Generator, fr: *Frame, l: Lanes) {
@@ -854,11 +931,15 @@ fn count_slot(mut uses: [i64: i64], v: *ir.Value) {
 }
 
 fn mask_source(g: *Generator, fr: *Frame, ins: *Instr, l: Lanes) -> i64 {
-    let held = ins.args[0].vector_register()
+    g.mask_source_at(fr, ins, 0, l)
+}
+
+fn mask_source_at(g: *Generator, fr: *Frame, ins: *Instr, k: i64, l: Lanes) -> i64 {
+    let held = ins.args[k].vector_register()
     if held >= 0 {
         return held
     }
-    g.source(fr, ins, 0, l, 0)
+    g.source(fr, ins, k, l, 0)
     0
 }
 
@@ -1160,6 +1241,7 @@ fn direct_mnemonic(op: ir.VectorOp, l: Lanes, at: Tier) -> str {
         VOr => evex_name(l, "por")
         VXor => evex_name(l, "pxor")
         VShuffle => "pshufb"
+        VMulWide => "pmuldq"
         VEq => only_if(!float && !l.zmm(), "pcmpeq{int_suffix(t)}")
         _ => ""
     }

@@ -1,0 +1,601 @@
+import std/slices
+import types
+
+const small_total = 1 << 32
+const total_limit = 1 << 61
+const total_trip = 1 << 28
+const lane_total_limit = 1 << 57
+
+enum TotalKind {
+    Sums
+    Least
+    Most
+    Bits
+}
+
+/// A value the loop gathers over its iterations.
+struct LaneTotal {
+    phi: *Value
+    first: *Value
+    next: *Value
+    kind: TotalKind
+    op: Op = OpAdd
+    other: *Value? = none
+    exact: bool = false
+    small: bool = false
+    type: *types.Type? = none
+    slots: *Value[] = []
+    fresh: *Value[] = []
+}
+
+fn on_chain(v: *Laner, value: *Value) -> bool {
+    value.args.any(fn(a) v.chained[a.id] ?? false)
+}
+
+fn classify_phi(v: *Laner, phi: *Value, first: *Value, next: *Value) {
+    if (next.op == OpAdd || next.op == OpSub) && next.args[0] == phi && word_arithmetic(next.type) && signed_ordering(next.type) && v.in_loop(next) && v.runs_always(next) {
+        match ref_constant(next.args[1]) {
+            some(by) => {
+                if by <= max_affine_factor && by >= -max_affine_factor {
+                    v.steps.push(LaneStep { phi, first, by: if next.op == OpAdd { by } else { -by } })
+                    return
+                }
+            }
+            none => {}
+        }
+    }
+    let total = v.sum_total(phi, first, next) ?? v.picked_total(phi, first, next) ?? v.bits_total(phi, first, next) ?? {
+        v.refuse_loop()
+        return
+    }
+    v.totals.push(total)
+    if !v.only_gathered(total) {
+        v.refuse_loop()
+    }
+}
+
+/// Whether nothing in the loop reads a gathered value but the operations that gather it.
+fn only_gathered(v: *Laner, t: *LaneTotal) -> bool {
+    for b in v.order {
+        for value in b.values {
+            if (v.chained[value.id] ?? false) || t.other == value || value.op == OpOverflow {
+                continue
+            }
+            if v.on_chain(value) {
+                return false
+            }
+        }
+        match b.control {
+            some(c) => {
+                if v.chained[c.id] ?? false {
+                    return false
+                }
+            }
+            none => {}
+        }
+    }
+    true
+}
+
+fn sum_total(v: *Laner, phi: *Value, first: *Value, next: *Value) -> *LaneTotal? {
+    let t = new(LaneTotal { phi, first, next, kind: Sums })
+    var found: [i64: bool] = [phi.id: true]
+    if next == phi || !v.gathers(t, next, mut found) || float_typed(t.type) {
+        return none
+    }
+    for id in found {
+        v.chained[id] = true
+    }
+    t
+}
+
+fn gathers(v: *Laner, t: *LaneTotal, value: *Value, mut found: [i64: bool]) -> bool {
+    if found[value.id] ?? false {
+        return true
+    }
+    if !v.in_loop(value) {
+        return false
+    }
+    if value.op == OpPhi && value.block != v.loop.header {
+        for a in value.args {
+            if !v.gathers(t, a, mut found) {
+                return false
+            }
+        }
+        found[value.id] = true
+        return true
+    }
+    if (value.op != OpAdd && value.op != OpSub) || float_typed(value.type) {
+        return false
+    }
+    let first = v.reaches_total(t, value.args[0])
+    let second = v.reaches_total(t, value.args[1])
+    if first == second || (value.op == OpSub && second) {
+        return false
+    }
+    if !v.gathers(t, value.args[if first { 0 } else { 1 }], mut found) {
+        return false
+    }
+    t.exact = t.exact || exact(value)
+    t.type = value.type
+    found[value.id] = true
+    true
+}
+
+fn reaches_total(v: *Laner, t: *LaneTotal, value: *Value) -> bool {
+    if value == t.phi {
+        return true
+    }
+    if !v.in_loop(value) || (value.op == OpPhi && value.block == v.loop.header) {
+        return false
+    }
+    if value.op == OpPhi || value.op == OpAdd || value.op == OpSub {
+        return value.args.any(fn(a) v.reaches_total(t, a))
+    }
+    false
+}
+
+/// The larger or smaller of the gathered value and another one, chosen by a branch.
+fn picked_total(v: *Laner, phi: *Value, first: *Value, next: *Value) -> *LaneTotal? {
+    if next.op != OpPhi || next.block == v.loop.header || !v.in_loop(next) || !v.runs_always(next) || next.args.len != 2 {
+        return none
+    }
+    let at = slices.index(next.args, phi) ?? return none
+    let x = next.args[1 - at]
+    let edge = picking_edge(next.block, 1 - at) ?? return none
+    let other_edge = picking_edge(next.block, at) ?? return none
+    if edge.from != other_edge.from || edge.taken == other_edge.taken || !(v.always[edge.from.id] ?? false) {
+        return none
+    }
+    let test = control_of(edge.from)
+    if test.args.len != 2 || !is_compare(test.op) || float_typed(test.type) || x == phi {
+        return none
+    }
+    var op = test.op
+    if test.args[0] == phi && test.args[1] == x {
+        op = mirrored(op)
+    } else if test.args[0] != x || test.args[1] != phi {
+        return none
+    }
+    if !edge.taken {
+        op = opposite(op)
+    }
+    let most = op == OpGt || op == OpGe
+    if !most && op != OpLt && op != OpLe {
+        return none
+    }
+    v.chained[phi.id] = true
+    v.chained[next.id] = true
+    new(LaneTotal { phi, first, next, kind: if most { Most } else { Least }, other: test, type: test.type, op: OpGt })
+}
+
+struct PickingEdge {
+    from: *Block
+    taken: bool
+}
+
+fn picking_edge(b: *Block, k: i64) -> PickingEdge? {
+    let p = b.preds[k]
+    if p.kind == If {
+        return if p.succs[0] == p.succs[1] { none } else { some(PickingEdge { from: p, taken: p.succs[0] == b }) }
+    }
+    if p.preds.len != 1 || p.preds[0].kind != If || p.preds[0].succs[0] == p.preds[0].succs[1] {
+        return none
+    }
+    PickingEdge { from: p.preds[0], taken: p.preds[0].succs[0] == p }
+}
+
+fn mirrored(op: Op) -> Op {
+    match op {
+        OpLt => OpGt
+        OpLe => OpGe
+        OpGt => OpLt
+        OpGe => OpLe
+        _ => op
+    }
+}
+
+fn opposite(op: Op) -> Op {
+    match op {
+        OpLt => OpGe
+        OpLe => OpGt
+        OpGt => OpLe
+        OpGe => OpLt
+        _ => op
+    }
+}
+
+fn bits_total(v: *Laner, phi: *Value, first: *Value, next: *Value) -> *LaneTotal? {
+    if next.op != OpAnd && next.op != OpOr && next.op != OpXor {
+        return none
+    }
+    let at = slices.index(next.args, phi) ?? return none
+    if !v.in_loop(next) || !v.runs_always(next) || next.args[1 - at] == phi || !word_arithmetic(next.type) {
+        return none
+    }
+    v.chained[phi.id] = true
+    v.chained[next.id] = true
+    new(LaneTotal { phi, first, next, kind: Bits, op: next.op, other: next.args[1 - at], type: next.type })
+}
+
+fn total_lanes(v: *Laner, t: *LaneTotal) -> *types.Type {
+    if t.kind == Sums && word_arithmetic(t.type) {
+        return v.vector_of(v.u.i64)
+    }
+    if (t.kind == Least || t.kind == Most) && v.compares_signed(t) { v.signed_lanes() } else { v.unsigned_lanes() }
+}
+
+fn compares_signed(v: *Laner, t: *LaneTotal) -> bool {
+    let held = t.type ?? return true
+    held.signed || held.bits < v.width
+}
+
+/// The most one iteration adds to a sum.
+fn added_extent(v: *Laner, t: *LaneTotal, value: *Value) -> Extent {
+    if value == t.phi {
+        return Extent { low: 0, high: 0 }
+    }
+    if value.op == OpPhi {
+        var joined = v.added_extent(t, value.args[0])
+        for a in value.args[1..] {
+            joined = join_extents(joined, v.added_extent(t, a))
+        }
+        return joined
+    }
+    let inner = if v.chained[value.args[0].id] ?? false { 0 } else { 1 }
+    operation_extent(value.op, v.added_extent(t, value.args[inner]), v.extent_in(value.args[1 - inner]))
+}
+
+/// Whether every addition of the sum adds to the value the iteration began with.
+fn adds_once(v: *Laner, t: *LaneTotal, value: *Value) -> bool {
+    if value == t.phi {
+        return true
+    }
+    if value.op == OpPhi {
+        return value.args.all(fn(a) v.adds_once(t, a))
+    }
+    value.args[0] == t.phi || value.args[1] == t.phi
+}
+
+fn open_total(v: *Laner, t: *LaneTotal) {
+    match t.kind {
+        Sums => v.open_sum(t)
+        Bits => {
+            if v.width != 64 {
+                v.refuse_loop()
+            }
+        }
+        _ => {
+            let bits = types.must(t.type ?? v.u.i64).bits
+            if v.width < 32 || bits > v.width {
+                v.refuse_loop()
+            }
+        }
+    }
+    if v.failed {
+        return
+    }
+    for _ in 0..v.unroll {
+        let slot = v.put_slot(v.f.blocks[0], vector_words)
+        let from = match t.kind {
+            Sums => v.put_number(v.pre, 0)
+            Bits => v.put_number(v.pre, if t.op == OpAnd { -1 } else { 0 })
+            _ => v.held_scalar(t.first)
+        }
+        let _ = v.put_vector(v.pre, VSplat, v.total_lanes(t), [slot, from])
+        t.slots.push(slot)
+    }
+}
+
+fn open_sum(v: *Laner, t: *LaneTotal) {
+    if !word_arithmetic(t.type) {
+        if t.exact || types.must(t.type).bits != v.width {
+            v.refuse_loop()
+        }
+        return
+    }
+    let added = v.added_extent(t, t.next)
+    t.small = added.low >= -small_total && added.high <= small_total
+    if v.width < 64 && !(t.small && (v.fits_unsigned(added) || v.fits_signed(added))) {
+        v.refuse_loop()
+        return
+    }
+    if !t.exact {
+        return
+    }
+    if !t.small && (v.width != 64 || !signed_ordering(t.type) || !v.adds_once(t, t.next)) {
+        v.refuse_loop()
+        return
+    }
+    v.require_within(v.held_scalar(t.first), total_limit)
+    if !signed_ordering(t.type) {
+        if added.low < 0 {
+            v.refuse_loop()
+        }
+        v.require_that(v.put_pair(v.pre, OpGe, v.held_scalar(t.first), v.put_number(v.pre, 0)))
+    }
+    v.lower_limit(v.put_pair(v.pre, OpAdd, v.held_scalar(v.start), v.put_number(v.pre, total_trip)))
+}
+
+/// The lanes one copy of the loop's body adds to the sum, or `none` when it adds nothing.
+fn added_lanes(v: *Laner, t: *LaneTotal, value: *Value) -> *Value? {
+    if value == t.phi {
+        return none
+    }
+    let all = v.unsigned_lanes()
+    if value.op == OpPhi {
+        var joined = v.added_lanes(t, value.args[value.args.len - 1])
+        var i = value.args.len - 1
+        for i > 0 {
+            i -= 1
+            let edge = v.edge_mask(value.block.preds[i], value.block) ?? return v.refused_lanes()
+            joined = v.picked_lanes(edge, v.added_lanes(t, value.args[i]), joined)
+        }
+        return joined
+    }
+    let inner = if v.chained[value.args[0].id] ?? false { 0 } else { 1 }
+    let before = v.added_lanes(t, value.args[inner])
+    let lanes = v.lanes_in_chunk(value.args[1 - inner], false)
+    if value.op == OpSub {
+        return v.put_lanes(VSub, all, [before ?? v.splat_number(0, all), lanes])
+    }
+    match before {
+        some(sum) => v.put_lanes(VAdd, all, [sum, lanes])
+        none => lanes
+    }
+}
+
+fn picked_lanes(v: *Laner, mask: *Value, yes: *Value?, no: *Value?) -> *Value? {
+    let all = v.unsigned_lanes()
+    match yes {
+        some(a) => match no {
+            some(b) => v.put_lanes(VSelect, all, [mask, a, b])
+            none => v.put_lanes(VAnd, all, [mask, a])
+        }
+        none => match no {
+            some(b) => v.put_lanes(VAndNot, all, [b, mask])
+            none => none
+        }
+    }
+}
+
+fn gather_total(v: *Laner, t: *LaneTotal) {
+    if v.failed {
+        return
+    }
+    let before = t.slots[v.copy]
+    let lanes = v.total_lanes(t)
+    match t.kind {
+        Sums => {
+            let added = v.added_lanes(t, t.next) ?? v.refused_lanes()
+            var whole = added
+            if v.width < 64 && word_arithmetic(t.type) {
+                whole = v.put_lanes(VSum, v.vector_of(v.u.i64), [added])
+                v.read_from(if v.fits_unsigned(v.added_extent(t, t.next)) { v.unsigned_lanes() } else { v.signed_lanes() })
+            }
+            let fresh = v.put_lanes(VAdd, lanes, [before, whole])
+            t.fresh.push(fresh)
+            if t.exact && !t.small {
+                v.watch_sum(fresh)
+            }
+        }
+        Bits => {
+            t.fresh.push(v.put_lanes(bits_operation(t.op), lanes, [before, v.lanes_in_chunk(t.other ?? t.phi, false)]))
+        }
+        _ => {
+            let x = picked_value(t)
+            t.fresh.push(v.picked_of(t, before, v.lanes_in_chunk(x, false)))
+        }
+    }
+}
+
+fn bits_operation(op: Op) -> VectorOp {
+    match op {
+        OpAnd => VectorOp.VAnd
+        OpOr => VectorOp.VOr
+        _ => VectorOp.VXor
+    }
+}
+
+fn picked_value(t: *LaneTotal) -> *Value {
+    if t.next.args[0] == t.phi { t.next.args[1] } else { t.next.args[0] }
+}
+
+fn picked_of(v: *Laner, t: *LaneTotal, a: *Value, b: *Value) -> *Value {
+    let lanes = v.total_lanes(t)
+    if v.width == 64 {
+        let above = v.put_lanes(VGt, lanes, [a, b])
+        return if t.kind == Most { v.put_lanes(VSelect, lanes, [above, a, b]) } else { v.put_lanes(VSelect, lanes, [above, b, a]) }
+    }
+    v.put_lanes(if t.kind == Most { VectorOp.VMax } else { VectorOp.VMin }, lanes, [a, b])
+}
+
+/// Leaves a chunk to the loop when a lane of the sum passes `lane_total_limit`, long before the whole sum can pass 64 bits.
+fn watch_sum(v: *Laner, sum: *Value) {
+    let all = v.unsigned_lanes()
+    let moved = v.put_lanes(VAdd, all, [sum, v.splat_number(lane_total_limit, all)])
+    match v.watched {
+        some(before) => { let _ = v.put_vector(v.body, VOr, all, [before, before, moved]) }
+        none => { v.watched = moved }
+    }
+}
+
+fn settle_watched(v: *Laner) {
+    let sums = v.watched ?? return
+    let all = v.unsigned_lanes()
+    let held = v.put_lanes(VAnd, all, [sums, v.splat_number(-(2 * lane_total_limit), all)])
+    let passed = v.put_lanes(VNe, all, [held, v.splat_number(0, all)])
+    match v.refused {
+        some(slot) => { let _ = v.put_vector(v.body, VOr, all, [slot, slot, passed]) }
+        none => { v.refused = passed }
+    }
+}
+
+fn commit_total(v: *Laner, t: *LaneTotal) {
+    for i, slot in t.slots {
+        let _ = v.put_vector(v.body, VCopy, v.total_lanes(t), [slot, t.fresh[i]])
+    }
+}
+
+/// Folds the lanes of a total into one word after the chunks, and returns the block the helper goes on in.
+fn finish_total(v: *Laner, t: *LaneTotal, at: i64, done: *Block) -> *Block {
+    v.body = done
+    var lanes = t.slots[0]
+    if v.unroll > 1 {
+        lanes = match t.kind {
+            Sums => v.put_lanes(VAdd, v.total_lanes(t), [lanes, t.slots[1]])
+            Bits => v.put_lanes(bits_operation(t.op), v.total_lanes(t), [lanes, t.slots[1]])
+            _ => v.picked_of(t, lanes, t.slots[1])
+        }
+    }
+    let shape = v.total_lanes(t)
+    let elem = types.elem_of(shape)
+    let spilled = v.put_slot(v.f.blocks[0], vector_words)
+    let _ = v.put_vector(v.body, VCopy, shape, [spilled, lanes])
+    var whole = v.held_scalar(t.first)
+    for k in 0..shape.lanes {
+        let lane = v.put_value(v.body, OpLoad, [spilled])
+        lane.aux = k * elem.bits / 8
+        lane.scalar = true
+        if elem.bits < 64 {
+            lane.type = elem
+        }
+        match t.kind {
+            Sums => { whole = v.joined_scalar(OpAdd, t, whole, lane) }
+            Bits => { whole = v.joined_scalar(t.op, t, whole, lane) }
+            _ => { whole = v.picked_scalar(t, elem, whole, lane) }
+        }
+    }
+    let stored = v.put_value(v.body, OpStore, [v.out, whole])
+    stored.aux = 8 * at
+    v.body
+}
+
+fn joined_scalar(v: *Laner, op: Op, t: *LaneTotal, a: *Value, b: *Value) -> *Value {
+    let made = v.put_pair(v.body, op, a, b)
+    made.type = if word_arithmetic(t.type) { v.u.i64 } else { t.type }
+    made.scalar = true
+    made
+}
+
+fn picked_scalar(v: *Laner, t: *LaneTotal, elem: *types.Type, a: *Value, b: *Value) -> *Value {
+    let from = v.body
+    let taken = new_block(v.f)
+    let next = new_block(v.f)
+    let test = v.put_pair(from, if t.kind == Most { OpGt } else { OpLt }, b, a)
+    test.type = elem
+    branch_block(from, test, taken, next)
+    link_blocks(taken, next)
+    let joined = new_value(v.f, next, OpPhi, [a, b])
+    joined.scalar = true
+    next.values.push(joined)
+    v.body = next
+    joined
+}
+
+/// Calls the helper before the loop when the loop runs long enough, and starts the loop where the helper stopped.
+fn call_helper(v: *Laner, f: *Func, pre: *Block, helper: *Func) {
+    let header = v.loop.header
+    let edge = slices.index(header.preds, pre) ?? panic("preheader is not a predecessor")
+    let maker = new(HelperCall { f, u: v.u, at: pre })
+    let runs = new_block(f)
+    let next = new_block(f)
+    pre.succs = []
+    match maker.outside(v.loop, v.limit_source) {
+        some(limit) => {
+            let count = maker.made(pre, OpSub, [limit, v.start])
+            let enough = maker.made(pre, OpGe, [count, maker.number(pre, min_lane_trip)])
+            enough.type = v.u.i64
+            branch_block(pre, enough, runs, next)
+        }
+        none => {
+            pre.kind = Plain
+            link_blocks(pre, runs)
+        }
+    }
+    link_blocks(runs, next)
+    next.succs = [header]
+    header.preds[edge] = next
+    let out = maker.made(runs, OpSlot, [])
+    out.aux = f.slots.len
+    f.slots.push(if v.totals.len > 0 { v.totals.len } else { 1 })
+    for i, t in v.totals {
+        let stored = maker.made(runs, OpStore, [out, t.first])
+        stored.aux = 8 * i
+    }
+    let call = maker.made(runs, OpCall, slices.concat(v.params, [out]))
+    call.target = helper
+    let stopped = maker.made(runs, OpResult, [call])
+    let guarded = next.preds.len == 2
+    maker.start_loop_at(next, v.counter, edge, stopped, guarded)
+    for s in v.steps {
+        let gone = maker.made(runs, OpSub, [stopped, v.start])
+        let moved = maker.made(runs, OpMul, [gone, maker.number(runs, s.by)])
+        maker.start_loop_at(next, s.phi, edge, maker.made(runs, OpAdd, [s.first, moved]), guarded)
+    }
+    for i, t in v.totals {
+        let gathered = maker.made(runs, OpLoad, [out])
+        gathered.aux = 8 * i
+        maker.start_loop_at(next, t.phi, edge, gathered, guarded)
+    }
+}
+
+struct HelperCall {
+    f: *Func
+    u: *types.Universe
+    at: *Block
+}
+
+fn made(h: *HelperCall, b: *Block, op: Op, args: *Value[]) -> *Value {
+    let value = new_value(h.f, b, op, args)
+    value.scalar = op != OpCall && op != OpSlot
+    b.values.push(value)
+    value
+}
+
+fn number(h: *HelperCall, b: *Block, n: i64) -> *Value {
+    let c = h.made(b, OpConst, [])
+    c.aux = n
+    c
+}
+
+/// `value` as the block before the loop can compute it, when only the loop's header defines it.
+fn outside(h: *HelperCall, l: *Loop, value: *Value) -> *Value? {
+    if value.op == OpConst {
+        return h.number(h.at, value.aux)
+    }
+    if !(l.body[value.block] ?? false) {
+        return value
+    }
+    if value.block != l.header || (value.op != OpLoad && !cse_op(value.op)) {
+        return none
+    }
+    var args: *Value[] = []
+    for a in value.args {
+        let arg = h.outside(l, a) ?? return none
+        args.push(arg)
+    }
+    let copy = h.made(h.at, value.op, args)
+    copy.aux = value.aux
+    copy.type = value.type
+    copy.from = value.from
+    copy.mem = value.mem & ~mem_exact
+    copy.scalar = value.scalar
+    copy
+}
+
+fn start_loop_at(h: *HelperCall, next: *Block, phi: *Value, edge: i64, reached: *Value, guarded: bool) {
+    let first = phi.args[edge]
+    if !guarded {
+        phi.args[edge] = reached
+        return
+    }
+    let joined = new_value(h.f, next, OpPhi, [])
+    for p in next.preds {
+        joined.args.push(if p == h.at { first } else { reached })
+    }
+    joined.scalar = first.scalar && reached.scalar
+    joined.float_bits = first.float_bits
+    next.values.push(joined)
+    phi.args[edge] = joined
+}
