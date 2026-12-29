@@ -1,0 +1,766 @@
+import std/slices
+import types
+import wrapping
+
+const vector_words = helper_bytes / 8
+
+fn put_vector(v: *Laner, b: *Block, op: VectorOp, t: *types.Type, args: *Value[]) -> *Value {
+    let made = v.put_value(b, OpVector, args)
+    made.aux = op.index
+    made.type = t
+    made
+}
+
+/// The slot that holds the result of a vector operation in the chunk being written.
+fn put_lanes(v: *Laner, op: VectorOp, t: *types.Type, args: *Value[]) -> *Value {
+    let slot = v.put_slot(v.f.blocks[0], vector_words)
+    var operands: *Value[] = [slot]
+    for a in args {
+        operands.push(a)
+    }
+    let _ = v.put_vector(v.body, op, t, operands)
+    v.operations += 1
+    slot
+}
+
+fn splat_number(v: *Laner, n: i64, t: *types.Type) -> *Value {
+    match v.constants[n] {
+        some(slot) => return slot
+        none => {}
+    }
+    let slot = v.put_slot(v.f.blocks[0], vector_words)
+    let _ = v.put_vector(v.pre, VSplat, t, [slot, v.put_number(v.pre, n)])
+    v.constants[n] = slot
+    slot
+}
+
+fn splat_scalar(v: *Laner, value: *Value) -> *Value {
+    if value.op == OpConst {
+        return v.splat_number(value.aux, v.unsigned_lanes())
+    }
+    match v.splats[value.id] {
+        some(slot) => return slot
+        none => {}
+    }
+    let slot = v.put_slot(v.f.blocks[0], vector_words)
+    let _ = v.put_vector(v.pre, VSplat, v.unsigned_lanes(), [slot, v.held_scalar(value)])
+    v.splats[value.id] = slot
+    slot
+}
+
+fn extent_in(v: *Laner, value: *Value) -> Extent {
+    match v.extents[value.id] {
+        some(known) => return known
+        none => {}
+    }
+    v.extents[value.id] = extent_of_type(value.type)
+    let found = v.find_extent(value)
+    v.extents[value.id] = found
+    found
+}
+
+fn find_extent(v: *Laner, value: *Value) -> Extent {
+    if value.op == OpConst {
+        return Extent { low: value.aux, high: value.aux }
+    }
+    let whole = extent_of_type(value.type)
+    if is_compare(value.op) || value.op == OpNot {
+        return Extent { low: 0, high: 1 }
+    }
+    if value == v.counter {
+        return Extent { low: 0, high: index_limit }
+    }
+    if float_typed(value.type) {
+        return Extent {}
+    }
+    if value.op == OpPhi && value.block != v.loop.header && v.in_loop(value) {
+        var joined = v.extent_in(value.args[0])
+        for a in value.args[1..] {
+            joined = join_extents(joined, v.extent_in(a))
+        }
+        return joined
+    }
+    if value.op == OpConvert {
+        let from = v.extent_in(value.args[0])
+        if float_typed(value.from) {
+            return whole
+        }
+        if holds_extent(whole, from) || exact(value) {
+            return clip_extent(from, whole)
+        }
+        return whole
+    }
+    if value.args.len != 2 {
+        return whole
+    }
+    let first = v.extent_in(value.args[0])
+    var found = Extent {}
+    if value.op == OpShl || value.op == OpShr {
+        match ref_constant(value.args[1]) {
+            some(count) => { found = shift_extent(value.op, value.type, first, count) }
+            none => return whole
+        }
+    } else {
+        found = operation_extent(value.op, first, v.extent_in(value.args[1]))
+    }
+    if holds_extent(whole, found) {
+        return found
+    }
+    if exact(value) && value.op != OpShl { clip_extent(found, whole) } else { whole }
+}
+
+fn fits_signed(v: *Laner, e: Extent) -> bool {
+    v.width == 64 || (v.width == 32 && word_extent(e))
+}
+
+fn fits_unsigned(v: *Laner, e: Extent) -> bool {
+    e.low >= 0 && (v.width == 64 || e.high < 1 << v.width)
+}
+
+fn fits_lanes(v: *Laner, value: *Value) -> bool {
+    let e = v.extent_in(value)
+    v.fits_signed(e) || v.fits_unsigned(e)
+}
+
+fn refused_lanes(v: *Laner) -> *Value {
+    v.refuse_loop()
+    v.splat_number(0, v.unsigned_lanes())
+}
+
+/// The lanes of `value`, one for each iteration of the chunk. `float` says that the lanes hold bits of a float.
+fn lanes_in_chunk(v: *Laner, value: *Value, float: bool) -> *Value {
+    if v.failed {
+        return v.refused_lanes()
+    }
+    match v.lanes[value.id] {
+        some(slot) => return slot
+        none => {}
+    }
+    if !float && !v.fits_lanes(value) {
+        return v.refused_lanes()
+    }
+    let slot = v.find_lanes(value, float)
+    v.lanes[value.id] = slot
+    slot
+}
+
+fn find_lanes(v: *Laner, value: *Value, float: bool) -> *Value {
+    if v.unchanging(value) {
+        return v.splat_scalar(value)
+    }
+    if v.chained[value.id] ?? false {
+        return v.refused_lanes()
+    }
+    match v.affine_of(value) {
+        some(form) => return v.counting_lanes(value, form)
+        none => {}
+    }
+    if value.op == OpLoad {
+        return v.loaded_lanes(value)
+    }
+    if value.op == OpPhi {
+        return v.joined_lanes(value, float)
+    }
+    if is_compare(value.op) || value.op == OpNot || joins_truths(value) {
+        let one = v.splat_number(1, v.unsigned_lanes())
+        return v.put_lanes(VAnd, v.unsigned_lanes(), [v.mask_in_chunk(value), one])
+    }
+    if float_typed(value.type) {
+        return v.float_result(value)
+    }
+    v.integer_result(value)
+}
+
+fn joins_truths(value: *Value) -> bool {
+    let t = value.type ?? return false
+    t.kind == BoolKind && (value.op == OpAnd || value.op == OpOr)
+}
+
+fn counting_lanes(v: *Laner, value: *Value, form: Affine) -> *Value {
+    if v.width != 64 {
+        return v.refused_lanes()
+    }
+    for c in v.counters {
+        if c.value == value {
+            return v.counted_ahead(c)
+        }
+    }
+    let slot = v.put_slot(v.f.blocks[0], vector_words)
+    let first = v.origin_of(form)
+    for k in 0..vector_words {
+        let lane = v.put_pair(v.pre, OpAdd, first, v.put_number(v.pre, k * form.scale))
+        lane.scalar = true
+        let stored = v.put_value(v.pre, OpStore, [slot, lane])
+        stored.aux = 8 * k
+    }
+    let c = LaneCounter { value, slot, by: form.scale }
+    v.counters.push(c)
+    v.counted_ahead(c)
+}
+
+fn counted_ahead(v: *Laner, c: LaneCounter) -> *Value {
+    if v.copy == 0 {
+        return c.slot
+    }
+    v.put_lanes(VAdd, v.signed_lanes(), [c.slot, v.splat_number(c.by * v.copy * v.lane_count(), v.signed_lanes())])
+}
+
+/// The address `form + offset` of the first lane of the chunk's current copy.
+fn chunk_address(v: *Laner, address: *Value, offset: i64) -> *Value? {
+    let form = v.affine_of(address) ?? return none
+    let base = v.address_base(form)
+    let bytes = form.scale
+    let count = trailing_zero_count(bytes)
+    let run = v.put_pair(v.body, OpShl, v.at, v.put_number(v.body, count))
+    run.scalar = true
+    let moved = v.put_pair(v.body, OpAdd, run, v.loop_offset(address, form))
+    moved.scalar = true
+    let first = v.put_pair(v.body, OpAdd, base, moved)
+    let ahead = offset + v.copy * v.lane_count() * bytes
+    v.put_pair(v.body, OpAdd, first, v.put_number(v.body, ahead))
+}
+
+fn trailing_zero_count(n: i64) -> i64 {
+    var count = 0
+    for n >> count & 1 == 0 {
+        count += 1
+    }
+    count
+}
+
+fn is_base(t: AffineTerm) -> bool {
+    t.factor == 1 && !t.value.scalar
+}
+
+/// The one term of `form` that is a pointer. The helper adds it in the loop, so it stays live there.
+fn address_base(v: *Laner, form: Affine) -> *Value {
+    var found: *Value? = none
+    for t in form.terms {
+        if is_base(t) {
+            if found != none {
+                v.refuse_loop()
+            }
+            found = v.held_scalar(t.value)
+        }
+    }
+    found ?? {
+        v.refuse_loop()
+        v.at
+    }
+}
+
+fn loop_offset(v: *Laner, address: *Value, form: Affine) -> *Value {
+    match v.origins[address.id] {
+        some(known) => return known
+        none => {}
+    }
+    var terms: AffineTerm[] = []
+    for t in form.terms {
+        if !is_base(t) {
+            terms.push(t)
+        }
+    }
+    let sum = v.origin_of(Affine { terms, offset: form.offset })
+    sum.scalar = true
+    v.origins[address.id] = sum
+    sum
+}
+
+fn note_access(v: *Laner, value: *Value, stores: bool) -> bool {
+    let form = v.affine_of(value.args[0]) ?? return false
+    let bytes = access_bytes(value)
+    if form.scale != bytes || !plain_load(value) {
+        return false
+    }
+    if v.copy == 0 {
+        let moved = Affine { scale: form.scale, terms: form.terms, offset: form.offset + value.aux }
+        v.accesses.push(LaneAccess { form: moved, bytes, stride: bytes, stores, order: v.position[value.id] ?? 0 })
+    }
+    true
+}
+
+fn loaded_lanes(v: *Laner, value: *Value) -> *Value {
+    let bits = 8 * access_bytes(value)
+    if bits > v.width || (value.type == none && !value.scalar) || !v.note_access(value, false) {
+        return v.refused_lanes()
+    }
+    if !v.runs_always(value) {
+        v.guarded_loads = true
+    }
+    let address = v.chunk_address(value.args[0], value.aux) ?? return v.refused_lanes()
+    if bits == v.width {
+        return v.put_lanes(VCopy, v.unsigned_lanes(), [address])
+    }
+    if float_typed(value.type) {
+        return v.refused_lanes()
+    }
+    let slot = v.put_lanes(VWiden, v.unsigned_lanes(), [address])
+    v.read_from(value.type)
+    slot
+}
+
+/// Records the other type of the vector operation written last.
+fn read_from(v: *Laner, t: *types.Type?) {
+    let made = v.body.values[v.body.values.len - 1]
+    made.from = t
+}
+
+fn float_result(v: *Laner, value: *Value) -> *Value {
+    if float_width(value.type) != v.width {
+        return v.refused_lanes()
+    }
+    let op = match value.op {
+        OpAdd => VectorOp.VAdd
+        OpSub => VectorOp.VSub
+        OpMul => VectorOp.VMul
+        OpDiv => VectorOp.VDiv
+        OpNeg => VectorOp.VNeg
+        _ => return v.refused_lanes()
+    }
+    var args: *Value[] = []
+    for a in value.args {
+        args.push(v.lanes_in_chunk(a, true))
+    }
+    v.put_lanes(op, v.float_lanes(), args)
+}
+
+fn integer_result(v: *Laner, value: *Value) -> *Value {
+    let t = value.type
+    if value.op == OpConvert {
+        if float_typed(value.from) {
+            return v.refused_lanes()
+        }
+        let source = v.lanes_in_chunk(value.args[0], false)
+        return v.wrapped_lanes(value, source, holds_extent(extent_of_type(t), v.extent_in(value.args[0])))
+    }
+    let first = v.lanes_in_chunk(value.args[0], false)
+    let lanes = v.unsigned_lanes()
+    match value.op {
+        OpCompl => return v.wrapped_lanes(value, v.put_lanes(VNot, lanes, [first]), signed_ordering(t))
+        OpNeg => {
+            let zero = v.splat_number(0, lanes)
+            return v.wrapped_lanes(value, v.put_lanes(VSub, lanes, [zero, first]), false)
+        }
+        OpShl => return v.wrapped_lanes(value, v.put_lanes(VShl, lanes, [first, v.shift_count(value)]), v.exact_extent(value))
+        OpShr => return v.shifted_right(value, first)
+        _ => {}
+    }
+    let op = match value.op {
+        OpAdd => VectorOp.VAdd
+        OpSub => VectorOp.VSub
+        OpAnd => VectorOp.VAnd
+        OpOr => VectorOp.VOr
+        OpXor => VectorOp.VXor
+        OpMul => return v.multiplied(value, first)
+        _ => return v.refused_lanes()
+    }
+    let second = v.lanes_in_chunk(value.args[1], false)
+    let bitwise = op == VAnd || op == VOr || op == VXor
+    v.wrapped_lanes(value, v.put_lanes(op, lanes, [first, second]), bitwise || v.exact_extent(value))
+}
+
+fn shift_count(v: *Laner, value: *Value) -> *Value {
+    if v.width == 8 || !v.unchanging(value.args[1]) {
+        v.refuse_loop()
+    }
+    v.held_scalar(value.args[1])
+}
+
+/// Whether the result of `value` before it is cut to its type already is a value of that type.
+fn exact_extent(v: *Laner, value: *Value) -> bool {
+    if exact(value) && value.op != OpShl {
+        return true
+    }
+    let first = v.extent_in(value.args[0])
+    let found = match ref_constant(value.args[1]) {
+        some(count) => {
+            if value.op == OpShl {
+                shift_extent(value.op, value.type, first, count)
+            } else {
+                operation_extent(value.op, first, v.extent_in(value.args[1]))
+            }
+        }
+        none => if value.op == OpShl { Extent {} } else { operation_extent(value.op, first, v.extent_in(value.args[1])) }
+    }
+    holds_extent(extent_of_type(value.type), found)
+}
+
+/// Cuts lanes that are wider than the value's type to that type.
+fn wrapped_lanes(v: *Laner, value: *Value, lanes: *Value, settled: bool) -> *Value {
+    let t = value.type ?? return if v.width == 64 || settled { lanes } else { v.refused_lanes() }
+    if settled || t.bits == v.width {
+        return lanes
+    }
+    if t.signed || t.bits > v.width || t.bits == 0 {
+        return v.refused_lanes()
+    }
+    let kept = v.splat_number((1 << t.bits) - 1, v.unsigned_lanes())
+    v.put_lanes(VAnd, v.unsigned_lanes(), [lanes, kept])
+}
+
+fn shifted_right(v: *Laner, value: *Value, first: *Value) -> *Value {
+    let count = v.shift_count(value)
+    let clear = v.extent_in(value.args[0]).low >= 0
+    let bits = if word_arithmetic(value.type) { 64 } else { types.must(value.type).bits }
+    if !clear && !signed_ordering(value.type) && bits > v.width {
+        return v.refused_lanes()
+    }
+    if clear || !signed_ordering(value.type) {
+        return v.put_lanes(VShr, v.unsigned_lanes(), [first, count])
+    }
+    if v.width == 32 && value.type != none {
+        return v.put_lanes(VShr, v.signed_lanes(), [first, count])
+    }
+    let by = ref_constant(value.args[1]) ?? return v.refused_lanes()
+    if v.width != 64 || value.type == none || by < 1 || by > 63 {
+        return v.refused_lanes()
+    }
+    if by == 63 {
+        return v.put_lanes(VGt, v.signed_lanes(), [v.splat_number(0, v.unsigned_lanes()), first])
+    }
+    let top = v.splat_number(wrapping.min_i64, v.unsigned_lanes())
+    let raised = v.put_lanes(VXor, v.unsigned_lanes(), [first, top])
+    let moved = v.put_lanes(VShr, v.unsigned_lanes(), [raised, count])
+    v.put_lanes(VSub, v.unsigned_lanes(), [moved, v.splat_number(1 << (63 - by), v.unsigned_lanes())])
+}
+
+fn multiplied(v: *Laner, value: *Value, first: *Value) -> *Value {
+    let second = v.lanes_in_chunk(value.args[1], false)
+    if v.width == 8 {
+        return v.refused_lanes()
+    }
+    if v.width != 64 {
+        return v.wrapped_lanes(value, v.put_lanes(VMul, v.unsigned_lanes(), [first, second]), v.exact_extent(value))
+    }
+    let t = value.type
+    if !word_arithmetic(t) {
+        if !word_extent(v.extent_in(value.args[0])) || !word_extent(v.extent_in(value.args[1])) {
+            return v.refused_lanes()
+        }
+        return v.wrapped_lanes(value, v.put_lanes(VMulWide, v.signed_lanes(), [first, second]), v.exact_extent(value))
+    }
+    v.require_words(value, value.args[0], first)
+    v.require_words(value, value.args[1], second)
+    v.put_lanes(VMulWide, v.signed_lanes(), [first, second])
+}
+
+/// Leaves a chunk to the loop when a lane does not fit the 32 bits a wide multiplication reads.
+fn require_words(v: *Laner, value: *Value, factor: *Value, lanes: *Value) {
+    if word_extent(v.extent_in(factor)) {
+        return
+    }
+    if !signed_ordering(value.type) {
+        v.refuse_loop()
+        return
+    }
+    let moved = v.put_lanes(VAdd, v.unsigned_lanes(), [lanes, v.splat_number(1 << 31, v.unsigned_lanes())])
+    v.refuse_bits(value, moved, wrapping.negate(1 << 32))
+}
+
+/// Leaves a chunk to the loop when a lane of `lanes` has one of `bits`, in the iterations that reach `value`.
+fn refuse_bits(v: *Laner, value: *Value, lanes: *Value, bits: i64) {
+    let all = v.unsigned_lanes()
+    let held = v.put_lanes(VAnd, all, [lanes, v.splat_number(bits, all)])
+    v.refuse_where(value, v.put_lanes(VNe, all, [held, v.splat_number(0, all)]))
+}
+
+fn refuse_where(v: *Laner, value: *Value, mask: *Value) {
+    let all = v.unsigned_lanes()
+    let reached = match v.block_mask(value.block) {
+        some(here) => v.put_lanes(VAnd, all, [mask, here])
+        none => mask
+    }
+    match v.refused {
+        some(slot) => { let _ = v.put_vector(v.body, VOr, all, [slot, slot, reached]) }
+        none => { v.refused = reached }
+    }
+}
+
+fn mask_in_chunk(v: *Laner, value: *Value) -> *Value {
+    match v.masks[value.id] {
+        some(slot) => return slot
+        none => {}
+    }
+    let slot = v.find_mask(value)
+    v.masks[value.id] = slot
+    slot
+}
+
+fn find_mask(v: *Laner, value: *Value) -> *Value {
+    let all = v.unsigned_lanes()
+    if v.failed {
+        return v.refused_lanes()
+    }
+    if v.unchanging(value) {
+        let spread = v.put_pair(v.pre, OpSub, v.put_number(v.pre, 0), v.held_scalar(value))
+        spread.scalar = true
+        let slot = v.put_slot(v.f.blocks[0], vector_words)
+        let _ = v.put_vector(v.pre, VSplat, all, [slot, spread])
+        return slot
+    }
+    if value.op == OpNot {
+        return v.put_lanes(VNot, all, [v.mask_in_chunk(value.args[0])])
+    }
+    if joins_truths(value) {
+        let op = if value.op == OpAnd { VectorOp.VAnd } else { VectorOp.VOr }
+        return v.put_lanes(op, all, [v.mask_in_chunk(value.args[0]), v.mask_in_chunk(value.args[1])])
+    }
+    if !is_compare(value.op) {
+        let lanes = v.lanes_in_chunk(value, false)
+        return v.put_lanes(VNe, all, [lanes, v.splat_number(0, all)])
+    }
+    let float = float_typed(value.type)
+    let first = v.lanes_in_chunk(value.args[0], float)
+    let second = v.lanes_in_chunk(value.args[1], float)
+    v.put_lanes(comparison_lanes(value.op), v.compared_type(value) ?? return v.refused_lanes(), [first, second])
+}
+
+fn comparison_lanes(op: Op) -> VectorOp {
+    match op {
+        OpEq => VectorOp.VEq
+        OpNe => VectorOp.VNe
+        OpLt => VectorOp.VLt
+        OpLe => VectorOp.VLe
+        OpGt => VectorOp.VGt
+        _ => VectorOp.VGe
+    }
+}
+
+fn compared_type(v: *Laner, value: *Value) -> *types.Type? {
+    if float_typed(value.type) {
+        return if float_width(value.type) == v.width { some(v.float_lanes()) } else { none }
+    }
+    let a = v.extent_in(value.args[0])
+    let b = v.extent_in(value.args[1])
+    if !signed_ordering(value.type) && types.must(value.type).bits == 64 {
+        return if v.width == 64 || (v.fits_unsigned(a) && v.fits_unsigned(b)) { some(v.unsigned_lanes()) } else { none }
+    }
+    if v.fits_signed(a) && v.fits_signed(b) {
+        return v.signed_lanes()
+    }
+    if v.fits_unsigned(a) && v.fits_unsigned(b) { some(v.unsigned_lanes()) } else { none }
+}
+
+/// The iterations of the chunk that reach `b`, or `none` when all do.
+fn block_mask(v: *Laner, b: *Block) -> *Value? {
+    if v.always[b.id] ?? false {
+        return none
+    }
+    match v.block_masks[b.id] {
+        some(known) => return known.mask
+        none => {}
+    }
+    var joined: *Value? = none
+    for p in b.preds {
+        let edge = v.edge_mask(p, b) ?? v.splat_number(-1, v.unsigned_lanes())
+        match joined {
+            some(before) => { joined = v.put_lanes(VOr, v.unsigned_lanes(), [before, edge]) }
+            none => { joined = edge }
+        }
+    }
+    v.block_masks[b.id] = LaneMask { mask: joined }
+    joined
+}
+
+fn edge_mask(v: *Laner, from: *Block, to: *Block) -> *Value? {
+    let reached = v.block_mask(from)
+    if from.kind != If || from == v.loop.header {
+        return reached
+    }
+    let control = control_of(from)
+    v.note_branch(control)
+    let taken = v.mask_in_chunk(control)
+    let all = v.unsigned_lanes()
+    if from.succs[0] == from.succs[1] {
+        v.refuse_loop()
+    }
+    if from.succs[0] == to {
+        return match reached {
+            some(mask) => v.put_lanes(VAnd, all, [mask, taken])
+            none => taken
+        }
+    }
+    match reached {
+        some(mask) => v.put_lanes(VAndNot, all, [mask, taken])
+        none => v.put_lanes(VNot, all, [taken])
+    }
+}
+
+fn note_branch(v: *Laner, control: *Value) {
+    if v.unchanging(control) || control.args.any(fn(a) { !v.unchanging(a) && v.affine_of(a) != none }) {
+        v.counter_branches = true
+    }
+}
+
+fn joined_lanes(v: *Laner, value: *Value, float: bool) -> *Value {
+    if value.block == v.loop.header || value.args.len > 8 {
+        return v.refused_lanes()
+    }
+    let wide = value.args.len - 1
+    var joined = v.lanes_in_chunk(value.args[wide], float)
+    var i = wide
+    for i > 0 {
+        i -= 1
+        let edge = v.edge_mask(value.block.preds[i], value.block) ?? return v.refused_lanes()
+        joined = v.put_lanes(VSelect, v.unsigned_lanes(), [edge, v.lanes_in_chunk(value.args[i], float), joined])
+    }
+    joined
+}
+
+fn visit_value(v: *Laner, value: *Value) {
+    if v.failed || v.unchanging(value) {
+        return
+    }
+    match value.op {
+        OpStore => v.visit_store(value)
+        OpCheck => {
+            if v.affine_of(value.args[0]) == none {
+                v.visit_check(value)
+            }
+        }
+        OpOverflow => {
+            if !v.on_chain(value) && v.overflow_forms(value) == none {
+                v.visit_overflow(value)
+            }
+        }
+        OpLoad => {}
+        OpPhi => {}
+        OpDiv => {
+            if !float_typed(value.type) {
+                v.refuse_loop()
+            }
+        }
+        _ => {
+            if !always_discardable(value.op) {
+                v.refuse_loop()
+            }
+        }
+    }
+}
+
+fn visit_store(v: *Laner, value: *Value) {
+    let source = value.args[1]
+    let bits = 8 * access_bytes(value)
+    if !v.runs_always(value) || !(source.scalar || source.op == OpConst) || !v.note_access(value, true) {
+        v.refuse_loop()
+        return
+    }
+    let float = float_typed(value.type) || value.type == none
+    if bits > v.width || (bits < v.width && (float || !(bits * 2 == v.width || (bits == 8 && v.width == 32)))) {
+        v.refuse_loop()
+        return
+    }
+    var lanes = v.lanes_in_chunk(source, float)
+    if bits < v.width && !holds_extent(extent_of_type(value.type), v.extent_in(source)) {
+        lanes = v.put_lanes(VAnd, v.unsigned_lanes(), [lanes, v.splat_number((1 << bits) - 1, v.unsigned_lanes())])
+    }
+    match v.chunk_address(value.args[0], value.aux) {
+        some(address) => v.writes.push(LaneWrite { address, lanes, elem: if bits < v.width { value.type } else { none } })
+        none => v.refuse_loop()
+    }
+}
+
+fn write_lanes(v: *Laner, w: LaneWrite) {
+    match w.elem {
+        some(elem) => {
+            let made = v.put_vector(v.body, VNarrow, v.unsigned_lanes(), [w.address, w.lanes])
+            made.from = elem
+        }
+        none => { let _ = v.put_vector(v.body, VCopy, v.unsigned_lanes(), [w.address, w.lanes]) }
+    }
+}
+
+fn visit_check(v: *Laner, value: *Value) {
+    let limit = ref_constant(value.args[1]) ?? {
+        v.refuse_loop()
+        return
+    }
+    let below = wrapping.subtract(limit, 1)
+    if limit == 0 || limit & below != 0 {
+        v.refuse_loop()
+        return
+    }
+    let e = v.extent_in(value.args[0])
+    if e.low >= 0 && (e.high < limit || limit < 0) {
+        return
+    }
+    v.refuse_bits(value, v.lanes_in_chunk(value.args[0], false), ~below)
+}
+
+/// Checks an operation that panics when its result does not fit its type.
+/// An `Extent` is of signed words, so a negative one stands for a `u64` of at least 2^63, and the range of the result says nothing about it.
+fn visit_overflow(v: *Laner, value: *Value) {
+    let op = overflow_op(value)
+    let t = types.must(value.type)
+    let a = value.args[0]
+    let b = value.args[1]
+    let whole = extent_of_type(value.type)
+    let from = v.extent_in(a)
+    let by = v.extent_in(b)
+    let found = operation_extent(op, from, by)
+    let known = found.low != wrapping.min_i64 || found.high != wrapping.max_i64
+    if known && holds_extent(whole, found) && (t.signed || t.bits < 64 || (found.low >= 0 && from.low >= 0 && by.low >= 0)) {
+        return
+    }
+    let first = v.lanes_in_chunk(a, false)
+    let second = v.lanes_in_chunk(b, false)
+    if op == OpMul {
+        if t.bits < v.width && (v.width < 64 || (word_extent(from) && word_extent(by))) {
+            let product = v.put_lanes(if v.width == 64 { VectorOp.VMulWide } else { VectorOp.VMul }, v.unsigned_lanes(), [first, second])
+            v.share_result(value, product)
+            v.check_narrow(value, product, t)
+        } else if v.width != 64 || t.bits < 64 || !t.signed {
+            v.refuse_loop()
+        } else {
+            v.require_words(value, a, first)
+            v.require_words(value, b, second)
+            v.share_result(value, v.put_lanes(VMulWide, v.signed_lanes(), [first, second]))
+        }
+        return
+    }
+    let sum = v.put_lanes(if op == OpAdd { VectorOp.VAdd } else { VectorOp.VSub }, v.unsigned_lanes(), [first, second])
+    v.share_result(value, sum)
+    if t.bits < v.width {
+        if !known {
+            v.refuse_loop()
+        }
+        v.check_narrow(value, sum, t)
+        return
+    }
+    if t.bits > v.width {
+        v.refuse_loop()
+        return
+    }
+    let all = v.unsigned_lanes()
+    if !t.signed {
+        if op == OpAdd {
+            v.refuse_where(value, v.put_lanes(VLt, all, [sum, first]))
+        } else {
+            v.refuse_where(value, v.put_lanes(VLt, all, [first, second]))
+        }
+        return
+    }
+    let one = if op == OpAdd { v.put_lanes(VXor, all, [first, sum]) } else { v.put_lanes(VXor, all, [first, second]) }
+    let two = if op == OpAdd { v.put_lanes(VXor, all, [second, sum]) } else { v.put_lanes(VXor, all, [first, sum]) }
+    let both = v.put_lanes(VAnd, all, [one, two])
+    v.refuse_where(value, both)
+}
+
+/// Gives the operation that `check` guards the lanes already made for the check.
+fn share_result(v: *Laner, check: *Value, lanes: *Value) {
+    for other in check.block.values {
+        if other.op == overflow_op(check) && exact(other) && other.type == check.type && other.args[0] == check.args[0] && other.args[1] == check.args[1] {
+            v.lanes[other.id] = lanes
+        }
+    }
+}
+
+/// Leaves a chunk to the loop when a lane, which holds a whole result, is not a value of the narrower type `t`.
+fn check_narrow(v: *Laner, value: *Value, lanes: *Value, t: *types.Type) {
+    if t.signed {
+        let moved = v.put_lanes(VAdd, v.unsigned_lanes(), [lanes, v.splat_number(1 << (t.bits - 1), v.unsigned_lanes())])
+        v.refuse_bits(value, moved, wrapping.negate(1 << t.bits))
+        return
+    }
+    v.refuse_bits(value, lanes, wrapping.negate(1 << t.bits))
+}

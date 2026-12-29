@@ -6,6 +6,7 @@ struct Search {
     whole: bool = false
     reject_empty: bool = false
     first: bool = false
+    until: i64
 }
 
 struct Frame {
@@ -36,32 +37,41 @@ struct Machine {
     best: i64[]
     matched: bool
     engine: Engine
+    automaton: *Automaton?
+    marks: i64[]
+    trail: i64[]
     link: *Machine?
 }
 
+/// The idle machines of a `Regex` and the alphabet they share.
+/// `seen` counts the bytes searched, and a machine gets its automaton once that shows the pattern is worth one.
 struct Pool {
     lock: i64
     idle: *Machine?
+    seen: i64
+    alphabet: *Alphabet?
+    unfit: bool
 }
 
 fn new_pool() -> *Pool {
-    new(Pool { lock: 0, idle: none })
+    new(Pool { lock: 0, idle: none, seen: 0, alphabet: none, unfit: false })
 }
 
 struct Engine {
     program: Inst[]
     size: i64
+    pattern: str
     start: fn(mut Core, mut Queue, i64)
     step: fn(mut Machine, Search, i64, u32, i64)
     skip: fn(str, i64) -> i64
 }
 
 fn interpreted(program: Inst[]) -> Engine {
-    Engine { program, size: program.len, start: start_thread, step, skip: stay }
+    Engine { program, size: program.len, pattern: "", start: start_thread, step, skip: stay }
 }
 
-fn specialised(size: i64, groups: i64, start: fn(mut Core, mut Queue, i64), step: fn(mut Machine, Search, i64, u32, i64), skip: fn(str, i64) -> i64) -> Regex {
-    Regex { engine: Engine { program: [], size, start, step, skip }, groups }
+fn specialised(pattern: str, size: i64, groups: i64, start: fn(mut Core, mut Queue, i64), step: fn(mut Machine, Search, i64, u32, i64), skip: fn(str, i64) -> i64) -> Regex {
+    Regex { engine: Engine { program: [], size, pattern, start, step, skip }, groups }
 }
 
 fn stay(input: str, from: i64) -> i64 {
@@ -80,7 +90,7 @@ fn machine(re: Regex, width: i64, input: str) -> Machine {
     let core = Core { program, width, input, scratch: __make(slot_count(re)), stack: __make(2 * program.len + 2) }
     let run = queue(engine.size, width)
     let next = queue(engine.size, width)
-    Machine { core, run, next, best: __make(width), matched: false, engine, link: none }
+    Machine { core, run, next, best: __make(width), matched: false, engine, automaton: none, marks: [], trail: [], link: none }
 }
 
 fn borrow(re: Regex, pool: *Pool, width: i64, input: str) -> *Machine {
@@ -89,15 +99,53 @@ fn borrow(re: Regex, pool: *Pool, width: i64, input: str) -> *Machine {
     match idle {
         some(m) => {
             pool.idle = m.link
-            __unlock(mut pool.lock)
-            m.core.input = input
-            m
         }
-        none => {
-            __unlock(mut pool.lock)
-            new(machine(re, width, input))
-        }
+        none => {}
     }
+    pool.seen += input.len
+    let warm = pool.seen >= warm_after && !pool.unfit
+    let shared = pool.alphabet
+    __unlock(mut pool.lock)
+    let m = idle ?? new(machine(re, width, input))
+    m.core.input = input
+    if warm && m.automaton == none {
+        m.automaton = warmed(re.engine, pool, shared)
+    }
+    m
+}
+
+fn warmed(engine: Engine, pool: *Pool, shared: *Alphabet?) -> *Automaton? {
+    match shared {
+        some(alphabet) => return new_automaton(alphabet)
+        none => {}
+    }
+    let made = alphabet_of(engine_program(engine))
+    __lock(mut pool.lock)
+    pool.alphabet = made
+    pool.unfit = made == none
+    __unlock(mut pool.lock)
+    match made {
+        some(alphabet) => new_automaton(alphabet)
+        none => none
+    }
+}
+
+/// Returns the instructions of the pattern. A generated engine has none until its automaton asks for them.
+fn engine_program(engine: Engine) -> Inst[] {
+    if engine.program.len > 0 {
+        return engine.program
+    }
+    let parsed = parse(engine.pattern, Flags {}) or panic("regex: a generated pattern failed to parse")
+    assemble(parsed.root) or panic("regex: a generated pattern failed to assemble")
+}
+
+/// Returns the automaton of `m` while it is worth running.
+fn ready(m: *Machine) -> *Automaton? {
+    let d = m.automaton ?? return none
+    if d.tired {
+        return none
+    }
+    d
 }
 
 fn release(pool: *Pool, m: *Machine) {
@@ -133,7 +181,7 @@ fn search(mut m: Machine, s: Search) -> bool {
         }
         m.next.len = 0
         step(mut m, s, pos, c, pos + width)
-        if s.first && m.matched || pos >= input.len {
+        if s.first && m.matched || pos >= s.until || pos >= input.len {
             break
         }
         pos += width
@@ -142,6 +190,55 @@ fn search(mut m: Machine, s: Search) -> bool {
         m.next = done
     }
     m.matched
+}
+
+/// Searches with the automaton and leaves the slots of the match in `m.best`.
+/// The automaton finds the end and a position the match cannot start before. A second run, which starts no later thread, confirms the start, and the threads run only over the match and only when the pattern has groups.
+fn locate(m: *Machine, s: Search) -> bool {
+    let d = ready(m) ?? return search(mut *m, s)
+    let input = m.core.input
+    let reject = if s.reject_empty { reject_flag } else { 0 }
+    if s.whole {
+        let reach = run_automaton(d, input, s.from, closed_flag | whole_flag, false)
+        if d.tired {
+            return search(mut *m, s)
+        }
+        return reach.end >= 0 && settled(m, d, s, s.from, input.len)
+    }
+    let reach = run_automaton(d, input, s.from, reject, false)
+    if d.tired {
+        return search(mut *m, s)
+    }
+    if reach.end < 0 {
+        return false
+    }
+    var at = reach.fresh
+    var budget = 2 * (reach.end - at) + 32
+    for budget > 0 {
+        let rejects = if at == s.from { reject } else { 0 }
+        let confirmed = run_automaton(d, input, at, closed_flag | rejects, false)
+        if d.tired {
+            break
+        }
+        if confirmed.end >= 0 {
+            return settled(m, d, s, at, reach.end)
+        }
+        budget -= confirmed.stopped - at + 1
+        at += unicode.decode_rune(input, at).size
+    }
+    search(mut *m, Search { from: at, reject_empty: s.reject_empty && at == s.from, until: reach.end })
+}
+
+fn settled(m: *Machine, d: *Automaton, s: Search, start: i64, end: i64) -> bool {
+    if m.best.len > 2 {
+        if retrace(m, d.alphabet, start, end) {
+            return true
+        }
+        return search(mut *m, Search { from: start, anchored: true, whole: s.whole, reject_empty: s.reject_empty && start == s.from, until: end })
+    }
+    m.best[0] = start
+    m.best[1] = end
+    true
 }
 
 fn start_thread(mut core: Core, mut q: Queue, pos: i64) {

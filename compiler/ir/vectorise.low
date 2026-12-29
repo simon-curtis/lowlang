@@ -1,0 +1,804 @@
+import std/math
+import std/slices
+import types
+
+const helper_bytes = 32
+const min_lane_trip = 32
+const max_lane_body = 80
+const max_helper_params = 24
+const max_doubled_lanes = 14
+const max_helpers = 1000
+
+/// A counter beside the loop's own one, which moves by a constant in every iteration.
+struct LaneStep {
+    phi: *Value
+    first: *Value
+    by: i64
+}
+
+/// One innermost loop being turned into a helper that runs its first full chunks on vectors.
+///
+/// The loop stays as it is and runs what the helper leaves. A chunk in which a scalar iteration would panic is left to the loop.
+struct Laner {
+    u: *types.Universe
+    f: *Func
+    loop: *Loop
+    counter: *Value
+    start: *Value
+    order: *Block[]
+    always: [i64: bool]
+    position: [i64: i64]
+    pre: *Block
+    body: *Block
+    quit: *Block
+    width: i64
+    unroll: i64
+    at: *Value
+    limit: *Value
+    limit_source: *Value
+    out: *Value
+    copy: i64 = 0
+    params: *Value[] = []
+    steps: LaneStep[] = []
+    totals: *LaneTotal[] = []
+    chained: [i64: bool] = [:]
+    affines: [i64: AffineMemo] = [:]
+    fixed: [i64: bool] = [:]
+    extents: [i64: Extent] = [:]
+    scalars: [i64: *Value] = [:]
+    bounded: [i64: bool] = [:]
+    origins: [i64: *Value] = [:]
+    splats: [i64: *Value] = [:]
+    constants: [i64: *Value] = [:]
+    counters: LaneCounter[] = []
+    lanes: [i64: *Value] = [:]
+    masks: [i64: *Value] = [:]
+    block_masks: [i64: LaneMask] = [:]
+    accesses: LaneAccess[] = []
+    writes: LaneWrite[] = []
+    refused: *Value? = none
+    watched: *Value? = none
+    operations: i64 = 0
+    guarded_loads: bool = false
+    counter_branches: bool = false
+    failed: bool = false
+}
+
+struct LaneMask {
+    mask: *Value? = none
+}
+
+struct LaneCounter {
+    value: *Value
+    slot: *Value
+    by: i64
+}
+
+struct LaneAccess {
+    form: Affine
+    bytes: i64
+    stride: i64
+    stores: bool
+    order: i64
+}
+
+struct LaneWrite {
+    address: *Value
+    lanes: *Value
+    elem: *types.Type?
+}
+
+/// Adds a helper for every loop of the program that fits, in the order of the functions.
+fn vectorise_loops(p: *Program, runner: Runner) {
+    let funcs = p.funcs
+    let wanted = repeated(funcs.len, false)
+    let spans = batches(funcs.len)
+    let each = runner.each
+    each(spans.len, fn(k: i64) {
+        for i in spans[k].start..spans[k].start + spans[k].len {
+            if flat_loops(funcs[i].body) > 0 {
+                wanted[i] = region { lanes_in(p, funcs[i]) }
+            }
+        }
+    })
+    let sharing = new(Merger { program: p, runner, leader: [], keys: [] })
+    let shared: [i64: *Func[]] = [:]
+    for i, f in funcs {
+        if wanted[i] {
+            add_helpers(p, f, sharing, shared)
+        }
+    }
+}
+
+fn lanes_in(p: *Program, f: *Func) -> bool {
+    let local = p.local_copy(f).func
+    helpers_of(p.universe, local, 1).len > 0
+}
+
+struct LaneHelper {
+    laner: *Laner
+    preheader: *Block
+}
+
+fn helpers_of(u: *types.Universe, f: *Func, most: i64) -> LaneHelper[] {
+    var found: LaneHelper[] = []
+    if f.kernel || has_vectors(f) {
+        return found
+    }
+    let doms = func_dominators(f)
+    for l in find_loops(doms) {
+        if l.preheader == none || found.len == most {
+            continue
+        }
+        match lane_helper(u, f, doms, l) {
+            some(laner) => { found.push(LaneHelper { laner, preheader: preheader_of(l) }) }
+            none => {}
+        }
+    }
+    found
+}
+
+/// Gives each loop of `f` that fits a helper, or the helper that already does the same work for another loop.
+fn add_helpers(p: *Program, f: *Func, sharing: *Merger, shared: [i64: *Func[]]) {
+    let local = p.local_copy(f).func
+    for n, h in helpers_of(p.universe, local, max_helpers) {
+        let helper = h.laner.f
+        helper.name = ""
+        simplify(p, helper)
+        helper.body = flatten_body(helper)
+        let key = sharing.body_key(helper)
+        var group = shared[key] ?? []
+        let known = sharing.twin(helper, group)
+        if known == none {
+            helper.name = "{f.name}..lanes{n}"
+            p.register(helper)
+            p.funcs.push(helper)
+            helper.blocks = []
+            group.push(helper)
+            shared[key] = group
+        }
+        h.laner.call_helper(local, h.preheader, known ?? helper)
+    }
+    simplify(p, local)
+    f.body = flatten_body(local)
+}
+
+fn lane_helper(u: *types.Universe, f: *Func, doms: *Dominators, l: *Loop) -> *Laner? {
+    let order = lane_blocks(doms, l) ?? return none
+    let latch = l.latch ?? return none
+    let counted = lane_counter(l) ?? return none
+    let always: [i64: bool] = [:]
+    let last = order_index(doms, latch)
+    for b in order {
+        always[b.id] = dominates(doms, order_index(doms, b), last)
+    }
+    for width in [8, 16, 32, 64] {
+        for unroll in [2, 1] {
+            let v = new_laner(u, f, l, counted, order, always, width, unroll)
+            v.write_helper(counted)
+            if !v.failed && v.params.len <= max_helper_params {
+                return v
+            }
+            if !v.failed || v.operations <= max_doubled_lanes {
+                break
+            }
+        }
+    }
+    none
+}
+
+/// The blocks of `l` in an order that puts each one after its predecessors, or `none` when the loop leaves from its middle or holds another loop.
+fn lane_blocks(doms: *Dominators, l: *Loop) -> *Block[]? {
+    let latch = l.latch ?? return none
+    if l.header.preds.len != 2 || l.header.kind != If || latch.kind != Plain || latch == l.header {
+        return none
+    }
+    var at: i64[] = []
+    var values = 0
+    for b in l.order {
+        at.push(order_index(doms, b))
+        values += b.values.len
+        if values > max_lane_body || (b.kind != Plain && b.kind != If) {
+            return none
+        }
+        for s in b.succs {
+            let inside = l.body[s] ?? false
+            if (b != l.header && !inside) || (b != latch && inside && order_index(doms, s) <= order_index(doms, b)) {
+                return none
+            }
+        }
+    }
+    slices.sort(mut at)
+    var order: *Block[] = []
+    for i in at {
+        order.push(doms.nodes[i])
+    }
+    if l.body[l.header.succs[1]] ?? false { none } else { some(order) }
+}
+
+struct LaneCount {
+    iv: *Induction
+    limit: *Value
+    inclusive: bool
+}
+
+fn lane_counter(l: *Loop) -> LaneCount? {
+    let test = l.header.control ?? return none
+    if test.args.len != 2 || float_typed(test.type) || !signed_ordering(test.type) || !word_arithmetic(test.type) {
+        return none
+    }
+    var counter = test.args[0]
+    var limit = test.args[1]
+    match test.op {
+        OpLt => {}
+        OpLe => {}
+        OpGt => {
+            counter = test.args[1]
+            limit = test.args[0]
+        }
+        OpGe => {
+            counter = test.args[1]
+            limit = test.args[0]
+        }
+        _ => return none
+    }
+    if counter.op != OpPhi || counter.block != l.header {
+        return none
+    }
+    let iv = basic_induction(l, counter) ?? return none
+    if iv.step != 1 {
+        return none
+    }
+    LaneCount { iv, limit, inclusive: test.op == OpLe || test.op == OpGe }
+}
+
+fn new_laner(u: *types.Universe, caller: *Func, l: *Loop, counted: LaneCount, order: *Block[], always: [i64: bool], width: i64, unroll: i64) -> *Laner {
+    let f = new(Func { name: "{caller.name}..lanes", ret: u.i64, laned: true, pos: caller.pos })
+    let pre = new_block(f)
+    let quit = new_block(f)
+    let body = new_block(f)
+    quit.kind = Ret
+    let position: [i64: i64] = [:]
+    for b in order {
+        for value in b.values {
+            position[value.id] = position.len
+        }
+    }
+    let blank = new(Value { id: 0, op: OpUndef, block: pre })
+    let v = new(Laner { u, f, loop: l, counter: counted.iv.phi, start: counted.iv.init_arg, order, always, position, pre, body, quit, width, unroll, at: blank, limit: blank, limit_source: counted.limit, out: blank })
+    v.out = v.put_value(pre, OpParam, [])
+    v.out.scalar = true
+    let first = v.new_param(v.start)
+    quit.results = [first]
+    if v.start.op != OpConst {
+        v.scalars[v.start.id] = first
+    }
+    v
+}
+
+fn refuse_loop(v: *Laner) {
+    v.failed = true
+}
+
+fn lane_count(v: *Laner) -> i64 {
+    8 * helper_bytes / v.width
+}
+
+fn chunk_of(v: *Laner) -> i64 {
+    v.unroll * v.lane_count()
+}
+
+fn vector_of(v: *Laner, elem: *types.Type) -> *types.Type {
+    for t in v.u.vectors {
+        if t.elem == elem && t.bits == 8 * helper_bytes {
+            return t
+        }
+    }
+    panic("ir: no vector of {types.text(elem)}")
+}
+
+fn unsigned_lanes(v: *Laner) -> *types.Type {
+    match v.width {
+        8 => v.vector_of(v.u.u8)
+        16 => v.vector_of(v.u.u16)
+        32 => v.vector_of(v.u.u32)
+        _ => v.vector_of(v.u.u64)
+    }
+}
+
+fn signed_lanes(v: *Laner) -> *types.Type {
+    if v.width == 32 { v.vector_of(v.u.i32) } else { v.vector_of(v.u.i64) }
+}
+
+fn float_lanes(v: *Laner) -> *types.Type {
+    if v.width == 32 { v.vector_of(v.u.f32) } else { v.vector_of(v.u.f64) }
+}
+
+fn put_value(v: *Laner, b: *Block, op: Op, args: *Value[]) -> *Value {
+    let made = new_value(v.f, b, op, args)
+    b.values.push(made)
+    made
+}
+
+fn put_number(v: *Laner, b: *Block, n: i64) -> *Value {
+    let c = v.put_value(b, OpConst, [])
+    c.aux = n
+    c.scalar = true
+    c
+}
+
+fn put_pair(v: *Laner, b: *Block, op: Op, x: *Value, y: *Value) -> *Value {
+    let made = v.put_value(b, op, [x, y])
+    made.scalar = is_compare(op)
+    made
+}
+
+fn put_below(v: *Laner, b: *Block, x: *Value, y: *Value) -> *Value {
+    let made = v.put_pair(b, OpLt, x, y)
+    made.type = v.u.u64
+    made
+}
+
+fn put_slot(v: *Laner, b: *Block, words: i64) -> *Value {
+    let slot = v.put_value(b, OpSlot, [])
+    slot.aux = v.f.slots.len
+    v.f.slots.push(words)
+    slot
+}
+
+fn new_param(v: *Laner, source: *Value) -> *Value {
+    let p = v.put_value(v.f.blocks[0], OpParam, [])
+    p.aux = v.params.len
+    p.scalar = source.scalar || source.op == OpConst
+    p.float_bits = source.float_bits
+    v.params.push(source)
+    p
+}
+
+fn link_blocks(from: *Block, to: *Block) {
+    from.succs.push(to)
+    to.preds.push(from)
+}
+
+fn branch_block(b: *Block, control: *Value, then: *Block, otherwise: *Block) {
+    b.kind = If
+    b.control = control
+    link_blocks(b, then)
+    link_blocks(b, otherwise)
+}
+
+/// Leaves the whole loop to the scalar code unless `holds`.
+fn require_that(v: *Laner, holds: *Value) {
+    let next = new_block(v.f)
+    branch_block(v.pre, holds, next, v.quit)
+    v.pre = next
+}
+
+/// Requires `-reach <= x < reach`.
+fn require_within(v: *Laner, x: *Value, reach: i64) {
+    let moved = v.put_pair(v.pre, OpAdd, x, v.put_number(v.pre, reach))
+    v.require_that(v.put_below(v.pre, moved, v.put_number(v.pre, 2 * reach)))
+}
+
+fn lower_limit(v: *Laner, other: *Value) {
+    let from = v.pre
+    let less = new_block(v.f)
+    let next = new_block(v.f)
+    let smaller = v.put_pair(from, OpLt, other, v.limit)
+    branch_block(from, smaller, less, next)
+    link_blocks(less, next)
+    let joined = new_value(v.f, next, OpPhi, [v.limit, other])
+    joined.scalar = true
+    next.values.push(joined)
+    v.limit = joined
+    v.pre = next
+}
+
+fn in_loop(v: *Laner, value: *Value) -> bool {
+    v.loop.body[value.block] ?? false
+}
+
+fn runs_always(v: *Laner, value: *Value) -> bool {
+    v.always[value.block.id] ?? false
+}
+
+/// Whether `value` is the same in every iteration.
+fn unchanging(v: *Laner, value: *Value) -> bool {
+    if value.op == OpConst || !v.in_loop(value) {
+        return true
+    }
+    match v.fixed[value.id] {
+        some(known) => return known
+        none => {}
+    }
+    let pure = match value.op {
+        OpAdd => true
+        OpSub => true
+        OpMul => true
+        OpAnd => true
+        OpOr => true
+        OpXor => true
+        OpShl => true
+        OpShr => true
+        OpNot => true
+        OpCompl => true
+        OpConvert => true
+        OpEq => true
+        OpNe => true
+        OpLt => true
+        OpLe => true
+        OpGt => true
+        OpGe => true
+        OpCheck => true
+        OpOverflow => true
+        OpLoad => plain_load(value)
+        _ => false
+    }
+    let holds = pure && value.args.all(fn(a) v.unchanging(a))
+    v.fixed[value.id] = holds
+    holds
+}
+
+/// The helper's own copy of a value that does not change in the loop.
+fn held_scalar(v: *Laner, value: *Value) -> *Value {
+    match v.scalars[value.id] {
+        some(found) => return found
+        none => {}
+    }
+    if value.op == OpConst {
+        let c = v.put_number(v.f.blocks[0], value.aux)
+        c.float_bits = value.float_bits
+        v.scalars[value.id] = c
+        return c
+    }
+    if !v.in_loop(value) {
+        let p = v.new_param(value)
+        v.scalars[value.id] = p
+        return p
+    }
+    if !v.unchanging(value) || (value.op == OpLoad && !v.runs_always(value)) {
+        v.refuse_loop()
+        return v.put_number(v.pre, 0)
+    }
+    var args: *Value[] = []
+    for a in value.args {
+        args.push(v.held_scalar(a))
+    }
+    let made = v.put_value(v.pre, value.op, args)
+    made.aux = value.aux
+    made.type = value.type
+    made.from = value.from
+    made.scalar = value.scalar
+    made.float_bits = value.float_bits
+    if value.op == OpLoad {
+        made.mem = value.mem
+        let address = v.affine_of(value.args[0])
+        match address {
+            some(form) => {
+                let moved = Affine { terms: form.terms, offset: form.offset + value.aux }
+                v.accesses.push(LaneAccess { form: moved, bytes: access_bytes(value), stride: 0, stores: false, order: v.position[value.id] ?? 0 })
+            }
+            none => v.refuse_loop()
+        }
+    }
+    v.scalars[value.id] = made
+    made
+}
+
+fn access_bytes(value: *Value) -> i64 {
+    let t = value.type ?? return 8
+    math.max(t.bits, 8) / 8
+}
+
+/// The value `form` has when the counter is at the loop's start.
+fn origin_of(v: *Laner, form: Affine) -> *Value {
+    let b = v.pre
+    var sum = v.put_number(b, form.offset)
+    for t in form.terms {
+        sum = v.put_pair(v.pre, OpAdd, v.scaled_scalar(v.held_scalar(t.value), t.factor), sum)
+    }
+    if form.scale != 0 {
+        sum = v.put_pair(v.pre, OpAdd, sum, v.scaled_scalar(v.held_scalar(v.start), form.scale))
+    }
+    sum
+}
+
+fn scaled_scalar(v: *Laner, x: *Value, by: i64) -> *Value {
+    if by == 1 {
+        return x
+    }
+    let made = v.put_pair(v.pre, OpMul, x, v.put_number(v.pre, by))
+    made.scalar = true
+    made
+}
+
+/// Requires that arithmetic on `form` cannot pass 64 bits in any iteration.
+fn bound_form(v: *Laner, form: Affine) {
+    if form.offset > index_limit || form.offset < -index_limit {
+        v.refuse_loop()
+        return
+    }
+    for t in form.terms {
+        if !(v.bounded[t.value.id] ?? false) {
+            v.bounded[t.value.id] = true
+            v.require_within(v.held_scalar(t.value), index_limit)
+        }
+    }
+}
+
+fn write_helper(v: *Laner, counted: LaneCount) {
+    let latch = v.loop.latch ?? panic("loop without a latch")
+    let from = slices.index(v.loop.header.preds, latch) ?? 0
+    for phi in v.loop.header.values {
+        if phi.op == OpPhi && phi != v.counter {
+            v.classify_phi(phi, phi.args[1 - from], phi.args[from])
+        }
+    }
+    if v.failed {
+        return
+    }
+    if !v.unchanging(counted.limit) {
+        v.refuse_loop()
+        return
+    }
+    v.settle_header(counted)
+    for b in v.order[1..] {
+        for value in b.values {
+            v.settle_value(value)
+        }
+    }
+    if v.failed {
+        return
+    }
+    for t in v.totals {
+        v.open_total(t)
+    }
+    let head = v.open_chunks()
+    for k in 0..v.unroll {
+        v.copy = k
+        v.lanes = [:]
+        v.masks = [:]
+        v.block_masks = [:]
+        for b in v.order[1..] {
+            for value in b.values {
+                v.visit_value(value)
+            }
+        }
+        for t in v.totals {
+            v.gather_total(t)
+        }
+        if v.failed {
+            return
+        }
+        if k == 0 && v.unroll > 1 && v.operations > max_doubled_lanes {
+            v.refuse_loop()
+            return
+        }
+    }
+    if v.writes.len == 0 && v.totals.len == 0 || v.guarded_loads && v.counter_branches {
+        v.refuse_loop()
+        return
+    }
+    v.settle_watched()
+    v.close_chunks(head)
+}
+
+fn settle_header(v: *Laner, counted: LaneCount) {
+    for value in v.loop.header.values {
+        if value.op != OpPhi && v.loop.header.control != value {
+            v.settle_value(value)
+        }
+    }
+    v.limit = v.held_scalar(counted.limit)
+    if counted.inclusive {
+        v.limit = v.put_pair(v.pre, OpAdd, v.limit, v.put_number(v.pre, 1))
+    }
+    let first = v.held_scalar(v.start)
+    v.require_that(v.put_below(v.pre, first, v.put_number(v.pre, index_limit)))
+    v.require_that(v.put_below(v.pre, v.limit, v.put_number(v.pre, index_limit)))
+    v.require_that(v.put_pair(v.pre, OpLt, first, v.limit))
+    v.bounded[v.start.id] = true
+}
+
+/// Settles before the chunks what one check or unchanging value of the loop needs.
+fn settle_value(v: *Laner, value: *Value) {
+    if value.op == OpConst || v.failed {
+        return
+    }
+    if v.unchanging(value) {
+        match value.op {
+            OpCheck => {
+                let limit = v.held_scalar(value.args[1])
+                v.require_that(v.put_below(v.pre, v.held_scalar(value.args[0]), limit))
+            }
+            OpOverflow => v.settle_overflow(value)
+            _ => {
+                if v.runs_always(value) {
+                    let _ = v.held_scalar(value)
+                }
+            }
+        }
+        return
+    }
+    if value.op == OpCheck {
+        v.settle_check(value)
+    } else if value.op == OpOverflow && !v.on_chain(value) {
+        match v.overflow_forms(value) {
+            some(forms) => {
+                v.bound_form(forms.first)
+                v.bound_form(forms.second)
+            }
+            none => {}
+        }
+    }
+}
+
+struct LaneForms {
+    first: Affine
+    second: Affine
+}
+
+fn overflow_forms(v: *Laner, value: *Value) -> LaneForms? {
+    if !word_arithmetic(value.type) || !signed_ordering(value.type) {
+        return none
+    }
+    let first = v.affine_of(value.args[0]) ?? return none
+    let second = v.affine_of(value.args[1]) ?? return none
+    if overflow_op(value) == OpMul && second.terms.len + math.abs(second.scale) > 0 {
+        return none
+    }
+    LaneForms { first, second }
+}
+
+fn settle_overflow(v: *Laner, value: *Value) {
+    let t = value.type
+    if !signed_ordering(t) || !word_arithmetic(t) {
+        v.refuse_loop()
+        return
+    }
+    let reach = if overflow_op(value) == OpMul { 1 << 31 } else { 1 << 61 }
+    for a in value.args {
+        v.require_within(v.held_scalar(a), reach)
+    }
+}
+
+fn settle_check(v: *Laner, value: *Value) {
+    let form = v.affine_of(value.args[0]) ?? return
+    if !v.unchanging(value.args[1]) || form.scale != 1 {
+        v.refuse_loop()
+        return
+    }
+    v.bound_form(form)
+    let most = v.held_scalar(value.args[1])
+    if (ref_constant(value.args[1]) ?? 0) < 0 {
+        v.require_that(v.put_pair(v.pre, OpGe, v.origin_of(form), v.put_number(v.pre, 0)))
+        return
+    }
+    v.require_that(v.put_below(v.pre, most, v.put_number(v.pre, index_limit)))
+    let first = v.origin_of(form)
+    v.require_that(v.put_pair(v.pre, OpGe, first, v.put_number(v.pre, 0)))
+    let rest = v.put_pair(v.pre, OpSub, first, v.held_scalar(v.start))
+    v.lower_limit(v.put_pair(v.pre, OpSub, most, rest))
+}
+
+fn open_chunks(v: *Laner) -> *Block {
+    let head = new_block(v.f)
+    let at = new_value(v.f, head, OpPhi, [])
+    at.scalar = true
+    head.values.push(at)
+    v.at = at
+    head
+}
+
+fn close_chunks(v: *Laner, head: *Block) {
+    v.require_apart()
+    let chunk = v.chunk_of()
+    let last = v.put_pair(v.pre, OpSub, v.limit, v.put_number(v.pre, chunk))
+    v.require_that(v.put_pair(v.pre, OpLe, v.held_scalar(v.start), last))
+    var done = new_block(v.f)
+    link_blocks(v.pre, head)
+    branch_block(head, v.put_pair(head, OpLe, v.at, last), v.body, done)
+    match v.refused {
+        some(slot) => {
+            let next = new_block(v.f)
+            let any = v.put_value(v.body, OpVectorScalar, [slot])
+            any.aux = VectorOp.VMask.index
+            any.type = v.u.u64
+            any.from = v.unsigned_lanes()
+            any.scalar = true
+            let clear = v.put_pair(v.body, OpEq, any, v.put_number(v.body, 0))
+            branch_block(v.body, clear, next, done)
+            v.body = next
+        }
+        none => {}
+    }
+    for w in v.writes {
+        v.write_lanes(w)
+    }
+    for t in v.totals {
+        v.commit_total(t)
+    }
+    for c in v.counters {
+        let by = v.splat_number(c.by * chunk, v.signed_lanes())
+        v.put_vector(v.body, VAdd, v.signed_lanes(), [c.slot, c.slot, by])
+    }
+    let next = v.put_pair(v.body, OpAdd, v.at, v.put_number(v.body, chunk))
+    next.scalar = true
+    v.at.args = [v.held_scalar(v.start), next]
+    v.body.poll = true
+    link_blocks(v.body, head)
+    for i, t in v.totals {
+        done = v.finish_total(t, i, done)
+    }
+    done.kind = Ret
+    done.results = [v.at]
+    v.out.aux = v.params.len
+    v.f.param_words = v.params.len + 1
+    let entry = v.f.blocks[0]
+    let params = entry.values.filter(fn(a) { a.op == OpParam })
+    entry.values = slices.concat(params, entry.values.filter(fn(a) { a.op != OpParam }))
+}
+
+/// Requires that no chunk reads or writes what another iteration of the same chunk wrote.
+fn require_apart(v: *Laner) {
+    for i, a in v.accesses {
+        for k, b in v.accesses {
+            if k == i || (!a.stores && !b.stores) || (a.stores && b.stores && k < i) {
+                continue
+            }
+            if !a.stores {
+                continue
+            }
+            v.require_pair(a, b)
+        }
+    }
+}
+
+fn require_pair(v: *Laner, store: LaneAccess, other: LaneAccess) {
+    if store.stride == other.stride && store.bytes == other.bytes && store.bytes == store.stride {
+        v.require_distance(store, other)
+        return
+    }
+    let count = v.put_pair(v.pre, OpSub, v.limit, v.held_scalar(v.start))
+    let a = v.origin_of(store.form)
+    let b = v.origin_of(other.form)
+    let a_end = v.end_of(a, store, count)
+    let b_end = v.end_of(b, other, count)
+    let before = v.put_below(v.pre, b, a_end)
+    let after = v.put_below(v.pre, a, b_end)
+    let both = v.put_pair(v.pre, OpAnd, before, after)
+    both.scalar = true
+    both.type = v.u.bool
+    v.require_that(v.put_pair(v.pre, OpEq, both, v.put_number(v.pre, 0)))
+}
+
+fn end_of(v: *Laner, from: *Value, a: LaneAccess, count: *Value) -> *Value {
+    let run = v.scaled_scalar(count, a.stride)
+    let reached = if a.stride == 0 { v.put_number(v.pre, a.bytes) } else { run }
+    v.put_pair(v.pre, OpAdd, from, reached)
+}
+
+/// Two accesses of one element size and stride meet in a chunk only when the later one trails the earlier by less than a chunk.
+fn require_distance(v: *Laner, store: LaneAccess, other: LaneAccess) {
+    let reach = v.chunk_of() * store.bytes
+    let write_last = other.order < store.order
+    let least = if write_last || other.stores { 1 } else { 1 - store.bytes }
+    let known = if write_last || !other.stores { affine_distance(other.form, store.form) } else { affine_distance(store.form, other.form) }
+    match known {
+        some(d) => {
+            if d >= least && d < reach {
+                v.refuse_loop()
+            }
+            return
+        }
+        none => {}
+    }
+    var apart = v.put_pair(v.pre, OpSub, v.origin_of(store.form), v.origin_of(other.form))
+    if other.stores && !write_last {
+        apart = v.put_pair(v.pre, OpSub, v.origin_of(other.form), v.origin_of(store.form))
+    }
+    apart.scalar = true
+    let moved = v.put_pair(v.pre, OpSub, apart, v.put_number(v.pre, least))
+    moved.scalar = true
+    v.require_that(v.put_pair(v.pre, OpEq, v.put_below(v.pre, moved, v.put_number(v.pre, reach - least)), v.put_number(v.pre, 0)))
+}
