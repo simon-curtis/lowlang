@@ -614,6 +614,8 @@ rt_verify_marked:
 	call rt_find
 	test rax, rax
 	jz 1f
+	cmp rax, rdi
+	je 1f
 	test byte ptr [rax], 2
 	jnz 1f
 	sub rax, [rip+rt_heap_start]

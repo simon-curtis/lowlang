@@ -2,6 +2,7 @@
 set -euo pipefail
 
 readonly suites=(fixtures programs std)
+readonly nightly_suites=(checked collect verify)
 readonly program_jobs=4
 
 fail() {
@@ -42,11 +43,27 @@ run_programs() {
     return $status
 }
 
+run_every_program() {
+    "$low" build -c release compiler/lowtest -o "$work/lowtest" && "$work/lowtest" "$low" "$1"
+}
+
+run_checked() {
+    run_every_program checked
+}
+
+run_collect() {
+    run_every_program collect
+}
+
+run_verify() {
+    run_every_program verify
+}
+
 run_std() {
     "$low" test std/...
 }
 
-[ $# -ge 1 ] || fail "usage: ./test.sh <low binary> [${suites[*]}]..."
+[ $# -ge 1 ] || fail "usage: ./test.sh <low binary> [${suites[*]} ${nightly_suites[*]}]..."
 case $1 in
     /*) low=$1 ;;
     *) low=$PWD/$1 ;;
@@ -55,7 +72,7 @@ shift
 [ -x "$low" ] || fail "$low is not an executable"
 [ $# -gt 0 ] || set -- "${suites[@]}"
 for suite in "$@"; do
-    [[ " ${suites[*]} " == *" $suite "* ]] || fail "$suite is not one of: ${suites[*]}"
+    [[ " ${suites[*]} ${nightly_suites[*]} " == *" $suite "* ]] || fail "$suite is not one of: ${suites[*]} ${nightly_suites[*]}"
 done
 
 cd "$(dirname "$0")"
